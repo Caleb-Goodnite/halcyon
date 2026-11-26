@@ -3,9 +3,14 @@
 /usr/lib/halcyon/first-login
 halcyon-appearance apply
 halcyon-compositor &
-plank >/dev/null 2>&1 &
-halcyon-agent >/dev/null 2>&1 &
-lxpolkit >/dev/null 2>&1 &
+# The Dock and the agent come back by themselves if they crash (a few times at most, so a
+# broken install can't spin forever). A normal exit (status 0) stays exited.
+keep() { n=0; while [ $n -lt 5 ]; do "$@" >/dev/null 2>&1 && return; n=$((n + 1)); sleep 1; done; }
+keep halcyon-dock &
+keep halcyon-agent &
+halcyon-wifi >/dev/null 2>&1 &
+# Password prompts for admin tasks: Halcyon's own, or lxpolkit if that one can't start.
+(/usr/lib/halcyon/auth-agent >/dev/null 2>&1 || exec lxpolkit >/dev/null 2>&1) &
 if [ -d /run/live/medium ] && [ ! -e "$HOME/.config/halcyon/welcomed" ]; then
     touch "$HOME/.config/halcyon/welcomed"
     (sleep 4; halcyon-welcome) &

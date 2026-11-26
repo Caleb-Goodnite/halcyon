@@ -1,0 +1,1179 @@
+#!/usr/bin/python3
+"""Halcyon Settings: a grid of preference panes, grouped in rows like the classic Mac's.
+
+    halcyon-settings [pane]      e.g. halcyon-settings network
+
+Simple settings are built in. For deep options a pane has a button that opens the full
+Xfce tool, so nothing is out of reach."""
+import glob
+import grp
+import json
+import math
+import os
+import pty
+import pwd
+import select
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+WALLPAPER_DIRS = ["/usr/share/backgrounds/halcyon", os.path.expanduser("~/Pictures")]
+IMAGE_TYPES = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def xfconf(channel, prop, kind=None, value=None):
+    if value is None:
+        return hc.run("xfconf-query", "-c", channel, "-p", prop)
+    return hc.ok("xfconf-query", "-c", channel, "-p", prop, "-n", "-t", kind, "-s", value)
+
+
+# ---------------------------------------------------------------- layout helpers
+
+def form(rows):
+    """Mac-style form: right-aligned labels on the left, controls on the right."""
+    grid = Gtk.Grid(column_spacing=12, row_spacing=12)
+    grid.set_halign(Gtk.Align.CENTER)
+    for i, (text, widget) in enumerate(rows):
+        if text is not None:
+            lbl = hc.label(text + ":" if text else "", xalign=1.0)
+            lbl.set_valign(Gtk.Align.START if isinstance(widget, Gtk.Box) and
+                           widget.get_orientation() == Gtk.Orientation.VERTICAL else Gtk.Align.CENTER)
+            grid.attach(lbl, 0, i, 1, 1)
+        grid.attach(widget, 1 if text is not None else 0, i, 1 if text is not None else 2, 1)
+    return grid
+
+
+def page(*children):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+    box.set_border_width(24)
+    for c in children:
+        box.pack_start(c, False, False, 0)
+    return box
+
+
+def switch(active, on_change):
+    sw = Gtk.Switch(active=active)
+    sw.set_halign(Gtk.Align.START)
+    sw.connect("notify::active", lambda s, _p: on_change(s.get_active()))
+    return sw
+
+
+def check(text, active, on_change):
+    cb = Gtk.CheckButton(label=text, active=active)
+    cb.connect("toggled", lambda b: on_change(b.get_active()))
+    return cb
+
+
+def button(text, action):
+    b = Gtk.Button(label=text)
+    b.set_halign(Gtk.Align.START)
+    b.connect("clicked", lambda *_: action())
+    return b
+
+
+def slider(lo, hi, value, on_change, marks=None, width=260, delay=80):
+    s = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, 1)
+    s.set_draw_value(False)
+    s.set_size_request(width, -1)
+    s.set_value(value)
+    for pos, text in (marks or []):
+        s.add_mark(pos, Gtk.PositionType.BOTTOM, f"<small>{text}</small>")
+    timer = [0]
+
+    def changed(scale):
+        if timer[0]:
+            GLib.source_remove(timer[0])
+
+        def fire():
+            timer[0] = 0
+            on_change(int(scale.get_value()))
+            return False
+        timer[0] = GLib.timeout_add(delay, fire)
+    s.connect("value-changed", changed)
+    return s
+
+
+def more(text, *cmd):
+    """'Advanced…' style button that opens a full Xfce tool."""
+    b = button(text, lambda: hc.spawn(*cmd))
+    b.set_halign(Gtk.Align.END)
+    return b
+
+
+def note(text):
+    lbl = hc.label(text, "hc-caption", wrap=True)
+    lbl.set_max_width_chars(70)
+    return lbl
+
+
+# ---------------------------------------------------------------- panes
+
+def pane_general(win):
+    light = Gtk.RadioButton.new_with_label(None, "Light")
+    dark = Gtk.RadioButton.new_with_label_from_widget(light, "Dark")
+    (dark if hc.appearance() == "dark" else light).set_active(True)
+    dark.connect("toggled", lambda b: hc.spawn("halcyon-appearance", "dark" if b.get_active() else "light"))
+    look = Gtk.Box(spacing=16)
+    look.pack_start(light, False, False, 0)
+    look.pack_start(dark, False, False, 0)
+    effects_on = hc.read(os.path.join(hc.CONFIG, "effects"), "full") != "reduced"
+
+    def set_effects(on):
+        os.makedirs(hc.CONFIG, exist_ok=True)
+        with open(os.path.join(hc.CONFIG, "effects"), "w") as f:
+            f.write("full" if on else "reduced")
+        hc.spawn("halcyon-compositor", "--restart")
+    effects = check("Animations, transparency and blur", effects_on, set_effects)
+    single = xfconf("thunar", "/misc-single-click") == "true"
+    clicks = check("Open files with a single click", single,
+                   lambda on: xfconf("thunar", "/misc-single-click", "bool", "true" if on else "false"))
+    return page(form([("Appearance", look), ("Effects", effects), ("Files", clicks)]),
+                note("Turning effects off makes older computers feel faster and saves battery. "
+                     "Low Power Mode turns them off for you."),
+                more("Fonts and Themes…", "xfce4-appearance-settings"))
+
+
+def monitor_props():
+    props = hc.run("xfconf-query", "-c", "xfce4-desktop", "-l").splitlines()
+    return [p for p in props if p.endswith("/last-image")]
+
+
+def set_wallpaper(path):
+    props = monitor_props()
+    if not props:  # first run: xfdesktop hasn't written per-monitor keys yet
+        for mon in hc.run("xrandr", "--listmonitors").splitlines()[1:]:
+            props.append(f"/backdrop/screen0/monitor{mon.split()[-1]}/workspace0/last-image")
+    for p in props:
+        xfconf("xfce4-desktop", p, "string", path)
+        xfconf("xfce4-desktop", p.replace("last-image", "image-style"), "int", "5")
+
+
+def pane_desktop(win):
+    flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.SINGLE, max_children_per_line=4,
+                       column_spacing=10, row_spacing=10, homogeneous=True, activate_on_single_click=True)
+    current = xfconf("xfce4-desktop", monitor_props()[0]) if monitor_props() else ""
+    files = []
+    for d in WALLPAPER_DIRS:
+        files += sorted(f for f in glob.glob(os.path.join(d, "*")) if f.lower().endswith(IMAGE_TYPES))
+    for f in files[:40]:
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(f, 144, 90, False)
+        except GLib.Error:
+            continue
+        child = Gtk.FlowBoxChild()
+        child.add(Gtk.Image.new_from_pixbuf(pb))
+        child.set_tooltip_text(os.path.basename(f))
+        child.path = f
+        flow.add(child)
+        if f == current:
+            flow.select_child(child)
+    flow.connect("child-activated", lambda _f, c: set_wallpaper(c.path))
+    scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+    scroller.set_min_content_height(300)
+    scroller.add(flow)
+
+    def choose():
+        dlg = Gtk.FileChooserNative.new("Choose a Picture", win, Gtk.FileChooserAction.OPEN, "Choose", "Cancel")
+        filt = Gtk.FileFilter()
+        filt.add_pixbuf_formats()
+        dlg.add_filter(filt)
+        if dlg.run() == Gtk.ResponseType.ACCEPT:
+            set_wallpaper(dlg.get_filename())
+    row = Gtk.Box(spacing=8)
+    row.pack_start(button("Choose Picture…", choose), False, False, 0)
+    row.pack_end(more("More Options…", "xfdesktop-settings"), False, False, 0)
+    return page(hc.label("Halcyon's pictures and the ones in your Pictures folder:", "hc-caption"), scroller, row)
+
+
+DOCK_FILE = os.path.join(hc.CONFIG, "dock.json")
+
+
+def dock_config():
+    cfg = {"size": 48, "magnify": False, "magnify_size": 80, "autohide": False}
+    for path in ("/usr/share/halcyon/dock-defaults.json", DOCK_FILE):
+        try:
+            with open(path) as f:
+                cfg.update(json.load(f))
+        except (OSError, ValueError):
+            pass
+    return cfg
+
+
+def dock_set(**changes):
+    """Write a dock setting; the dock notices the file change and updates at once."""
+    cfg = dock_config()
+    cfg.update(changes)
+    os.makedirs(hc.CONFIG, exist_ok=True)
+    tmp = DOCK_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, DOCK_FILE)
+
+
+def pane_dock(win):
+    cfg = dock_config()
+    size = slider(28, 96, cfg["size"], lambda v: dock_set(size=v, magnify_size=max(v, dock_config()["magnify_size"])),
+                  marks=[(28, "Small"), (96, "Large")], delay=250)
+    zoom = slider(48, 128, cfg["magnify_size"], lambda v: dock_set(magnify_size=v),
+                  marks=[(48, "Min"), (128, "Max")], delay=250)
+    zoom.set_sensitive(cfg["magnify"])
+
+    def set_zoom(on):
+        dock_set(magnify=on)
+        zoom.set_sensitive(on)
+    zoom_box = Gtk.Box(spacing=10)
+    zoom_box.pack_start(check("Magnification", cfg["magnify"], set_zoom), False, False, 0)
+    zoom_box.pack_start(zoom, False, False, 0)
+    hide = check("Automatically hide and show the Dock", cfg["autohide"], lambda on: dock_set(autohide=on))
+    return page(form([("Size", size), ("", zoom_box), ("", hide)]),
+                note("Drag an app into the Dock to keep it there, or drag it out to remove it. "
+                     "In full-screen apps, move the pointer to the bottom of the screen to show the Dock."))
+
+
+def pane_displays(win):
+    rows = []
+    level = hc.backlight()
+    if level is not None:
+        rows.append(("Brightness", slider(3, 100, level,
+                                         lambda v: hc.ok("brightnessctl", "-q", "-c", "backlight", "set", f"{v}%"),
+                                         marks=[(3, "☼"), (100, "☀")])))
+    else:
+        rows.append(("Brightness", note("This display's brightness is set with its own buttons.")))
+    return page(form(rows), more("Resolution and Arrangement…", "xfce4-display-settings"))
+
+
+def battery_health():
+    for base in glob.glob("/sys/class/power_supply/BAT*"):
+        for full, design in (("energy_full", "energy_full_design"), ("charge_full", "charge_full_design")):
+            try:
+                a, b = int(hc.read(f"{base}/{full}", "0")), int(hc.read(f"{base}/{design}", "0"))
+            except ValueError:
+                continue
+            if a and b:
+                return min(100, round(100 * a / b)), hc.read(f"{base}/cycle_count", "")
+    return None, ""
+
+
+def pane_battery(win):
+    bat = psutil.sensors_battery() if psutil else None
+    rows = []
+    if bat is not None:
+        state = "Charging" if bat.power_plugged and bat.percent < 100 else \
+            "Charged" if bat.power_plugged else "On battery"
+        left = ""
+        if not bat.power_plugged and bat.secsleft not in (psutil.POWER_TIME_UNKNOWN, psutil.POWER_TIME_UNLIMITED):
+            left = f" · about {bat.secsleft // 3600}:{bat.secsleft % 3600 // 60:02d} left"
+        rows.append(("Battery", hc.label(f"{round(bat.percent)}% · {state}{left}")))
+        health, cycles = battery_health()
+        if health is not None:
+            rows.append(("Condition", hc.label(f"{health}% of its original capacity" +
+                                                (f" · {cycles} charge cycles" if cycles and cycles != "0" else ""))))
+    rows.append(("Low Power Mode", switch(hc.low_power_on(), lambda on: hc.set_low_power(on))))
+    return page(form(rows),
+                note("Low Power Mode lowers processor speed, turns off animations and blur, and saves power on "
+                     "Wi-Fi, disks and USB. It turns on by itself at 20% and off again when you plug in."),
+                more("Sleep and Lid Options…", "xfce4-power-manager-settings"))
+
+
+def pane_sound(win):
+    vol, muted = hc.volume()
+    out = slider(0, 100, round((vol or 0) * 100),
+                 lambda v: hc.ok("wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", f"{v / 100:.2f}"))
+    mute = check("Mute", muted, lambda on: hc.ok("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if on else "0"))
+    out_row = Gtk.Box(spacing=10)
+    out_row.pack_start(out, False, False, 0)
+    out_row.pack_start(mute, False, False, 0)
+    try:
+        mic = float(hc.run("wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@").split()[1])
+    except (IndexError, ValueError):
+        mic = None
+    rows = [("Output volume", out_row)]
+    if mic is not None:
+        rows.append(("Input volume", slider(0, 100, round(min(mic, 1.0) * 100),
+                                            lambda v: hc.ok("wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", f"{v / 100:.2f}"))))
+
+    def ui_sounds(on):
+        xfconf("xsettings", "/Net/EnableEventSounds", "bool", "true" if on else "false")
+        if on:
+            GLib.timeout_add(300, lambda: hc.play_sound("bell") and False)
+
+    def volume_feedback(on):
+        if volume_plugin:
+            xfconf("xfce4-panel", volume_plugin + "/play-sound", "bool", "true" if on else "false")
+
+    def startup_chime(on):
+        if not hc.ok("pkexec", "/usr/lib/halcyon/system-setting", "startup-chime", "on" if on else "off", timeout=120):
+            chime.handler_block_by_func(on_chime)
+            chime.set_active(not on)
+            chime.handler_unblock_by_func(on_chime)
+
+    volume_plugin = next((p for p in hc.run("xfconf-query", "-c", "xfce4-panel", "-p", "/plugins", "-l", "-v").splitlines()
+                          if p.split()[-1:] == ["pulseaudio"]), "").split(" ")[0]
+    effects = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    effects.pack_start(check("Play user interface sound effects", xfconf("xsettings", "/Net/EnableEventSounds") != "false",
+                             ui_sounds), False, False, 0)
+    if volume_plugin:
+        effects.pack_start(check("Play feedback when volume is changed",
+                                 xfconf("xfce4-panel", volume_plugin + "/play-sound") == "true", volume_feedback),
+                           False, False, 0)
+    chime = Gtk.CheckButton(label="Play sound on startup", active=not os.path.exists("/etc/halcyon/no-startup-chime"))
+    on_chime = lambda b: startup_chime(b.get_active())  # noqa: E731
+    chime.connect("toggled", on_chime)
+    effects.pack_start(chime, False, False, 0)
+    rows.append(("Sound effects", effects))
+    return page(form(rows), more("Devices and Apps…", "pavucontrol"))
+
+
+def pane_network(win):
+    on, ssid = hc.wifi_state()
+    status = hc.label("")
+
+    def show():
+        o, s = hc.wifi_state()
+        status.set_markup(f"<b>Connected</b> to “{GLib.markup_escape_text(s)}”" if s else
+                          ("On, not connected" if o else "Off"))
+    show()
+
+    def toggle(state):
+        hc.ok("nmcli", "radio", "wifi", "on" if state else "off")
+        GLib.timeout_add(1500, lambda: show() and False)
+    wired = []
+    for line in hc.run("nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device").splitlines():
+        dev, kind, state, conn = (line.split(":") + ["", "", "", ""])[:4]
+        if kind == "ethernet":
+            wired.append(hc.label(f"{dev}: {'Connected' if state == 'connected' else 'Cable unplugged'}"))
+    rows = [("Wi-Fi", switch(on, toggle)), ("Status", status)]
+    for w in wired:
+        rows.append(("Ethernet", w))
+    return page(form(rows),
+                note("To join a network, click the Wi-Fi icon in the menu bar. Halcyon uses a random hardware "
+                     "address for each network, so networks can't follow you from place to place."),
+                more("Advanced…", "nm-connection-editor"))
+
+
+def pane_notifications(win):
+    dnd = xfconf("xfce4-notifyd", "/do-not-disturb") == "true"
+    return page(form([("Do Not Disturb", switch(dnd, lambda on: xfconf("xfce4-notifyd", "/do-not-disturb", "bool",
+                                                                     "true" if on else "false")))]),
+                note("While Do Not Disturb is on, notifications are kept quietly in the notification list."),
+                more("Notification Style and Apps…", "xfce4-notifyd-config"))
+
+
+CLOCK = "/plugins/plugin-10/digital-time-format"
+
+
+def pane_datetime(win):
+    now = hc.label("", "hc-heading")
+
+    def tick():
+        now.set_text(time.strftime("%A, %B %-d, %Y   %-I:%M %p"))
+        return True
+    tick()
+    GLib.timeout_add_seconds(15, tick)
+    ntp = hc.run("timedatectl", "show", "-p", "NTP", "--value") == "yes"
+    auto = check("Set date and time automatically", ntp,
+                 lambda on: hc.spawn("pkexec", "/usr/lib/halcyon/system-setting", "time-sync", "on" if on else "off"))
+    zones = Gtk.ComboBoxText.new_with_entry()
+    current = hc.run("timedatectl", "show", "-p", "Timezone", "--value")
+    for z in hc.run("timedatectl", "list-timezones").splitlines():
+        zones.append(z, z.replace("_", " "))
+    zones.set_active_id(current)
+    completion = Gtk.EntryCompletion(model=zones.get_model(), text_column=0, inline_completion=True)
+    zones.get_child().set_completion(completion)
+
+    def zone_changed(combo):
+        z = combo.get_active_id()
+        if z and z != hc.run("timedatectl", "show", "-p", "Timezone", "--value"):
+            hc.spawn("timedatectl", "set-timezone", z)
+    zones.connect("changed", zone_changed)
+    h24 = "%H" in xfconf("xfce4-panel", CLOCK)
+    clock = check("Use a 24-hour clock", h24,
+                  lambda on: xfconf("xfce4-panel", CLOCK, "string", "%a %H:%M" if on else "%a %-I:%M %p"))
+    return page(now, form([("", auto), ("Time zone", zones), ("Menu bar", clock)]))
+
+
+def pane_update(win):
+    return UpdatePane(win)
+
+
+# ---------------------------------------------------------------- Users & Groups
+
+USER_PICTURES = "/usr/share/halcyon/user-pictures"
+ACCOUNT_ICONS = "/var/lib/AccountsService/icons"
+AUTOLOGIN_CONF = "/etc/lightdm/lightdm.conf.d/60-halcyon-autologin.conf"
+
+
+def people():
+    """Real people's accounts as (pwd entry, is admin), you first."""
+    try:
+        admins = set(grp.getgrnam("sudo").gr_mem)
+    except KeyError:
+        admins = set()
+    out = [(p, p.pw_name in admins) for p in pwd.getpwall()
+           if 1000 <= p.pw_uid < 60000 and not p.pw_shell.endswith(("nologin", "false"))]
+    out.sort(key=lambda t: (t[0].pw_uid != os.getuid(), full_name(t[0]).lower()))
+    return out
+
+
+def full_name(p):
+    return p.pw_gecos.split(",")[0].strip() or p.pw_name
+
+
+def autologin_user():
+    try:
+        with open(AUTOLOGIN_CONF) as f:
+            for line in f:
+                if line.startswith("autologin-user="):
+                    return line.split("=", 1)[1].strip() or None
+    except OSError:
+        pass
+    return None
+
+
+def round_picture(name, size, path=None):
+    """A person's picture cut to a circle (the generic silhouette if they have none)."""
+    pb = None
+    for p in ([path] if path else []) + [os.path.join(ACCOUNT_ICONS, name)]:
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(p, size, size, False)
+            break
+        except (GLib.Error, TypeError):
+            continue
+    da = Gtk.DrawingArea()
+    da.set_size_request(size, size)
+    da.set_valign(Gtk.Align.CENTER)
+
+    def draw(_w, cr):
+        cr.arc(size / 2, size / 2, size / 2, 0, 2 * math.pi)
+        cr.clip()
+        if pb is not None:
+            Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+            cr.paint()
+        else:
+            cr.set_source_rgb(0.70, 0.72, 0.75)
+            cr.paint()
+            cr.set_source_rgba(1, 1, 1, 0.92)
+            cr.arc(size / 2, size * 0.40, size * 0.19, 0, 2 * math.pi)
+            cr.fill()
+            cr.save()
+            cr.translate(size / 2, size * 1.02)
+            cr.scale(size * 0.36, size * 0.33)
+            cr.arc(0, 0, 1, 0, 2 * math.pi)
+            cr.restore()
+            cr.fill()
+        return True
+    da.connect("draw", draw)
+    return da
+
+
+def user_admin(args, stdin=None, done=None):
+    """Run the account helper through pkexec off the main loop; done(ok, message) afterwards.
+    A dismissed password prompt counts as a quiet "no" (message None)."""
+    def work():
+        try:
+            r = subprocess.run(["pkexec", "/usr/lib/halcyon/user-admin", *args], input=stdin,
+                               capture_output=True, timeout=600)
+            ok, msg = r.returncode == 0, r.stderr.decode(errors="replace").strip()
+            if r.returncode in (126, 127):
+                msg = None
+        except (OSError, subprocess.SubprocessError) as e:
+            ok, msg = False, str(e)
+        if done is not None:
+            GLib.idle_add(lambda: done(ok, msg) and False)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def change_own_password(old, new):
+    """Change your own password the ordinary way (passwd), answering its prompts."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ["LC_ALL"] = "C"
+        os.execvp("passwd", ["passwd"])
+    answers, given, buf, out = [old, new, new], 0, b"", b""
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.3)
+        if not ready:
+            continue
+        try:
+            chunk = os.read(fd, 1024)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        out += chunk
+        if buf.rstrip().lower().endswith(b"password:"):
+            if given >= len(answers):
+                break  # it asked again: the new password was turned down
+            os.write(fd, answers[given].encode() + b"\n")
+            given += 1
+            buf = b""
+    try:
+        os.kill(pid, 15)
+    except ProcessLookupError:
+        pass
+    _, status = os.waitpid(pid, 0)
+    text = out.decode(errors="replace")
+    ok = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 and "successfully" in text
+    reason = next((ln.strip() for ln in text.splitlines()
+                   if ln.strip() and not ln.strip().lower().endswith("password:") and "Changing password" not in ln), "")
+    return ok, reason
+
+
+def form_dialog(parent, title, rows, ok_label):
+    """A small sheet-like dialog with a form; returns (dialog, ok button)."""
+    dlg = Gtk.Dialog(transient_for=parent, modal=True, title="")
+    dlg.set_resizable(False)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+    box.set_border_width(18)
+    box.pack_start(hc.label(title, "hc-alert-title"), False, False, 0)
+    box.pack_start(form(rows), False, False, 0)
+    dlg.get_content_area().pack_start(box, True, True, 0)
+    dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    ok = dlg.add_button(ok_label, Gtk.ResponseType.OK)
+    hc.add_class(ok, "suggested-action")
+    dlg.set_default_response(Gtk.ResponseType.OK)
+    dlg.get_action_area().set_border_width(10)
+    return dlg, ok
+
+
+def secret_entry():
+    e = Gtk.Entry(visibility=False, activates_default=True, width_chars=24)
+    e.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+    return e
+
+
+class UsersPane(Gtk.Box):
+    def __init__(self, win):
+        super().__init__(spacing=20)
+        self.win = win
+        self.set_border_width(20)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        hc.add_class(self.listbox, "hc-users-list")
+        self.listbox.connect("row-selected", self.on_selected)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, shadow_type=Gtk.ShadowType.IN)
+        sw.set_size_request(210, 330)
+        sw.add(self.listbox)
+        left.pack_start(sw, True, True, 0)
+        tools = hc.add_class(Gtk.Box(), "linked", "hc-users-tools")
+        add = Gtk.Button.new_from_icon_name("list-add-symbolic", Gtk.IconSize.MENU)
+        add.set_tooltip_text("Add an account")
+        add.connect("clicked", lambda *_: self.add_user())
+        self.remove = Gtk.Button.new_from_icon_name("list-remove-symbolic", Gtk.IconSize.MENU)
+        self.remove.set_tooltip_text("Delete the selected account")
+        self.remove.connect("clicked", lambda *_: self.delete_user())
+        tools.pack_start(add, False, False, 0)
+        tools.pack_start(self.remove, False, False, 0)
+        left.pack_start(tools, False, False, 0)
+        self.pack_start(left, False, False, 0)
+        self.detail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.pack_start(self.detail, True, True, 0)
+        self.reload()
+
+    # ---- list
+    def reload(self, select=None):
+        for row in self.listbox.get_children():
+            self.listbox.remove(row)
+        self.people = people()
+        me = os.getuid()
+        first = None
+        for header, group in (("Current User", [t for t in self.people if t[0].pw_uid == me]),
+                              ("Other Users", [t for t in self.people if t[0].pw_uid != me])):
+            if not group:
+                continue
+            h = Gtk.ListBoxRow(selectable=False, activatable=False)
+            h.add(hc.label(header, "hc-users-header"))
+            self.listbox.add(h)
+            for p, admin in group:
+                row = Gtk.ListBoxRow()
+                row.kind, row.user, row.admin = "user", p, admin
+                box = Gtk.Box(spacing=8)
+                box.set_border_width(5)
+                box.pack_start(round_picture(p.pw_name, 32), False, False, 0)
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                text.pack_start(hc.label(full_name(p)), False, False, 0)
+                text.pack_start(hc.label("Admin" if admin else "Standard", "hc-caption"), False, False, 0)
+                box.pack_start(text, True, True, 0)
+                row.add(box)
+                self.listbox.add(row)
+                if first is None or p.pw_name == select:
+                    first = row
+        opts = Gtk.ListBoxRow()
+        opts.kind, opts.user = "options", None
+        box = Gtk.Box(spacing=8)
+        box.set_border_width(8)
+        img = Gtk.Image.new_from_icon_name("go-home-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        box.pack_start(img, False, False, 0)
+        box.pack_start(hc.label("Login Options"), False, False, 0)
+        opts.add(box)
+        self.listbox.add(opts)
+        self.listbox.show_all()
+        if select == "options":
+            first = opts
+        if first is not None:
+            self.listbox.select_row(first)
+
+    def on_selected(self, _lb, row):
+        for c in self.detail.get_children():
+            self.detail.remove(c)
+        if row is None:
+            return
+        if row.kind == "options":
+            self.remove.set_sensitive(False)
+            self.show_options()
+        else:
+            self.remove.set_sensitive(row.user.pw_uid != os.getuid())
+            self.show_user(row.user, row.admin)
+        self.detail.show_all()
+
+    # ---- details
+    def show_user(self, p, admin):
+        me = p.pw_uid == os.getuid()
+        top = Gtk.Box(spacing=14)
+        pic = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+        hc.add_class(pic, "hc-users-picture")
+        pic.add(round_picture(p.pw_name, 64))
+        pic.set_tooltip_text("Change the picture")
+        pic.connect("clicked", lambda b: self.pick_picture(b, p))
+        top.pack_start(pic, False, False, 0)
+        names = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER)
+        names.pack_start(hc.label(full_name(p), "hc-users-name"), False, False, 0)
+        pw_button = button("Change Password…" if me else "Reset Password…",
+                           lambda: self.change_password(p) if me else self.reset_password(p))
+        names.pack_start(pw_button, False, False, 0)
+        top.pack_start(names, True, True, 0)
+        self.detail.pack_start(top, False, False, 0)
+
+        name_entry = Gtk.Entry(text=full_name(p), width_chars=24)
+
+        def rename(*_):
+            new = name_entry.get_text().strip()
+            if new and new != full_name(p):
+                user_admin(["fullname", p.pw_name, new], done=lambda ok, msg: self.after(ok, msg, p.pw_name))
+        name_entry.connect("activate", rename)
+        name_entry.connect("focus-out-event", lambda *_: rename() and False)
+        only_admin = admin and sum(1 for _p, a in self.people if a) <= 1
+        admin_check = Gtk.CheckButton(label="Allow this user to administer this computer", active=admin)
+        admin_check.set_sensitive(not only_admin)
+        if only_admin:
+            admin_check.set_tooltip_text("Every computer needs at least one administrator.")
+        admin_check.connect("toggled", lambda c: user_admin(["admin", p.pw_name, "on" if c.get_active() else "off"],
+                                                            done=lambda ok, msg: self.after(ok, msg, p.pw_name)))
+        rows = [("Full name", name_entry), ("Account name", hc.label(p.pw_name)), ("Home folder", hc.label(p.pw_dir)),
+                ("", admin_check)]
+        self.detail.pack_start(form(rows), False, False, 8)
+        if me:
+            self.detail.pack_start(note("This is the account you're using. Other accounts can be added with +."),
+                                   False, False, 0)
+
+    def show_options(self):
+        self.detail.pack_start(hc.label("Login Options", "hc-users-name"), False, False, 0)
+        combo = Gtk.ComboBoxText()
+        combo.append("off", "Off")
+        for p, _a in self.people:
+            combo.append(p.pw_name, full_name(p))
+        combo.set_active_id(autologin_user() or "off")
+        combo.connect("changed", lambda c: user_admin(["autologin", c.get_active_id()],
+                                                      done=lambda ok, msg: self.after(ok, msg, "options")))
+        live = os.path.isdir("/run/live/medium")
+        combo.set_sensitive(not live)
+        rows = [("Automatic login", combo)]
+        self.detail.pack_start(form(rows), False, False, 8)
+        self.detail.pack_start(note("With automatic login on, that person goes straight to their desktop when the "
+                                    "computer starts, without typing a password. Anyone who can reach the computer "
+                                    "can then use their account." if not live else
+                                    "Login options can be changed once Halcyon is installed."), False, False, 0)
+
+    def after(self, ok, msg, select=None):
+        if not ok and msg:
+            hc.alert("The change couldn't be made.", msg, ("OK",), default="OK", icon="dialog-error", parent=self.win)
+        self.reload(select)
+
+    # ---- pictures
+    def pick_picture(self, anchor, p):
+        pop = Gtk.Popover(relative_to=anchor)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(10)
+        flow = Gtk.FlowBox(max_children_per_line=6, min_children_per_line=6, selection_mode=Gtk.SelectionMode.NONE,
+                           row_spacing=4, column_spacing=4)
+        for path in sorted(glob.glob(os.path.join(USER_PICTURES, "*.png"))):
+            b = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+            hc.add_class(b, "hc-users-picture")
+            b.add(round_picture("", 48, path))
+            b.connect("clicked", lambda _b, f=path: (pop.popdown(), self.set_picture(p, f)))
+            flow.add(b)
+        box.pack_start(flow, False, False, 0)
+        other = Gtk.Button(label="Choose a File…")
+        other.connect("clicked", lambda *_: (pop.popdown(), self.choose_picture_file(p)))
+        box.pack_start(other, False, False, 0)
+        pop.add(box)
+        pop.show_all()
+        pop.popup()
+
+    def choose_picture_file(self, p):
+        dlg = Gtk.FileChooserNative(title="Choose a Picture", transient_for=self.win,
+                                    action=Gtk.FileChooserAction.OPEN, accept_label="Choose")
+        filt = Gtk.FileFilter()
+        filt.set_name("Pictures")
+        filt.add_pixbuf_formats()
+        dlg.add_filter(filt)
+        dlg.set_current_folder(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) or os.path.expanduser("~"))
+        if dlg.run() == Gtk.ResponseType.ACCEPT:
+            self.set_picture(p, dlg.get_filename())
+        dlg.destroy()
+
+    def set_picture(self, p, path):
+        try:
+            with open(path, "rb") as f:
+                data = f.read(20_000_001)
+        except OSError as e:
+            self.after(False, str(e))
+            return
+        user_admin(["picture", p.pw_name], stdin=data, done=lambda ok, msg: self.after(ok, msg, p.pw_name))
+
+    # ---- passwords
+    def change_password(self, p):
+        old, new, again = secret_entry(), secret_entry(), secret_entry()
+        dlg, ok = form_dialog(self.win, "Change your password", [("Old password", old), ("New password", new),
+                                                                  ("Verify", again)], "Change Password")
+        dlg.show_all()
+        while dlg.run() == Gtk.ResponseType.OK:
+            if new.get_text() != again.get_text() or not new.get_text():
+                hc.alert("The new passwords don't match.", "Type the same new password in both fields.", ("OK",),
+                         default="OK", icon="dialog-warning", parent=dlg)
+                continue
+            done, reason = change_own_password(old.get_text(), new.get_text())
+            if done:
+                break
+            hc.alert("Your password wasn't changed.", reason or "Check your old password and try again.", ("OK",),
+                     default="OK", icon="dialog-error", parent=dlg)
+        dlg.destroy()
+
+    def reset_password(self, p):
+        new, again = secret_entry(), secret_entry()
+        dlg, ok = form_dialog(self.win, f"Reset the password for “{full_name(p)}”",
+                              [("New password", new), ("Verify", again)], "Reset Password")
+        dlg.show_all()
+        while dlg.run() == Gtk.ResponseType.OK:
+            if new.get_text() != again.get_text() or not new.get_text():
+                hc.alert("The passwords don't match.", "Type the same password in both fields.", ("OK",),
+                         default="OK", icon="dialog-warning", parent=dlg)
+                continue
+            user_admin(["password", p.pw_name], stdin=new.get_text().encode(),
+                       done=lambda ok_, msg: self.after(ok_, msg, p.pw_name))
+            break
+        dlg.destroy()
+
+    # ---- adding and deleting
+    def add_user(self):
+        kind = Gtk.ComboBoxText()
+        kind.append("standard", "Standard")
+        kind.append("admin", "Administrator")
+        kind.set_active_id("standard")
+        full = Gtk.Entry(width_chars=24, activates_default=True, placeholder_text="Full Name")
+        account = Gtk.Entry(width_chars=24, activates_default=True)
+        pw1, pw2 = secret_entry(), secret_entry()
+        edited = [False]
+
+        def suggest(*_):
+            if not edited[0]:
+                base = "".join(ch for ch in full.get_text().lower().replace(" ", "") if ch.isalnum())[:24]
+                account.handler_block(acc_id)
+                account.set_text(base)
+                account.handler_unblock(acc_id)
+        full.connect("changed", suggest)
+        acc_id = account.connect("changed", lambda *_: edited.__setitem__(0, True))
+        dlg, ok = form_dialog(self.win, "New Account", [("New account", kind), ("Full name", full),
+                                                        ("Account name", account), ("Password", pw1),
+                                                        ("Verify", pw2)], "Create User")
+        dlg.show_all()
+        while dlg.run() == Gtk.ResponseType.OK:
+            name = account.get_text().strip()
+            problem = None
+            if not full.get_text().strip():
+                problem = "Type the person's full name."
+            elif not name or not name[0].isalpha() or not all(c.isalnum() or c in "-_" for c in name) \
+                    or name != name.lower():
+                problem = "Account names use lowercase letters and digits, and start with a letter."
+            elif pw1.get_text() != pw2.get_text() or not pw1.get_text():
+                problem = "Type the same password in both password fields."
+            if problem:
+                hc.alert("The account can't be created yet.", problem, ("OK",), default="OK", icon="dialog-warning",
+                         parent=dlg)
+                continue
+            pictures = sorted(glob.glob(os.path.join(USER_PICTURES, "*.png")))
+
+            def created(ok_, msg, name=name):
+                if ok_ and pictures:
+                    pick = pictures[sum(map(ord, name)) % len(pictures)]
+                    self.set_picture(pwd.getpwnam(name), pick)
+                else:
+                    self.after(ok_, msg, name)
+            user_admin(["add", name, full.get_text().strip(), kind.get_active_id()], stdin=pw1.get_text().encode(),
+                       done=created)
+            break
+        dlg.destroy()
+
+    def delete_user(self):
+        row = self.listbox.get_selected_row()
+        if row is None or row.kind != "user" or row.user.pw_uid == os.getuid():
+            return
+        p = row.user
+        keep = Gtk.RadioButton.new_with_label(None, "Keep the home folder (" + p.pw_dir + ")")
+        drop = Gtk.RadioButton.new_with_label_from_widget(keep, "Delete the home folder")
+        choices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        choices.pack_start(keep, False, False, 0)
+        choices.pack_start(drop, False, False, 0)
+        answer = hc.alert(f"Are you sure you want to delete the account “{full_name(p)}”?",
+                          "Choose what to do with the files in their home folder.", ("Cancel", "Delete User"),
+                          default="Delete User", icon="dialog-warning", parent=self.win, extra=choices)
+        if answer == "Delete User":
+            user_admin(["delete", p.pw_name, "delete-home" if drop.get_active() else "keep-home"],
+                       done=lambda ok, msg: self.after(ok, msg))
+
+
+def pane_users(win):
+    return UsersPane(win)
+
+
+class UpdatePane(Gtk.Box):
+    """Software Update: Halcyon's own updates (published from GitHub) and Debian's, together."""
+
+    def __init__(self, win):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        self.set_border_width(24)
+        info = dict(line.split("=", 1) for line in hc.read("/usr/share/halcyon/build-info").splitlines() if "=" in line)
+        head = Gtk.Box(spacing=16)
+        head.pack_start(Gtk.Image.new_from_icon_name("halcyon-logo", Gtk.IconSize.DIALOG), False, False, 0)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        os_name = hc.run("sh", "-c", ". /etc/os-release && echo \"$NAME $VERSION\"") or "Halcyon OS"
+        texts.pack_start(hc.label(f"<b>{GLib.markup_escape_text(os_name)}</b>", markup=True), False, False, 0)
+        if info.get("HALCYON_BUILD"):
+            texts.pack_start(hc.label(f"Build {info['HALCYON_BUILD']} · {info.get('UPDATE_CHANNEL', 'stable')} updates",
+                                      "hc-caption"), False, False, 0)
+        self.status = hc.label("Checking for updates…")
+        texts.pack_start(self.status, False, False, 0)
+        head.pack_start(texts, True, True, 0)
+        self.action = Gtk.Button(label="Check Now")
+        self.action.set_valign(Gtk.Align.CENTER)
+        self.action.connect("clicked", lambda *_: self.on_action())
+        head.pack_end(self.action, False, False, 0)
+        self.pack_start(head, False, False, 0)
+        self.progress = Gtk.ProgressBar(show_text=False, no_show_all=True)
+        self.pack_start(self.progress, False, False, 0)
+        self.details = hc.label("", wrap=True)
+        self.details.set_selectable(True)
+        self.pack_start(self.details, False, False, 0)
+        auto = hc.read("/etc/apt/apt.conf.d/20auto-upgrades").find('Unattended-Upgrade "1"') >= 0
+        self.pack_start(check("Automatically install security updates", auto,
+                              lambda on: hc.spawn("pkexec", "/usr/lib/halcyon/system-setting", "auto-updates",
+                                                  "on" if on else "off")), False, False, 0)
+        self.pack_start(note("Halcyon updates are built from the project's GitHub page each time a change is "
+                             "merged. Security fixes come straight from Debian. Nothing about you is sent."),
+                        False, False, 0)
+        self.pending = []
+        GLib.idle_add(self.check)
+
+    def run_root(self, helper, on_line, on_done):
+        try:
+            proc = Gio.Subprocess.new(["pkexec", helper], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
+        except GLib.Error as e:
+            on_done(False, e.message)
+            return
+        stream = Gio.DataInputStream.new(proc.get_stdout_pipe())
+        tail = []
+
+        def read_line(src, res):
+            line, _ = src.read_line_finish_utf8(res)
+            if line is None:
+                proc.wait_async(None, lambda p, r: (p.wait_finish(r), on_done(p.get_successful(), "\n".join(tail[-3:]))))
+                return
+            tail.append(line)
+            on_line(line)
+            src.read_line_async(GLib.PRIORITY_DEFAULT, None, read_line)
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, read_line)
+
+    def busy(self, text):
+        self.status.set_text(text)
+        self.action.set_sensitive(False)
+        self.progress.show()
+        self.progress.pulse()
+
+    def check(self):
+        self.busy("Checking for updates…")
+        self.run_root("/usr/lib/halcyon/updates-check", lambda _l: self.progress.pulse(), self.checked)
+        return False
+
+    def checked(self, ok, err):
+        self.progress.hide()
+        self.action.set_sensitive(True)
+        if not ok:
+            self.status.set_text("Couldn't check for updates. Are you connected to the internet?")
+            self.action.set_label("Check Now")
+            return
+        self.pending = [l.split("/")[0] for l in hc.run("apt", "list", "--upgradable", timeout=20).splitlines()
+                        if "/" in l and not l.startswith("Listing")]
+        if not self.pending:
+            self.status.set_text("Your computer is up to date.")
+            self.details.set_text("")
+            self.action.set_label("Check Now")
+            return
+        n = len(self.pending)
+        self.status.set_markup(f"<b>{n} update{'s' if n != 1 else ''} available</b>")
+        lines = []
+        if "halcyon-desktop" in self.pending:
+            notes = [l.strip()[2:] for l in hc.run("apt-cache", "show", "--no-all-versions", "halcyon-desktop").splitlines()
+                     if l.startswith(" * ")]
+            lines.append("What's new in Halcyon:")
+            lines += [f"  •  {n}" for n in notes] or ["  •  Improvements and fixes"]
+        others = [p for p in self.pending if p != "halcyon-desktop"]
+        if others:
+            lines.append(f"Debian updates ({len(others)}): " + ", ".join(others[:12]) + (" …" if len(others) > 12 else ""))
+        self.details.set_text("\n".join(lines))
+        self.action.set_label("Update Now")
+
+    def on_action(self):
+        if self.action.get_label() != "Update Now":
+            self.check()
+            return
+        self.busy("Installing updates…")
+        self.progress.set_fraction(0)
+
+        def line(text):
+            parts = text.split(":")
+            if parts[0] in ("pmstatus", "dlstatus") and len(parts) >= 4:
+                try:
+                    pct = float(parts[2]) / 100
+                except ValueError:
+                    return
+                self.progress.set_fraction(pct * 0.3 if parts[0] == "dlstatus" else 0.3 + pct * 0.7)
+                self.status.set_text(("Downloading" if parts[0] == "dlstatus" else "Installing") + "…  " + parts[3][:60])
+        self.run_root("/usr/lib/halcyon/updates-install", line, self.installed)
+
+    def installed(self, ok, err):
+        self.progress.hide()
+        self.action.set_sensitive(True)
+        self.action.set_label("Check Now")
+        if ok:
+            reboot = os.path.exists("/run/reboot-required") or os.path.exists("/var/run/reboot-required")
+            self.status.set_text("Updates installed." + (" Restart to finish." if reboot else ""))
+            self.details.set_text("")
+        else:
+            self.status.set_text("Some updates couldn't be installed.")
+            self.details.set_text(err)
+
+
+# (section, id, title, icon names to try, search words, builder or command)
+PANES = [
+    ("personal", "general", "General", ["preferences-system"], "appearance dark light theme effects", pane_general),
+    ("personal", "desktop", "Desktop", ["preferences-desktop-wallpaper"], "wallpaper background picture", pane_desktop),
+    ("personal", "dock", "Dock", ["preferences-desktop-theme", "preferences-desktop"], "dock size magnification hide", pane_dock),
+    ("personal", "notifications", "Notifications", ["preferences-system-notifications"], "do not disturb alerts", pane_notifications),
+    ("personal", "privacy", "Privacy & Security", ["security-high"], "firewall camera microphone permissions", ("halcyon-privacy",)),
+    ("hardware", "displays", "Displays", ["preferences-desktop-display"], "brightness resolution monitor screen", pane_displays),
+    ("hardware", "battery", "Battery", ["battery", "preferences-system-power"], "energy low power sleep lid", pane_battery),
+    ("hardware", "keyboard", "Keyboard", ["preferences-desktop-keyboard"], "shortcuts layout typing", ("xfce4-keyboard-settings",)),
+    ("hardware", "mouse", "Mouse", ["input-mouse"], "pointer cursor speed", ("xfce4-mouse-settings",)),
+    ("hardware", "trackpad", "Trackpad", ["input-touchpad"], "touchpad tap scroll", ("xfce4-mouse-settings",)),
+    ("hardware", "sound", "Sound", ["preferences-desktop-sound", "audio-speakers"], "volume speaker microphone output input", pane_sound),
+    ("internet", "network", "Network", ["preferences-system-network", "network-wireless"], "wifi wi-fi ethernet vpn internet", pane_network),
+    ("internet", "bluetooth", "Bluetooth", ["bluetooth"], "devices headphones pair", ("blueman-manager",)),
+    ("system", "users", "Users & Groups", ["system-users", "preferences-system-users", "avatar-default"],
+     "accounts people password login picture administrator", pane_users),
+    ("system", "datetime", "Date & Time", ["preferences-system-time"], "clock time zone 24-hour", pane_datetime),
+    ("system", "update", "Software Update", ["system-software-update"], "updates upgrade security", pane_update),
+    ("system", "defaults", "Default Apps", ["preferences-desktop-default-applications"], "browser mail open with", ("xfce4-mime-settings",)),
+    ("system", "accessibility", "Accessibility", ["preferences-desktop-accessibility"], "zoom contrast keys", ("xfce4-accessibility-settings",)),
+    ("system", "about", "About Halcyon", ["halcyon-logo", "computer"], "version computer system info", ("halcyon-about",)),
+    ("system", "advanced", "Advanced", ["preferences-system", "applications-other"], "xfce settings editor", ("xfce4-settings-manager",)),
+]
+BY_ID = {p[1]: p for p in PANES}
+
+
+def icon_for(names, size=40):
+    theme = Gtk.IconTheme.get_default()
+    for n in names:
+        if theme.has_icon(n):
+            return Gtk.Image.new_from_icon_name(n, Gtk.IconSize.DIALOG), n
+    return Gtk.Image.new_from_icon_name("applications-other", Gtk.IconSize.DIALOG), "applications-other"
+
+
+class Settings(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Settings")
+        self.set_default_size(680, -1)
+        self.set_resizable(False)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.history, self.ahead = [], []
+        self.current = "grid"
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(root)
+        # One unified bar: traffic lights, back/forward, Show All, the title, search.
+        bar = self.header = hc.add_class(hc.titlebar(self, "Settings"), "hc-prefs-bar")
+        nav = hc.add_class(Gtk.Box(valign=Gtk.Align.CENTER), "linked")
+        self.back = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.MENU)
+        self.fwd = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.MENU)
+        self.back.connect("clicked", lambda *_: self.go_back())
+        self.fwd.connect("clicked", lambda *_: self.go_forward())
+        nav.pack_start(self.back, False, False, 0)
+        nav.pack_start(self.fwd, False, False, 0)
+        bar.pack_start(nav)
+        show_all = Gtk.Button.new_from_icon_name("view-app-grid-symbolic", Gtk.IconSize.MENU)
+        show_all.set_valign(Gtk.Align.CENTER)
+        show_all.set_tooltip_text("Show All")
+        show_all.connect("clicked", lambda *_: self.show_pane("grid"))
+        bar.pack_start(show_all)
+        self.search = Gtk.SearchEntry(placeholder_text="Search")
+        self.search.set_width_chars(18)
+        self.search.set_valign(Gtk.Align.CENTER)
+        self.search.connect("search-changed", lambda *_: self.filter())
+        self.search.connect("activate", lambda *_: self.open_first_match())
+        bar.pack_end(self.search)
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=150,
+                               vhomogeneous=False, hhomogeneous=True)
+        self.stack.set_size_request(680, -1)
+        self.stack.add_named(self.build_grid(), "grid")
+        root.pack_start(self.stack, True, True, 0)
+        self.connect("key-press-event", self.on_key)
+        self.update_nav()
+        self.show_all()
+
+    def build_grid(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.items = []
+        sections = []
+        for p in PANES:
+            if not sections or sections[-1][0] != p[0]:
+                sections.append((p[0], []))
+            sections[-1][1].append(p)
+        for i, (_name, panes) in enumerate(sections):
+            flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=8,
+                               min_children_per_line=8, homogeneous=True, row_spacing=6, column_spacing=0)
+            flow.set_border_width(10)
+            row = hc.add_class(Gtk.Box(), "hc-prefs-row", "hc-prefs-alt" if i % 2 == 0 else "hc-prefs-plain")
+            row.pack_start(flow, True, True, 0)
+            for p in panes:
+                item = hc.add_class(Gtk.Button(relief=Gtk.ReliefStyle.NONE), "flat", "hc-prefs-item")
+                inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                img, _ = icon_for(p[3])
+                img.set_pixel_size(40)
+                inner.pack_start(img, False, False, 0)
+                lbl = hc.label(p[2], xalign=0.5)
+                lbl.set_justify(Gtk.Justification.CENTER)
+                lbl.set_line_wrap(True)
+                lbl.set_max_width_chars(10)
+                lbl.set_lines(2)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                inner.pack_start(lbl, False, False, 0)
+                item.add(inner)
+                item.connect("clicked", lambda _b, pid=p[1]: self.show_pane(pid))
+                flow.add(item)
+                self.items.append((p, item))
+            box.pack_start(row, False, False, 0)
+            if i < len(sections) - 1:
+                box.pack_start(Gtk.Separator(), False, False, 0)
+        return box
+
+    # ---------------------------------------------------------------- navigation
+
+    def show_pane(self, pid, record=True):
+        if pid != "grid":
+            p = BY_ID.get(pid)
+            if p is None:
+                return
+            if isinstance(p[5], tuple):  # opens another app
+                hc.spawn(*p[5])
+                return
+            if self.stack.get_child_by_name(pid) is None:
+                content = p[5](self)
+                content.show_all()
+                self.stack.add_named(content, pid)
+            self.set_title(p[2])
+            self.header.set_title(p[2])
+        else:
+            self.set_title("Settings")
+            self.header.set_title("Settings")
+        if record and pid != self.current:
+            self.history.append(self.current)
+            self.ahead.clear()
+        self.current = pid
+        self.stack.set_visible_child_name(pid)
+        self.resize(680, 1)  # shrink to fit the new pane
+        self.update_nav()
+
+    def go_back(self):
+        if self.history:
+            self.ahead.append(self.current)
+            self.show_pane(self.history.pop(), record=False)
+
+    def go_forward(self):
+        if self.ahead:
+            self.history.append(self.current)
+            self.show_pane(self.ahead.pop(), record=False)
+
+    def update_nav(self):
+        self.back.set_sensitive(bool(self.history))
+        self.fwd.set_sensitive(bool(self.ahead))
+
+    def matches(self, p, text):
+        return text in p[2].lower() or any(w.startswith(text) for w in p[4].split())
+
+    def filter(self):
+        text = self.search.get_text().strip().lower()
+        if text and self.current != "grid":
+            self.show_pane("grid")
+        for p, item in self.items:
+            item.set_opacity(1.0 if not text or self.matches(p, text) else 0.25)
+
+    def open_first_match(self):
+        text = self.search.get_text().strip().lower()
+        for p, _item in self.items:
+            if text and self.matches(p, text):
+                self.show_pane(p[1])
+                return
+
+    def on_key(self, _w, event):
+        ctrl = event.state & Gdk.ModifierType.CONTROL_MASK
+        if ctrl and event.keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.search.grab_focus()
+            return True
+        if ctrl and event.keyval in (Gdk.KEY_l, Gdk.KEY_L):
+            self.show_pane("grid")
+            return True
+        if event.keyval == Gdk.KEY_Escape and self.search.get_text():
+            self.search.set_text("")
+            return True
+        return False
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.Settings", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.window = None
+
+    def do_command_line(self, cmdline):
+        args = cmdline.get_arguments()[1:]
+        if self.window is None:
+            self.window = Settings(self)
+        if args:
+            self.window.show_pane(args[0])
+        self.window.present()
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(hc.main(lambda: App().run(sys.argv), "halcyon-settings"))

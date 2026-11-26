@@ -68,8 +68,13 @@ update_rootfs() {
     cp /etc/resolv.conf "$R/etc/resolv.conf"
     local apt="chroot $R env DEBIAN_FRONTEND=noninteractive apt-get -y -o APT::Install-Recommends=false"
     $apt update -qq
-    [ -n "$removed" ] && $apt purge $removed
+    # A customize run that needed packages not installed yet leaves halcyon-desktop half-configured,
+    # which makes apt refuse everything. Take it out; the customize stage installs it again.
+    if ! chroot "$R" dpkg-query -W -f='${Status}' halcyon-desktop 2>/dev/null | grep -q "ok installed"; then
+        chroot "$R" dpkg --remove --force-depends halcyon-desktop >/dev/null 2>&1 || true
+    fi
     [ -n "$added" ] && $apt install $added
+    [ -n "$removed" ] && $apt purge $removed
     $apt autoremove --purge
     $apt clean
     umount_chroot
@@ -108,8 +113,19 @@ stage_customize() {
     python3 "$SRC/assets/generate.py" "$WORK/assets" "$VERSION"
 
     log "applying overlay"
+    # The live-USB-only files come from here; everything else is (re)installed by the package below.
     rsync -a --no-owner --no-group "$SRC/overlay/" "$R/"
     rsync -a --no-owner --no-group "$WORK/assets/rootfs/" "$R/"
+
+    local deb_version deb
+    deb_version="${HALCYON_DEB_VERSION:-$(sh "$SRC/build/version.sh")}"
+    log "installing halcyon-desktop $deb_version"
+    rm -rf "$WORK/deb"
+    deb="$(bash "$SRC/build/make-deb.sh" "$ARCH" "$deb_version" "$WORK/deb" "$WORK/assets")"
+    cp "$deb" "$R/tmp/halcyon-desktop.deb"
+    chroot "$R" env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive \
+        dpkg -i --force-confnew /tmp/halcyon-desktop.deb
+    rm -rf "$R/tmp/halcyon-desktop.deb" "$WORK/deb"
 
     log "configuring system inside chroot"
     cp "$SRC/build/chroot-setup.sh" "$R/tmp/chroot-setup.sh"

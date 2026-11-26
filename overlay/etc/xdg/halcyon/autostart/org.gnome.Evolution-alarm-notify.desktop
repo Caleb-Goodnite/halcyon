@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar reminders
+Exec=/usr/libexec/evolution-data-server/evolution-alarm-notify
+# Off by default: it keeps the calendar and address-book services (~150 MB) running all day.
+Hidden=true

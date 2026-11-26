@@ -1,0 +1,11 @@
+[Unit]
+Description=Give new Halcyon accounts a picture
+After=local-fs.target live-config.service systemd-user-sessions.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/halcyon/assign-user-pictures
+
+[Install]
+WantedBy=multi-user.target

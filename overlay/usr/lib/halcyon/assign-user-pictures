@@ -1,0 +1,20 @@
+#!/bin/sh
+# Gives each person's account one of Halcyon's pictures if it has none yet (accounts made by the
+# installer, the live session, or adduser). The login window and Settings show it; change it in
+# Settings > Users & Groups. Runs at boot and on updates; never replaces a chosen picture.
+icons=/var/lib/AccountsService/icons users=/var/lib/AccountsService/users pics=/usr/share/halcyon/user-pictures
+set -- "$pics"/*.png
+[ -e "$1" ] || exit 0
+mkdir -p "$icons" "$users"
+chmod 755 "$icons"
+chmod 700 "$users"
+getent passwd | while IFS=: read -r name _ uid _ _ _ shell; do
+    [ "$uid" -ge 1000 ] 2>/dev/null && [ "$uid" -lt 60000 ] || continue
+    case "$shell" in *nologin|*false) continue ;; esac
+    [ -e "$icons/$name" ] && continue
+    i=$(( $(printf '%s' "$name" | cksum | cut -d' ' -f1) % $# + 1 ))
+    eval "pic=\${$i}"
+    cp "$pic" "$icons/$name" && chmod 644 "$icons/$name"
+    [ -e "$users/$name" ] || printf '[User]\nIcon=%s\nSystemAccount=false\n' "$icons/$name" > "$users/$name"
+done
+exit 0

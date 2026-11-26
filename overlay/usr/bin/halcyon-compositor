@@ -1,28 +1,101 @@
-#!/bin/sh
-# Smooth effects (animations, blur, rounded corners) with picom when the hardware can
-# handle it; otherwise, or in Low Power Mode, xfwm4's light built-in compositor.
-#   ~/.config/halcyon/effects: "full" (default) or "reduced"
-[ "$1" = "--restart" ] && { pkill -x picom; sleep 0.3; }
-effects=$(cat "$HOME/.config/halcyon/effects" 2>/dev/null || echo full)
-basic() { pkill -x picom; xfconf-query -c xfwm4 -p /general/use_compositing -s true; exit 0; }
-[ "$effects" = reduced ] && basic
-[ "$(cat /run/halcyon/power-mode 2>/dev/null)" = power-saver ] && basic
-pgrep -x picom >/dev/null && exit 0
+#!/bin/bash
+# Starts and looks after the compositor: window shadows, rounded corners, frosted menus, animations.
+#
+#   halcyon-compositor            start (does nothing if one is already being looked after)
+#   halcyon-compositor --restart  re-read the effects setting and Low Power Mode, then start again
+#
+# picom draws everything when it can: with OpenGL when there is a GPU, otherwise (or if that
+# fails) with XRender. If picom can't start or keeps
+# crashing, Xfce's own compositor takes over, so windows always keep their shadows and nothing
+# that expects transparency (the dock, menus) ends up drawn on black.
+run="${XDG_RUNTIME_DIR:-/tmp}"
+log="$run/halcyon-picom.log"
+conf=/usr/share/halcyon/picom.conf
+
+xfwm() { xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s "$1" 2>/dev/null; }
+wants_basic() {
+    [ "$(cat "$HOME/.config/halcyon/effects" 2>/dev/null)" = reduced ] && return 0
+    [ "$(cat /run/halcyon/power-mode 2>/dev/null)" = power-saver ] && return 0
+    return 1
+}
+basic() { pkill -x picom; xfwm true; }
+# A compositor that runs but shows nothing (seen with OpenGL on some virtual and very old GPUs)
+# is worse than none: sample the screen and call it broken if it is almost entirely black.
+screen_is_black() {
+    python3 - <<'PY' 2>/dev/null
+import gi
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GdkPixbuf
+root = Gdk.get_default_root_window()
+pb = Gdk.pixbuf_get_from_window(root, 0, 0, root.get_width(), root.get_height())
+pb = pb.scale_simple(64, 40, GdkPixbuf.InterpType.NEAREST)
+px, n, rs = pb.get_pixels(), pb.get_n_channels(), pb.get_rowstride()
+black = sum(1 for y in range(40) for x in range(64) if max(px[y * rs + x * n:y * rs + x * n + 3]) < 10)
+raise SystemExit(0 if black > 64 * 40 * 0.95 else 1)
+PY
+}
+
+if [ "$1" = "--restart" ]; then
+    # The watcher (if running) notices picom going away and re-reads the settings itself.
+    pkill -x picom
+    sleep 0.5
+fi
+
+if wants_basic; then
+    basic
+    exit 0
+fi
+
+# One watcher per session.
+exec 9>"$run/halcyon-compositor.lock"
+flock -n 9 || exit 0
+pkill -x picom   # a stray one (e.g. a distro autostart) would block ours
+sleep 0.3
+
+# picom 12.5 on the XRender backend segfaults with rounded corners, and as soon as any window
+# asks for background blur (the menu bar, every menu and tooltip), so that one runs without both.
+xr_conf="$run/halcyon-picom-xrender.conf"
+sed -e 's/^corner-radius = [0-9]*;/corner-radius = 0;/' -e 's/ corner-radius = [0-9]*;//g' \
+    -e 's/^blur-method = .*/blur-method = "none";/' -e 's/blur-background = true/blur-background = false/g' \
+    "$conf" > "$xr_conf"
 
 backends=xrender
 ls /dev/dri/renderD* >/dev/null 2>&1 && backends="glx xrender"
-xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s false
-log="${XDG_RUNTIME_DIR:-/tmp}/halcyon-picom.log"
+crashes=0
 for b in $backends; do
-    extra=""
-    [ "$b" = xrender ] && extra="--blur-method none"
-    # xfwm4 may need a moment to release the screen; retry before giving up on this backend.
-    for attempt in 1 2 3 4; do
-        picom --config /usr/share/halcyon/picom.conf --backend "$b" $extra >"$log" 2>&1 &
+    c=$conf; [ "$b" = xrender ] && c=$xr_conf
+    tries=0
+    while :; do
+        xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1 || exit 0   # the session has ended
+        wants_basic && { basic; exit 0; }
+        xfwm false
+        sleep 0.3
+        start=$(date +%s)
+        picom --config "$c" --backend "$b" >"$log" 2>&1 9>&- &
         pid=$!
-        sleep 2
-        kill -0 "$pid" 2>/dev/null && exit 0
-        grep -q "Another composite manager" "$log" || break
+        sleep 3
+        if kill -0 "$pid" 2>/dev/null && screen_is_black; then
+            echo "halcyon-compositor: $b backend shows a black screen here, not using it" >>"$log"
+            kill "$pid"; wait "$pid"
+            break
+        fi
+        wait "$pid"
+        rc=$?
+        lived=$(( $(date +%s) - start ))
+        # Stopped on purpose (--restart, logout, Low Power Mode): re-check the settings and go again.
+        if [ "$rc" -eq 143 ] || [ "$rc" -eq 0 ]; then
+            sleep 0.5
+            continue
+        fi
+        # Another compositor still holds the screen (xfwm4 letting go takes a moment): retry.
+        if grep -q "Another composite manager" "$log" && [ "$tries" -lt 5 ]; then
+            tries=$((tries + 1)); sleep 1; continue
+        fi
+        # Failed straight away: this backend doesn't work here, try the next one.
+        [ "$lived" -lt 5 ] && break
+        # Crashed after running for a while: restart it, but don't loop forever.
+        crashes=$((crashes + 1))
+        [ "$crashes" -ge 3 ] && break
         sleep 1
     done
 done

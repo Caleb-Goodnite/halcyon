@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=DMS
+GenericName=Disk Management System
+Comment=Check, repair, erase and partition disks and USB drives
+Exec=halcyon-dms
+Icon=halcyon-dms
+Categories=System;Utility;
+Keywords=disk;disks;drive;usb;partition;format;erase;repair;first aid;mount;eject;utility;
+Terminal=false
+StartupNotify=true
+StartupWMClass=halcyon-dms

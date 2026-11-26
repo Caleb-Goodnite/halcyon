@@ -1,0 +1,21 @@
+#!/bin/sh
+# Notices when the computer wasn't shut down properly (power cut, power button held down, a
+# system freeze or kernel panic), so the next login can say so instead of acting as if nothing
+# happened. Run by halcyon-shutdown-check.service: "start" at boot, "stop" at a proper shutdown.
+mark=/var/lib/halcyon/running
+case "$1" in
+    start)
+        mkdir -p /var/lib/halcyon /run/halcyon
+        if [ -e "$mark" ]; then
+            # the agent of whoever logs in next shows "Your computer wasn't shut down properly."
+            cp "$mark" /run/halcyon/unclean-shutdown 2>/dev/null || : > /run/halcyon/unclean-shutdown
+            chmod 644 /run/halcyon/unclean-shutdown
+            logger -t halcyon "the previous session ended without a proper shut down"
+        fi
+        date +%s > "$mark"
+        ;;
+    stop)
+        rm -f "$mark"
+        ;;
+esac
+exit 0

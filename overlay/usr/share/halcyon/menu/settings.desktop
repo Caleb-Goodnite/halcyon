@@ -1,5 +1,5 @@
 [Desktop Entry]
 Type=Application
 Name=Settings…
-Exec=xfce4-settings-manager
+Exec=halcyon-settings
 Icon=preferences-system

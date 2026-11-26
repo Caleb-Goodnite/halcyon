@@ -1,0 +1,1216 @@
+#!/usr/bin/python3
+"""Halcyon Dock.
+
+A flat, frosted 2-D dock in the spirit of the 2014-era Mac: apps you keep, running apps with
+a small dot under them, a divider, then the Trash. Launching an app bounces its icon until a
+window appears, icons darken while pressed, names appear in a little bubble above the icon,
+and magnification is optional. Drag icons to reorder them or off the dock to remove them; drop
+files on an app to open them with it, or on the Trash to throw them away.
+
+Nothing runs while the dock is still: it follows window events and only animates on demand.
+Settings live in ~/.config/halcyon/dock.json (Settings > Dock edits them)."""
+import json
+import math
+import os
+import sys
+import time
+import urllib.parse
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Wnck", "3.0")
+gi.require_version("GdkX11", "3.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, GdkPixbuf, GdkX11, Gio, GLib, Gtk, Pango, PangoCairo, Wnck  # noqa: E402
+import cairo  # noqa: E402
+
+CONFIG_FILE = os.path.join(hc.CONFIG, "dock.json")
+DEFAULTS_FILE = "/usr/share/halcyon/dock-defaults.json"
+TRASH_DIR = os.path.expanduser("~/.local/share/Trash")
+INTERPRETERS = ("python", "perl", "ruby", "node", "env", "sh", "bash", "pkexec")
+CALENDAR_ID = "org.gnome.Calendar"
+NO_WINDOW_APPS = {"halcyon-apps", "halcyon-overview", "halcyon-search", "halcyon-control-center"}
+DEFAULTS = {
+    "size": 48, "magnify": False, "magnify_size": 80, "autohide": False,
+    "pinned": ["thunar", "halcyon-apps", "firefox-esr", "org.xfce.mousepad", "xfce4-terminal",
+               "halcyon-overview", "halcyon-settings"],
+}
+LAUNCH_PERIOD, LAUNCH_HEIGHT, LAUNCH_TIMEOUT = 0.58, 0.48, 12.0   # seconds, x icon size, seconds
+URGENT_PERIOD, URGENT_HEIGHT, URGENT_BOUNCES = 0.62, 0.72, 3
+
+
+def now():
+    return time.monotonic()
+
+
+def desktop_info(app_id):
+    try:
+        return Gio.DesktopAppInfo.new(app_id + ".desktop")
+    except TypeError:
+        return None
+
+
+# ---------------------------------------------------------------- matching windows to apps
+
+class AppIndex:
+    """Finds the installed app a window belongs to (by class, StartupWMClass or program name)."""
+
+    def __init__(self):
+        self.cache = {}
+        self.by_wmclass, self.by_exec = {}, {}
+        for info in Gio.AppInfo.get_all():
+            if not isinstance(info, Gio.DesktopAppInfo):
+                continue
+            app_id = info.get_id()[:-len(".desktop")] if info.get_id() else None
+            if not app_id:
+                continue
+            wmc = info.get_startup_wm_class()
+            if wmc:
+                self.by_wmclass.setdefault(wmc.lower(), app_id)
+            exe = os.path.basename((info.get_executable() or "").strip())
+            if exe and not exe.startswith(INTERPRETERS):
+                self.by_exec.setdefault(exe.lower(), app_id)
+
+    @staticmethod
+    def program(pid):
+        """The program a process runs; for scripts (python3 /usr/bin/x) the script's name."""
+        try:
+            exe = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+            if exe.startswith(INTERPRETERS):
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    args = f.read().split(b"\0")
+                script = next((a for a in args[1:] if a and not a.startswith(b"-")), b"")
+                exe = os.path.basename(script.decode(errors="ignore")) or exe
+            return exe
+        except OSError:
+            return ""
+
+    def match(self, win):
+        names = [n for n in (win.get_class_group_name(), win.get_class_instance_name()) if n]
+        key = tuple(names)
+        if key in self.cache:
+            return self.cache[key]
+        found = None
+        for n in names:
+            low = n.lower()
+            for cand in (n, low, low.replace(" ", "-"), "org.xfce." + low, "org.gnome." + low.capitalize()):
+                if desktop_info(cand) is not None:
+                    found = cand
+                    break
+            found = found or self.by_wmclass.get(low) or self.by_exec.get(low)
+            if found:
+                break
+        if not found:
+            exe = self.program(win.get_pid())
+            if exe:
+                found = exe if desktop_info(exe) is not None else self.by_exec.get(exe.lower())
+        self.cache[key] = found or ("wm:" + (names[0] if names else str(win.get_xid())))
+        return self.cache[key]
+
+
+# ---------------------------------------------------------------- model
+
+class Item:
+    def __init__(self, kind, app_id=None, pinned=False):
+        self.kind = kind            # "app", "sep" or "trash"
+        self.app_id = app_id
+        self.info = desktop_info(app_id) if kind == "app" and not app_id.startswith("wm:") else None
+        self.pinned = pinned
+        self.windows = []           # Wnck windows, most recent first
+        self.bounce = None          # (start, period, height, cycles or None, stop_requested)
+        self.launched_at = 0.0
+
+    @property
+    def name(self):
+        if self.kind == "trash":
+            return "Trash"
+        if self.info is not None:
+            return self.info.get_name() or self.info.get_display_name()
+        return self.windows[0].get_class_group_name() if self.windows else self.app_id[3:]
+
+    def running(self):
+        return bool(self.windows)
+
+
+class Dock:
+    def __init__(self):
+        self.views = []
+        self.index = AppIndex()
+        self.config = self.load_config()
+        self.items = []
+        self.by_xid = {}
+        self.trash_full = False
+        self.own_write = 0.0
+        for app_id in self.config["pinned"]:
+            if desktop_info(app_id) is not None:
+                self.items.append(Item("app", app_id, pinned=True))
+        self.items += [Item("sep"), Item("trash")]
+        self.screen = Wnck.Screen.get_default()
+        self.screen.force_update()
+        for win in self.screen.get_windows_stacked():   # bottom to top: the newest ends up first
+            self.add_window(win, startup=True)
+        self.screen.connect("window-opened", lambda _s, w: self.add_window(w))
+        self.screen.connect("window-closed", lambda _s, w: self.remove_window(w))
+        self.screen.connect("active-window-changed", lambda *_: self.on_active())
+        self.watch_files()
+        self.check_trash()
+
+    # ---- config
+    def load_config(self):
+        cfg = dict(DEFAULTS)
+        for path in (DEFAULTS_FILE, CONFIG_FILE):
+            try:
+                with open(path) as f:
+                    cfg.update(json.load(f))
+            except (OSError, ValueError):
+                pass
+        cfg["size"] = max(24, min(96, int(cfg["size"])))
+        cfg["magnify_size"] = max(cfg["size"], min(128, int(cfg["magnify_size"])))
+        return cfg
+
+    def save_config(self):
+        self.config["pinned"] = [i.app_id for i in self.items if i.kind == "app" and i.pinned]
+        os.makedirs(hc.CONFIG, exist_ok=True)
+        tmp = CONFIG_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.config, f, indent=2)
+        os.replace(tmp, CONFIG_FILE)
+        self.own_write = now()
+
+    def watch_files(self):
+        self.monitors = []
+
+        def watch(path, cb, directory=False):
+            gf = Gio.File.new_for_path(path)
+            try:
+                m = gf.monitor_directory(Gio.FileMonitorFlags.NONE, None) if directory else \
+                    gf.monitor_file(Gio.FileMonitorFlags.NONE, None)
+            except GLib.Error:
+                return
+            m.set_rate_limit(300)
+            m.connect("changed", lambda *_: cb())
+            self.monitors.append(m)
+        os.makedirs(hc.CONFIG, exist_ok=True)
+        watch(CONFIG_FILE, self.on_config_file)
+        watch(os.path.join(hc.CONFIG, "appearance"), lambda: self.changed(backdrop=True))
+        os.makedirs(os.path.join(TRASH_DIR, "files"), exist_ok=True)
+        watch(os.path.join(TRASH_DIR, "files"), self.check_trash, directory=True)
+        # wallpaper changes (xfconf tells everyone over D-Bus)
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.signal_subscribe(None, "org.xfce.Xfconf", "PropertyChanged", "/org/xfce/Xfconf", None,
+                             Gio.DBusSignalFlags.NONE, self.on_xfconf)
+
+    def on_xfconf(self, _conn, _sender, _path, _iface, _signal, params):
+        channel, prop = params[0], params[1]
+        if channel == "xfce4-desktop" and prop.endswith("last-image"):
+            GLib.timeout_add(250, lambda: self.changed(backdrop=True) and False)
+
+    def on_config_file(self):
+        if now() - self.own_write < 1.5:
+            return
+        old_pinned = self.config["pinned"]
+        self.config = self.load_config()
+        if self.config["pinned"] != old_pinned:
+            self.rebuild_pinned(self.config["pinned"])
+        self.changed(geometry=True)
+
+    def rebuild_pinned(self, pinned):
+        keep = {i.app_id: i for i in self.items if i.kind == "app"}
+        apps = []
+        for app_id in pinned:
+            item = keep.pop(app_id, None) or (Item("app", app_id) if desktop_info(app_id) else None)
+            if item is not None:
+                item.pinned = True
+                apps.append(item)
+        for item in keep.values():
+            item.pinned = False
+            if item.running():
+                apps.append(item)
+        self.items = apps + [i for i in self.items if i.kind != "app"]
+
+    # ---- trash
+    def check_trash(self):
+        try:
+            full = bool(os.listdir(os.path.join(TRASH_DIR, "files")))
+        except OSError:
+            full = False
+        if full != self.trash_full:
+            self.trash_full = full
+            self.changed()
+
+    # ---- windows
+    def wanted(self, win):
+        return (win.get_window_type() in (Wnck.WindowType.NORMAL, Wnck.WindowType.DIALOG)
+                and not win.is_skip_tasklist())
+
+    def add_window(self, win, startup=False):
+        win.connect("state-changed", lambda *_: self.on_window_state(win))
+        if not self.wanted(win):
+            return
+        app_id = self.index.match(win)
+        item = next((i for i in self.items if i.kind == "app" and i.app_id == app_id), None)
+        if item is None:
+            item = Item("app", app_id)
+            sep = next(n for n, i in enumerate(self.items) if i.kind == "sep")
+            self.items.insert(sep, item)
+        item.windows.insert(0, win)
+        self.by_xid[win.get_xid()] = item
+        if item.bounce and not item.bounce[3]:      # a launch bounce: the app has arrived
+            self.stop_bounce(item)
+        self.changed(geometry=not startup)
+
+    def remove_window(self, win):
+        item = self.by_xid.pop(win.get_xid(), None)
+        if item is None:
+            return
+        item.windows = [w for w in item.windows if w.get_xid() != win.get_xid()]
+        if not item.windows and not item.pinned:
+            self.items.remove(item)
+        self.changed(geometry=True)
+
+    def on_active(self):
+        win = self.screen.get_active_window()
+        item = self.by_xid.get(win.get_xid()) if win else None
+        if item is not None:                       # remember the most recent window first
+            item.windows.sort(key=lambda w: w.get_xid() != win.get_xid())
+        self.changed(fullscreen=True)
+
+    def on_window_state(self, win):
+        item = self.by_xid.get(win.get_xid())
+        if item is not None and win.needs_attention() and not item.bounce and \
+                self.screen.get_active_window() not in item.windows:
+            self.start_bounce(item, urgent=True)
+        self.changed(fullscreen=True)
+
+    def fullscreen_active(self, monitor_geo):
+        win = self.screen.get_active_window()
+        if win is None or not win.is_fullscreen():
+            return False
+        x, y, w, h = win.get_geometry()
+        return monitor_geo.x <= x + w // 2 < monitor_geo.x + monitor_geo.width
+
+    # ---- bouncing
+    def start_bounce(self, item, urgent=False):
+        if urgent:
+            item.bounce = [now(), URGENT_PERIOD, URGENT_HEIGHT, URGENT_BOUNCES, False]
+        else:
+            item.bounce = [now(), LAUNCH_PERIOD, LAUNCH_HEIGHT, None, False]
+            if item.app_id in NO_WINDOW_APPS:
+                item.bounce[3] = 1
+        self.animate()
+
+    def stop_bounce(self, item):
+        if item.bounce:
+            item.bounce[4] = True
+
+    def bounce_offset(self, item, t):
+        """Height of the icon above its rest position, as a fraction of the icon size.
+        Each bounce is a parabola; a launch keeps bouncing until the app's window shows up
+        (or it gives up), and always finishes the bounce it is in."""
+        b = item.bounce
+        if not b:
+            return 0.0
+        start, period, height, cycles, stopping = b
+        phase = (t - start) / period
+        n = int(phase)
+        if cycles is None and (stopping or t - start > LAUNCH_TIMEOUT):
+            b[3] = cycles = n + 1
+        if cycles is not None and phase >= cycles:
+            item.bounce = None
+            return 0.0
+        frac = phase - n
+        return height * 4 * frac * (1 - frac)
+
+    # ---- actions
+    def activate(self, item, timestamp):
+        if item.kind == "trash":
+            self.open_trash()
+            return
+        wins = [w for w in item.windows if w in self.screen.get_windows()]
+        if not wins:
+            self.launch(item, timestamp)
+            return
+        # Bring every window of the app forward (most recent last so it ends up on top),
+        # restoring minimized ones if nothing else is showing.
+        visible = [w for w in wins if not w.is_minimized()]
+        if not visible:
+            wins[0].unminimize(timestamp)
+            wins[0].activate(timestamp)
+            return
+        for w in reversed(visible):
+            w.activate(timestamp)
+
+    def launch(self, item, timestamp, uris=None):
+        if item.info is None:
+            return
+        ctx = Gdk.Display.get_default().get_app_launch_context()
+        ctx.set_timestamp(timestamp)
+        try:
+            if uris:
+                item.info.launch_uris(uris, ctx)
+            else:
+                item.info.launch([], ctx)
+        except GLib.Error:
+            return
+        item.launched_at = now()
+        if not item.running() or uris:
+            self.start_bounce(item)
+
+    def open_trash(self):
+        hc.spawn("thunar", "trash:///") if hc.have("thunar") else hc.spawn("xdg-open", os.path.join(TRASH_DIR, "files"))
+
+    def empty_trash(self, parent):
+        dlg = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=Gtk.MessageType.WARNING,
+                                buttons=Gtk.ButtonsType.NONE,
+                                text="Are you sure you want to permanently erase the items in the Trash?")
+        dlg.format_secondary_text("You can't undo this action.")
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Empty Trash", Gtk.ResponseType.OK).get_style_context().add_class("destructive-action")
+        ok = dlg.run() == Gtk.ResponseType.OK
+        dlg.destroy()
+        if ok:
+            hc.play_sound("trash-empty", "Empty Trash")
+            hc.spawn("sh", "-c", f'rm -rf "{TRASH_DIR}/files" "{TRASH_DIR}/info" && mkdir -p "{TRASH_DIR}/files" "{TRASH_DIR}/info"')
+
+    def trash_uris(self, uris):
+        moved = False
+        for uri in uris:
+            try:
+                moved = Gio.File.new_for_uri(uri).trash(None) or moved
+            except GLib.Error:
+                pass
+        if moved:
+            hc.play_sound("trash-empty", "Move to Trash")
+        self.check_trash()
+
+    def set_pinned(self, item, pinned):
+        item.pinned = pinned
+        if not pinned and not item.running():
+            self.items.remove(item)
+        self.save_config()
+        self.changed(geometry=True)
+
+    def pin_desktop_file(self, path, index):
+        app_id = os.path.basename(path)[:-len(".desktop")]
+        if desktop_info(app_id) is None:
+            return
+        existing = next((i for i in self.items if i.kind == "app" and i.app_id == app_id), None)
+        if existing is not None:
+            existing.pinned = True
+        else:
+            self.items.insert(min(index, self.sep_index()), Item("app", app_id, pinned=True))
+        self.save_config()
+        self.changed(geometry=True)
+
+    def sep_index(self):
+        return next(n for n, i in enumerate(self.items) if i.kind == "sep")
+
+    # ---- views
+    def changed(self, geometry=False, backdrop=False, fullscreen=False):
+        for v in self.views:
+            v.model_changed(geometry, backdrop, fullscreen)
+        return False
+
+    def animate(self):
+        for v in self.views:
+            v.start_animation()
+
+
+# ---------------------------------------------------------------- name bubble
+
+class Bubble(Gtk.Window):
+    """The app name above a hovered icon: a small rounded label with a pointer underneath."""
+    PAD_X, PAD_Y, ARROW, RADIUS = 10, 4, 6, 5
+
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.POPUP)
+        self.set_app_paintable(True)
+        visual = self.get_screen().get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self.set_type_hint(Gdk.WindowTypeHint.TOOLTIP)
+        self.text = ""
+        self.connect("draw", self.on_draw)
+
+    def show_at(self, text, x, y):
+        """x = centre, y = the point the arrow touches (screen coordinates)."""
+        self.text = text
+        layout = self.create_pango_layout(text)
+        layout.set_font_description(Pango.FontDescription.from_string(hc_font()))
+        tw, th = layout.get_pixel_size()
+        w, h = tw + 2 * self.PAD_X, th + 2 * self.PAD_Y + self.ARROW
+        x, y = int(x - w / 2), int(y - h)
+        self.resize(w, h)
+        self.move(x, y)
+        self.realize()
+        self.get_window().move_resize(x, y, w, h)   # popups can keep a stale spot when re-shown
+        self.queue_draw()
+        self.show()
+        self.get_window().move_resize(x, y, w, h)   # ...and GTK re-places them on first map
+
+    def on_draw(self, _w, cr):
+        w, h = self.get_allocated_width(), self.get_allocated_height()
+        dark = hc.appearance() == "dark"
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        body = h - self.ARROW
+        r, a = self.RADIUS, self.ARROW
+        cr.new_path()
+        cr.arc(r + 0.5, r + 0.5, r, math.pi, 1.5 * math.pi)
+        cr.arc(w - r - 0.5, r + 0.5, r, 1.5 * math.pi, 2 * math.pi)
+        cr.arc(w - r - 0.5, body - r - 0.5, r, 0, 0.5 * math.pi)
+        cr.line_to(w / 2 + a, body - 0.5)
+        cr.line_to(w / 2, h - 0.5)
+        cr.line_to(w / 2 - a, body - 0.5)
+        cr.arc(r + 0.5, body - r - 0.5, r, 0.5 * math.pi, math.pi)
+        cr.close_path()
+        if dark:
+            cr.set_source_rgba(0.16, 0.16, 0.17, 0.94)
+        else:
+            cr.set_source_rgba(0.93, 0.93, 0.93, 0.96)
+        cr.fill_preserve()
+        cr.set_line_width(1)
+        cr.set_source_rgba(0, 0, 0, 0.55 if dark else 0.16)
+        cr.stroke()
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription.from_string(hc_font()))
+        layout.set_text(self.text, -1)
+        cr.set_source_rgba(*(0.95, 0.95, 0.95, 1) if dark else (0.13, 0.13, 0.13, 1))
+        cr.move_to(self.PAD_X, self.PAD_Y)
+        PangoCairo.show_layout(cr, layout)
+        return True
+
+
+def hc_font():
+    name = Gtk.Settings.get_default().get_property("gtk-font-name") or "Sans 10"
+    fd = Pango.FontDescription.from_string(name)
+    fd.set_size(int(fd.get_size() * 1.05))
+    return fd.to_string()
+
+
+# ---------------------------------------------------------------- the dock window
+
+class DockView(Gtk.Window):
+    """One dock window. The main one reserves space at the bottom of the screen; a second,
+    'overlay' one is shown above full-screen apps when you push the pointer to the bottom edge."""
+
+    def __init__(self, dock, overlay=False):
+        super().__init__(type=Gtk.WindowType.POPUP if overlay else Gtk.WindowType.TOPLEVEL)
+        self.dock = dock
+        self.overlay = overlay
+        self.set_title("Dock")
+        self.set_wmclass("halcyon-dock", "Halcyon-dock")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_accept_focus(False)
+        if not overlay:
+            self.set_type_hint(Gdk.WindowTypeHint.DOCK)
+            self.stick()
+        self.set_app_paintable(True)
+        visual = self.get_screen().get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_PRESS_MASK |
+                        Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK |
+                        Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.SCROLL_MASK)
+        self.connect("draw", self.on_draw)
+        self.connect("motion-notify-event", self.on_motion)
+        self.connect("button-press-event", self.on_press)
+        self.connect("button-release-event", self.on_release)
+        self.connect("leave-notify-event", self.on_leave)
+        self.connect("enter-notify-event", self.on_enter)
+        self.drag_dest_set(Gtk.DestDefaults.ALL, [Gtk.TargetEntry.new("text/uri-list", 0, 0)],
+                           Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+        self.connect("drag-motion", self.on_drag_motion)
+        self.connect("drag-leave", lambda *_: self.set_drop_target(None))
+        self.connect("drag-data-received", self.on_drop)
+
+        self.bubble = Bubble()
+        self.hover = None             # item under the pointer
+        self.pointer_x = None         # in window coordinates, for magnification
+        self.zoom = 0.0               # 0..1, magnification fade
+        self.zoom_target = 0.0
+        self.pressed = None
+        self.press_xy = None
+        self.dragging = None          # item being dragged to a new place
+        self.drag_x = 0
+        self.drag_off = False         # dragged far enough up to be removed
+        self.drag_lift = 0
+        self.drop_target = None
+        self.hidden = 0.0             # 0 = shown, 1 = slid away (auto-hide)
+        self.hidden_target = 0.0
+        self.tick_id = 0
+        self.layout_cache = None
+        self.backdrop = None
+        self.sharp = None
+        self.shape_key = None
+        self.input_rect = None
+        self.strut = None
+        self.hide_timer = 0
+        self.fs_poll = 0
+        self.menu = None
+        Gtk.IconTheme.get_default().connect("changed", lambda *_: self.icon_cache.clear())
+        self.icon_cache = {}
+        self.schedule_midnight()
+        self.get_screen().connect("composited-changed", lambda *_: self.model_changed(True, True, False))
+        self.get_screen().connect("monitors-changed", lambda *_: self.model_changed(True, True, False))
+        self.dock.views.append(self)
+        self.place()
+        self.load_backdrop()
+        if not overlay:
+            self.show()
+            self.model_changed(True, False, True)
+
+    # ---- geometry
+    @property
+    def size(self):
+        return self.dock.config["size"]
+
+    def monitor_geo(self):
+        display = Gdk.Display.get_default()
+        mon = display.get_primary_monitor() or display.get_monitor(0)
+        return mon.get_geometry()
+
+    def metrics(self):
+        s = self.size
+        return {
+            "top": max(3, round(s * 0.085)), "bottom": max(5, round(s * 0.135)),
+            "gap": max(3, round(s * 0.11)), "side": max(6, round(s * 0.16)),
+            "sep": max(14, round(s * 0.42)), "radius": 4.5,
+        }
+
+    def bar_height(self):
+        m = self.metrics()
+        return m["top"] + self.size + m["bottom"]
+
+    def headroom(self):
+        if not self.get_screen().is_composited():
+            return 0
+        s = self.size
+        grow = (self.dock.config["magnify_size"] - s) if self.dock.config["magnify"] else 0
+        return int(max(grow, s * URGENT_HEIGHT) + 8)
+
+    def place(self):
+        geo = self.monitor_geo()
+        h = self.bar_height() + self.headroom()
+        self.win_w, self.win_h = geo.width, h
+        self.set_size_request(geo.width, h)
+        self.resize(geo.width, h)
+        self.move(geo.x, geo.y + geo.height - h)
+        self.geo = geo
+
+    def layout(self):
+        """Positions of every item: list of (item, x, width, icon_size), plus the bar rectangle."""
+        m, s = self.metrics(), self.size
+        items = self.dock.items
+        widths = [m["sep"] if i.kind == "sep" else s for i in items]
+        base_total = sum(widths) + m["gap"] * (len(items) - 1) + 2 * m["side"]
+        base_x0 = (self.win_w - base_total) / 2
+        scales = []
+        mag = self.dock.config["magnify"] and self.zoom > 0 and self.pointer_x is not None and not self.dragging
+        x = base_x0 + m["side"]
+        radius = s * 3.2
+        top = self.dock.config["magnify_size"] / s
+        for i, w in zip(items, widths):
+            sc = 1.0
+            if mag and i.kind != "sep":
+                d = abs(x + w / 2 - self.pointer_x)
+                if d < radius:
+                    sc = 1 + (top - 1) * self.zoom * (math.cos(math.pi * d / radius) + 1) / 2
+            scales.append(sc)
+            x += w + m["gap"]
+        final = [w * sc for w, sc in zip(widths, scales)]
+        total = sum(final) + m["gap"] * (len(items) - 1) + 2 * m["side"]
+        x0 = (self.win_w - total) / 2
+        out, x = [], x0 + m["side"]
+        for i, w, sc in zip(items, final, scales):
+            out.append((i, x, w, s * sc if i.kind != "sep" else 0))
+            x += w + m["gap"]
+        bar_y = self.win_h - self.bar_height()
+        return out, (x0, bar_y, total, self.bar_height())
+
+    def slide_offset(self):
+        return self.hidden * (self.bar_height() + 2)
+
+    # ---- backdrop: a blurred copy of the wallpaper behind the bar, so it looks frosted
+    def load_backdrop(self):
+        self.backdrop = self.sharp = None
+        path = ""
+        props = [p for p in hc.run("xfconf-query", "-c", "xfce4-desktop", "-l").splitlines() if p.endswith("/last-image")]
+        for p in props:
+            path = hc.run("xfconf-query", "-c", "xfce4-desktop", "-p", p)
+            if path and os.path.exists(path):
+                break
+        if not path or not os.path.exists(path):
+            path = "/usr/share/backgrounds/halcyon/half-dome-night.jpg" if hc.appearance() == "dark" else \
+                "/usr/share/backgrounds/halcyon/half-dome.jpg"
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file(path)
+        except GLib.Error:
+            return
+        W, H = self.geo.width, self.geo.height
+        scale = max(W / pb.get_width(), H / pb.get_height())         # "zoomed": fill, crop the rest
+        sw, sh = max(1, int(pb.get_width() * scale)), max(1, int(pb.get_height() * scale))
+        strip = self.win_h
+        ox, oy = (sw - W) // 2, (sh - H) // 2
+        # Without a compositor nothing shows through the window, so the strip of wallpaper it covers
+        # is painted in by hand (it only shows at the bar's rounded corners).
+        sharp = pb.scale_simple(sw, sh, GdkPixbuf.InterpType.BILINEAR)
+        self.sharp = Gdk.cairo_surface_create_from_pixbuf(sharp.new_subpixbuf(ox, oy + H - strip, W, strip), 1, None)
+        small = pb.scale_simple(max(1, sw // 20), max(1, sh // 20), GdkPixbuf.InterpType.BILINEAR)
+        small.saturate_and_pixelate(small, 1.35, False)
+        big = small.scale_simple(sw, sh, GdkPixbuf.InterpType.BILINEAR)
+        crop = big.new_subpixbuf(ox, oy + H - strip, W, strip)
+        self.backdrop = Gdk.cairo_surface_create_from_pixbuf(crop, 1, None)
+
+    # ---- model events
+    def model_changed(self, geometry, backdrop, fullscreen):
+        if geometry or backdrop:
+            old = (self.win_w, self.win_h)
+            self.place()
+            if backdrop or old != (self.win_w, self.win_h) or self.backdrop is None:
+                self.load_backdrop()
+            if not self.overlay:
+                self.update_strut()
+            self.hidden_target = 1.0 if self.should_hide() else 0.0
+            self.start_animation()
+        if fullscreen and not self.overlay:
+            self.update_fullscreen()
+        self.queue_draw()
+
+    def should_hide(self):
+        if self.overlay:
+            return False
+        if self.dock.config["autohide"]:
+            return self.hover is None and self.pressed is None and self.menu is None and self.dragging is None
+        return False
+
+    def update_strut(self):
+        gw = self.get_window()
+        if gw is None:
+            return
+        root_h = self.get_screen().get_root_window().get_height()
+        bottom = 0 if self.dock.config["autohide"] else self.bar_height() + root_h - (self.geo.y + self.geo.height)
+        strut = (bottom, self.geo.x, self.geo.x + self.geo.width - 1)
+        if strut == self.strut:
+            return
+        self.strut = strut
+        xid = str(GdkX11.X11Window.get_xid(gw))
+        vals = [0, 0, 0, bottom, 0, 0, 0, 0, 0, 0, strut[1], strut[2]]
+        hc.ok("xprop", "-id", xid, "-f", "_NET_WM_STRUT_PARTIAL", "32c", "-set", "_NET_WM_STRUT_PARTIAL",
+              ",".join(map(str, vals)))
+        hc.ok("xprop", "-id", xid, "-f", "_NET_WM_STRUT", "32c", "-set", "_NET_WM_STRUT", f"0,0,0,{bottom}")
+
+    def update_input(self, layout, bar):
+        """Only the bar (and magnified icons) catch the pointer; the rest of the window lets
+        clicks through to whatever is underneath."""
+        gw = self.get_window()
+        if gw is None:
+            return
+        x0, by, bw, bh = bar
+        if self.hidden >= 0.99:
+            rect = (int(x0), self.win_h - 2, int(bw), 2)
+        else:
+            tallest = max([sz for _i, _x, _w, sz in layout] + [self.size])
+            grow = int(tallest - self.size) if self.zoom > 0 else 0
+            rect = (int(x0), int(by - grow + self.slide_offset()), int(bw), int(bh + grow))
+        if rect != self.input_rect:
+            self.input_rect = rect
+            gw.input_shape_combine_region(cairo.Region(cairo.RectangleInt(*rect)), 0, 0)
+
+    def update_shape(self, bar):
+        """With a compositor the window is see-through around the bar. Without one, transparent
+        pixels come out black, so the window is cut down to the bar itself."""
+        gw = self.get_window()
+        if gw is None:
+            return
+        if self.get_screen().is_composited():
+            if self.shape_key is not None:
+                self.shape_key = None
+                gw.shape_combine_region(None, 0, 0)
+            return
+        x0, by, bw, bh = bar
+        if self.hidden >= 0.99:
+            key = (0, self.win_h - 2, self.win_w, 2)
+        else:
+            off = int(self.slide_offset())
+            key = (int(x0), int(by) + off, int(bw) + 2, max(2, min(int(bh), self.win_h - int(by) - off)))
+        if key != self.shape_key:
+            self.shape_key = key
+            gw.shape_combine_region(cairo.Region(cairo.RectangleInt(*key)), 0, 0)
+
+    # ---- full screen: the main dock sits under full-screen apps; the overlay comes up on demand
+    def update_fullscreen(self):
+        fs = self.dock.fullscreen_active(self.geo)
+        if fs and not self.fs_poll:
+            self.fs_poll = GLib.timeout_add(200, self.poll_edge)
+        elif not fs and self.fs_poll:
+            GLib.source_remove(self.fs_poll)
+            self.fs_poll = 0
+            if getattr(self, "overlay_view", None):
+                self.overlay_view.hide()
+
+    def poll_edge(self):
+        seat = Gdk.Display.get_default().get_default_seat()
+        _s, x, y = seat.get_pointer().get_position()
+        at_edge = y >= self.geo.y + self.geo.height - 2 and self.geo.x <= x < self.geo.x + self.geo.width
+        ov = getattr(self, "overlay_view", None)
+        if at_edge and (ov is None or not ov.get_visible()):
+            if ov is None:
+                ov = self.overlay_view = DockView(self.dock, overlay=True)
+                ov.connect("leave-notify-event", lambda *_: GLib.timeout_add(500, self.hide_overlay))
+            ov.place()
+            ov.show()
+            ov.get_window().raise_()
+        return True
+
+    def hide_overlay(self):
+        ov = getattr(self, "overlay_view", None)
+        if ov is not None and ov.hover is None and ov.menu is None and ov.pressed is None:
+            ov.hide()
+        return False
+
+    # ---- animation
+    def start_animation(self):
+        if not self.tick_id and self.get_realized():
+            self.last_tick = now()
+            self.tick_id = self.add_tick_callback(self.on_tick)
+
+    def on_tick(self, _w, _clock):
+        t = now()
+        dt = min(0.05, t - self.last_tick)
+        self.last_tick = t
+        busy = False
+        step = dt / 0.16
+        if self.zoom != self.zoom_target:
+            self.zoom = min(self.zoom_target, self.zoom + step) if self.zoom < self.zoom_target else \
+                max(self.zoom_target, self.zoom - step)
+            busy = True
+        hstep = dt / 0.22
+        if self.hidden != self.hidden_target:
+            self.hidden = min(self.hidden_target, self.hidden + hstep) if self.hidden < self.hidden_target else \
+                max(self.hidden_target, self.hidden - hstep)
+            busy = True
+        if any(i.bounce for i in self.dock.items):
+            busy = True
+        self.queue_draw()
+        if not busy:
+            self.tick_id = 0
+            return False
+        return True
+
+    # ---- drawing
+    def icon_surface(self, item, px):
+        px = max(8, int(round(px)))
+        calendar = item.kind == "app" and item.app_id == CALENDAR_ID
+        key = (item.app_id if item.kind == "app" else ("trash-full" if self.dock.trash_full else "trash"), px,
+               time.strftime("%Y%m%d") if calendar else "")
+        surf = self.icon_cache.get(key)
+        if surf is not None:
+            return surf
+        theme = Gtk.IconTheme.get_default()
+        scale = self.get_scale_factor()
+        info = None
+        if item.kind == "trash":
+            for name in (("user-trash-full",) if self.dock.trash_full else ()) + ("user-trash",):
+                info = theme.lookup_icon_for_scale(name, px, scale, Gtk.IconLookupFlags.FORCE_SIZE)
+                if info:
+                    break
+        elif calendar and theme.has_icon("halcyon-calendar-blank"):
+            info = theme.lookup_icon_for_scale("halcyon-calendar-blank", px, scale, Gtk.IconLookupFlags.FORCE_SIZE)
+        elif item.info is not None and item.info.get_icon() is not None:
+            info = theme.lookup_by_gicon_for_scale(item.info.get_icon(), px, scale, Gtk.IconLookupFlags.FORCE_SIZE)
+        if info is not None:
+            try:
+                surf = info.load_surface(self.get_window())
+            except GLib.Error:
+                surf = None
+        if surf is None:
+            pb = item.windows[0].get_icon() if item.windows else None
+            if pb is None:
+                info = theme.lookup_icon_for_scale("application-x-executable", px, scale, Gtk.IconLookupFlags.FORCE_SIZE)
+                surf = info.load_surface(self.get_window()) if info else None
+            else:
+                pb = pb.scale_simple(px * scale, px * scale, GdkPixbuf.InterpType.BILINEAR)
+                surf = Gdk.cairo_surface_create_from_pixbuf(pb, scale, self.get_window())
+        if calendar and surf is not None and theme.has_icon("halcyon-calendar-blank"):
+            surf = self.draw_date(surf, px, scale)
+        if len(self.icon_cache) > 300:
+            self.icon_cache.clear()
+        self.icon_cache[key] = surf
+        return surf
+
+    def draw_date(self, base, px, scale):
+        """Today's month and day on the calendar icon, like the real thing."""
+        out = cairo.ImageSurface(cairo.FORMAT_ARGB32, px * scale, px * scale)
+        cr = cairo.Context(out)
+        cr.scale(scale, scale)
+        cr.set_source_surface(base, 0, 0)
+        cr.paint()
+        family = Pango.FontDescription.from_string(hc_font()).get_family()
+        for text, size, weight, rgb, cy in ((time.strftime("%b").upper(), 0.125, Pango.Weight.SEMIBOLD, (1, 1, 1), 0.237),
+                                            (str(int(time.strftime("%d"))), 0.44, Pango.Weight.LIGHT, (0.2, 0.2, 0.2), 0.635)):
+            layout = PangoCairo.create_layout(cr)
+            fd = Pango.FontDescription()
+            fd.set_family(family)
+            fd.set_weight(weight)
+            fd.set_absolute_size(size * px * Pango.SCALE)
+            layout.set_font_description(fd)
+            layout.set_text(text, -1)
+            ink, _ = layout.get_pixel_extents()
+            cr.set_source_rgb(*rgb)
+            cr.move_to(px / 2 - ink.x - ink.width / 2, cy * px - ink.y - ink.height / 2)
+            PangoCairo.show_layout(cr, layout)
+        out.set_device_scale(scale, scale)
+        return out
+
+    def schedule_midnight(self):
+        """Redraw the calendar icon when the date changes (one wake-up a day)."""
+        now = time.localtime()
+        secs = 86400 - (now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec) + 2
+
+        def tick():
+            self.queue_draw()
+            self.schedule_midnight()
+            return False
+        GLib.timeout_add_seconds(secs, tick)
+
+    def bar_path(self, cr, x, y, w, h, r):
+        cr.new_path()
+        cr.move_to(x, y + h)
+        cr.line_to(x, y + r)
+        cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+        cr.line_to(x + w - r, y)
+        cr.arc(x + w - r, y + r, r, 1.5 * math.pi, 2 * math.pi)
+        cr.line_to(x + w, y + h)
+
+    def on_draw(self, _w, cr):
+        dark = hc.appearance() == "dark"
+        composited = self.get_screen().is_composited()
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        layout, bar = self.layout()
+        self.update_input(layout, bar)
+        self.update_shape(bar)
+        if not composited and self.sharp is not None:
+            cr.set_source_surface(self.sharp, 0, 0)
+            cr.paint()
+        off = self.slide_offset()
+        if self.hidden >= 0.999:
+            return True
+        cr.translate(0, off)
+        m = self.metrics()
+        x0, by, bw, bh = bar
+        x0, bw = round(x0) + 0.5, round(bw) - 1
+        # bar: frosted wallpaper, tint, hairline border, soft inner highlight
+        self.bar_path(cr, x0, by + 0.5, bw, bh, m["radius"])
+        cr.close_path()
+        cr.save()
+        cr.clip_preserve()
+        if self.backdrop is not None and composited:
+            cr.set_source_surface(self.backdrop, 0, 0)
+            cr.paint()
+            cr.set_source_rgba(*((0.11, 0.11, 0.12, 0.60) if dark else (1, 1, 1, 0.52)))
+        else:
+            cr.set_source_rgba(*((0.17, 0.17, 0.18, 0.96) if dark else (0.92, 0.92, 0.92, 0.97)))
+        cr.paint()
+        cr.restore()
+        cr.new_path()
+        self.bar_path(cr, x0 + 1, by + 1.5, bw - 2, bh, m["radius"] - 1)
+        cr.set_source_rgba(1, 1, 1, 0.10 if dark else 0.55)
+        cr.set_line_width(1)
+        cr.stroke()
+        self.bar_path(cr, x0, by + 0.5, bw, bh, m["radius"])
+        cr.set_source_rgba(0, 0, 0, 0.55 if dark else 0.16)
+        cr.stroke()
+
+        t = now()
+        rest_bottom = by + bh - m["bottom"]
+        dragged = None
+        for item, x, w, px in layout:
+            if item.kind == "sep":
+                cx = round(x + w / 2) + 0.5
+                cr.move_to(cx, by + m["top"] + 2)
+                cr.line_to(cx, by + bh - 4)
+                cr.set_source_rgba(*((1, 1, 1, 0.22) if dark else (0, 0, 0, 0.20)))
+                cr.stroke()
+                continue
+            if item is self.dragging:
+                dragged = (item, x, w, px)
+                continue
+            self.draw_item(cr, item, x, w, px, rest_bottom, t, dark)
+        if dragged is not None:
+            item, x, w, px = dragged
+            x = self.drag_x - w / 2
+            cr.save()
+            if self.drag_off:
+                cr.push_group()
+            self.draw_item(cr, item, x, w, px, rest_bottom - (self.drag_lift if self.drag_off else 0), t, dark,
+                           dot=False)
+            if self.drag_off:
+                cr.pop_group_to_source()
+                cr.paint_with_alpha(0.55)
+            cr.restore()
+        return True
+
+    def draw_item(self, cr, item, x, w, px, rest_bottom, t, dark, dot=True):
+        lift = self.dock.bounce_offset(item, t) * self.size
+        surf = self.icon_surface(item, px)
+        if surf is None:
+            return
+        scale = self.get_scale_factor()
+        ix, iy = x + (w - px) / 2, rest_bottom - px - lift
+        cr.save()
+        cr.translate(ix, iy)
+        native = surf.get_width() / scale if hasattr(surf, "get_width") else px
+        if native and abs(native - px) > 0.5:
+            cr.scale(px / native, px / native)
+        cr.set_source_surface(surf, 0, 0)
+        cr.paint()
+        if item is self.pressed or item is self.drop_target:      # darken while pressed
+            cr.set_source_rgba(0, 0, 0, 0.42)
+            cr.mask_surface(surf, 0, 0)
+        cr.restore()
+        if dot and item.kind == "app" and item.running():
+            r = max(1.6, self.size / 26)
+            cr.arc(x + w / 2, rest_bottom + (self.metrics()["bottom"]) / 2 + 0.5, r, 0, 2 * math.pi)
+            cr.set_source_rgba(*((1, 1, 1, 0.85) if dark else (0, 0, 0, 0.78)))
+            cr.fill()
+
+    # ---- pointer
+    def item_at(self, x, y=None):
+        layout, bar = self.layout()
+        for item, ix, w, _px in layout:
+            half_gap = self.metrics()["gap"] / 2
+            if ix - half_gap <= x < ix + w + half_gap:
+                return item, ix, w
+        return None, 0, 0
+
+    def on_enter(self, _w, event):
+        if self.hide_timer:
+            GLib.source_remove(self.hide_timer)
+            self.hide_timer = 0
+        if self.dock.config["autohide"] and self.hidden_target > 0:
+            self.hide_timer = GLib.timeout_add(120, self.reveal)
+        else:
+            self.on_motion(_w, event)     # pointer may arrive without moving (e.g. after a window closes)
+        return False
+
+    def reveal(self):
+        self.hide_timer = 0
+        self.hidden_target = 0.0
+        self.start_animation()
+        return False
+
+    def on_motion(self, _w, event):
+        if self.press_xy and self.pressed and self.pressed.kind == "app" and not self.dragging and \
+                (abs(event.x - self.press_xy[0]) > 6 or abs(event.y - self.press_xy[1]) > 6):
+            self.dragging = self.pressed
+            self.pressed = None
+            self.bubble.hide()
+        if self.dragging:
+            self.drag_moved(event)
+            return True
+        self.pointer_x = event.x
+        if self.dock.config["magnify"] and self.zoom_target != 1.0:
+            self.zoom_target = 1.0
+        item, ix, w = self.item_at(event.x)
+        if item is not None and item.kind == "sep":
+            item = None
+        if item is not self.hover:
+            self.hover = item
+            self.update_bubble()
+        elif item is not None and self.dock.config["magnify"]:
+            self.update_bubble()
+        self.start_animation()
+        if self.dock.config["magnify"]:
+            self.queue_draw()
+        return True
+
+    def update_bubble(self):
+        if self.hover is None or self.menu is not None or self.dragging:
+            self.bubble.hide()
+            return
+        layout, bar = self.layout()
+        for item, x, w, px in layout:
+            if item is self.hover:
+                ox, oy = self.get_window().get_origin()[1:]
+                top = bar[1] + bar[3] - self.metrics()["bottom"] - px + self.slide_offset()
+                self.bubble.show_at(item.name, ox + x + w / 2, oy + top - 6)
+                return
+
+    def on_leave(self, _w, event):
+        if event.detail == Gdk.NotifyType.INFERIOR or self.dragging:
+            return False
+        self.hover = None
+        self.pointer_x = None
+        self.zoom_target = 0.0
+        self.bubble.hide()
+        if self.dock.config["autohide"] and self.menu is None:
+            if self.hide_timer:
+                GLib.source_remove(self.hide_timer)
+            self.hide_timer = GLib.timeout_add(500, self.conceal)
+        self.start_animation()
+        return False
+
+    def conceal(self):
+        self.hide_timer = 0
+        if self.should_hide():
+            self.hidden_target = 1.0
+            self.start_animation()
+        return False
+
+    def on_press(self, _w, event):
+        if event.type != Gdk.EventType.BUTTON_PRESS:
+            return True
+        item, _x, _w2 = self.item_at(event.x)
+        if item is None or item.kind == "sep":
+            return True
+        self.bubble.hide()
+        if event.button == 3 or (event.button == 1 and event.state & Gdk.ModifierType.CONTROL_MASK):
+            self.show_menu(item, event)
+            return True
+        if event.button == 1:
+            self.pressed = item
+            self.press_xy = (event.x, event.y)
+            self.queue_draw()
+        return True
+
+    def on_release(self, _w, event):
+        if self.dragging:
+            self.drag_end()
+            return True
+        item, _x, _w2 = self.item_at(event.x)
+        pressed, self.pressed, self.press_xy = self.pressed, None, None
+        self.queue_draw()
+        if event.button == 1 and pressed is not None and item is pressed and 0 <= event.y <= self.win_h:
+            self.dock.activate(item, event.time)
+        return True
+
+    # ---- reordering by dragging
+    def drag_moved(self, event):
+        self.drag_x = event.x
+        bar_top = self.win_h - self.bar_height()
+        self.drag_lift = max(0, bar_top - event.y)
+        self.drag_off = self.dragging.pinned and event.y < bar_top - self.size * 1.3
+        if not self.drag_off:
+            items = self.dock.items
+            layout, _bar = self.layout()
+            slots = [(it, x + w / 2) for it, x, w, _p in layout if it.kind == "app" and it is not self.dragging]
+            target = sum(1 for _it, cx in slots if cx < event.x)
+            items.remove(self.dragging)
+            items.insert(min(target, self.dock.sep_index()), self.dragging)
+        self.queue_draw()
+
+    def drag_end(self):
+        item, self.dragging = self.dragging, None
+        if self.drag_off:
+            self.drag_off = False
+            self.dock.set_pinned(item, False)     # "poof"
+        else:
+            if not item.pinned and item.running():
+                item.pinned = True                # moving a running app among kept ones keeps it
+            self.dock.save_config()
+        self.dock.changed(geometry=True)
+
+    # ---- files dropped on the dock
+    def set_drop_target(self, item):
+        if item is not self.drop_target:
+            self.drop_target = item
+            self.queue_draw()
+
+    def on_drag_motion(self, _w, context, x, y, t):
+        item, _x, _w2 = self.item_at(x)
+        self.set_drop_target(item if item is not None and item.kind in ("app", "trash") else None)
+        Gdk.drag_status(context, Gdk.DragAction.MOVE if item is not None and item.kind == "trash" else
+                        Gdk.DragAction.COPY, t)
+        return True
+
+    def on_drop(self, _w, _context, x, _y, data, _info, t):
+        uris = [u for u in data.get_uris() or []]
+        item, _x, _w2 = self.item_at(x)
+        self.set_drop_target(None)
+        if not uris:
+            return
+        if item is not None and item.kind == "trash":
+            self.dock.trash_uris(uris)
+        elif item is not None and item.kind == "app":
+            self.dock.launch(item, t, uris=uris)
+        else:
+            idx = sum(1 for it, ix, w, _p in self.layout()[0] if it.kind == "app" and ix + w / 2 < x)
+            for u in uris:
+                path = urllib.parse.unquote(urllib.parse.urlparse(u).path)
+                if path.endswith(".desktop"):
+                    self.dock.pin_desktop_file(path, idx)
+
+    # ---- right-click menu
+    def show_menu(self, item, event):
+        menu = Gtk.Menu()
+        ts = event.time
+
+        def add(label, cb=None, sensitive=True, into=menu):
+            mi = Gtk.MenuItem(label=label)
+            mi.set_sensitive(sensitive and cb is not None)
+            if cb is not None:
+                mi.connect("activate", lambda *_: cb())
+            into.append(mi)
+            return mi
+        if item.kind == "trash":
+            add("Open", self.dock.open_trash)
+            menu.append(Gtk.SeparatorMenuItem())
+            add("Empty Trash", lambda: self.dock.empty_trash(None), sensitive=self.dock.trash_full)
+        else:
+            wins = [w for w in item.windows if w in self.dock.screen.get_windows()]
+            for w in wins:
+                title = w.get_name() or item.name
+                add(("◆ " if w.is_minimized() else "") + (title[:60] + "…" if len(title) > 60 else title),
+                    lambda w=w: (w.unminimize(ts), w.activate(ts)))
+            if wins:
+                menu.append(Gtk.SeparatorMenuItem())
+            opts = Gtk.Menu()
+            keep = Gtk.CheckMenuItem(label="Keep in Dock", active=item.pinned)
+            keep.connect("toggled", lambda m: self.dock.set_pinned(item, m.get_active()))
+            opts.append(keep)
+            if item.info is not None and item.info.get_filename():
+                add("Show in Files", lambda: hc.spawn("thunar", os.path.dirname(item.info.get_filename())), into=opts)
+            sub = Gtk.MenuItem(label="Options")
+            sub.set_submenu(opts)
+            menu.append(sub)
+            menu.append(Gtk.SeparatorMenuItem())
+            if wins:
+                add("Show All Windows", lambda: hc.spawn("halcyon-overview"))
+                add("Hide", lambda: [w.minimize() for w in wins])
+                add("Quit", lambda: [w.close(ts) for w in wins])
+            else:
+                add("Open", lambda: self.dock.launch(item, ts))
+        menu.show_all()
+        menu.attach_to_widget(self, None)
+        self.menu = menu
+
+        def done(*_):
+            self.menu = None
+            if self.dock.config["autohide"]:
+                self.hide_timer = GLib.timeout_add(500, self.conceal)
+        menu.connect("deactivate", done)
+        menu.popup_at_pointer(event)
+
+
+def main():
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        print("halcyon-dock needs X11", file=sys.stderr)
+    Wnck.set_client_type(Wnck.ClientType.PAGER)   # our activations are user actions
+    dock = Dock()
+    DockView(dock)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

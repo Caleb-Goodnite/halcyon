@@ -3,12 +3,15 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import time
+import traceback
 
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gtk  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 CONFIG = os.path.join(os.path.expanduser("~"), ".config", "halcyon")
 
@@ -37,6 +40,16 @@ def spawn(*cmd):
 
 def have(cmd):
     return shutil.which(cmd) is not None
+
+
+def play_sound(event_id, description=None):
+    """Play a system sound by its freedesktop event ID ("trash-empty", "screen-capture", ...),
+    unless sound effects are turned off in Settings > Sound."""
+    settings = Gtk.Settings.get_default()
+    if settings is not None and not settings.props.gtk_enable_event_sounds:
+        return
+    if have("canberra-gtk-play"):
+        spawn("canberra-gtk-play", "-i", event_id, "-d", description or event_id)
 
 
 def read(path, default=""):
@@ -72,6 +85,129 @@ def add_class(widget, *classes):
     return widget
 
 
+def titlebar(window, title=None):
+    """Give a window one unified bar for its title, traffic lights and toolbar controls (like
+    classic macOS apps), instead of a window-manager title bar stacked on top of a toolbar.
+    Returns the Gtk.HeaderBar so callers can pack buttons into it."""
+    bar = Gtk.HeaderBar()
+    bar.set_show_close_button(True)
+    bar.set_decoration_layout("close,minimize,maximize:")
+    if title is not None:
+        bar.set_title(title)
+    window.set_titlebar(bar)
+    return bar
+
+
+def alert(title, text="", buttons=("OK",), default=None, icon=None, gicon=None, parent=None, on_response=None,
+          extra=None):
+    """A Mac-style alert: the app's icon on the left, a bold message, smaller explanatory text,
+    and buttons on the right with the default one in blue (Return picks it, Esc picks the first).
+
+    Without on_response it runs modally and returns the label of the button chosen (None if
+    closed). With on_response(label) it returns the dialog right away."""
+    dlg = Gtk.Dialog(transient_for=parent, modal=parent is not None, title="")
+    dlg.set_resizable(False)
+    dlg.set_position(Gtk.WindowPosition.CENTER_ON_PARENT if parent else Gtk.WindowPosition.CENTER)
+    dlg.set_keep_above(parent is None)
+    add_class(dlg, "hc-alert")
+    box = Gtk.Box(spacing=18)
+    box.set_border_width(18)
+    if gicon is not None:
+        img = Gtk.Image.new_from_gicon(gicon, Gtk.IconSize.DIALOG)
+    else:
+        img = Gtk.Image.new_from_icon_name(icon or "dialog-information", Gtk.IconSize.DIALOG)
+    img.set_pixel_size(64)
+    img.set_valign(Gtk.Align.START)
+    box.pack_start(img, False, False, 0)
+    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    head = label(title, "hc-alert-title", wrap=True)
+    head.set_max_width_chars(46)
+    col.pack_start(head, False, False, 0)
+    if text:
+        body = label(text, "hc-alert-text", wrap=True)
+        body.set_max_width_chars(52)
+        col.pack_start(body, False, False, 0)
+    if extra is not None:
+        col.pack_start(extra, False, False, 4)
+    box.pack_start(col, True, True, 0)
+    dlg.get_content_area().pack_start(box, True, True, 0)
+    for i, b in enumerate(buttons):
+        w = dlg.add_button(b, i)
+        if b == default:
+            add_class(w, "suggested-action")
+            dlg.set_default_response(i)
+            w.grab_default()
+    dlg.get_action_area().set_border_width(10)
+    dlg.show_all()
+
+    def pick(response):
+        return buttons[response] if isinstance(response, int) and 0 <= response < len(buttons) else None
+    def detach():
+        # The caller's extra widgets (entries, choosers) are read after the alert closes, so take
+        # them out before the dialog is destroyed.
+        if extra is not None and extra.get_parent() is not None:
+            extra.get_parent().remove(extra)
+    if on_response is not None:
+        dlg.connect("response", lambda d, r: (detach(), d.destroy(), on_response(pick(r))))
+        return dlg
+    r = dlg.run()
+    detach()
+    dlg.destroy()
+    return pick(r)
+
+
+# ---------------------------------------------------------------- crashes
+
+def crash_folder():
+    return os.path.join(GLib.get_user_runtime_dir(), "halcyon", "crashes")
+
+
+def report_crash(desktop_id, details):
+    """Leave a crash note for the session's crash reporter (halcyon-agent), the same kind the
+    kernel-side handler writes for native crashes, so a Python app that dies gets the usual
+    "<App> quit unexpectedly." alert with Reopen."""
+    info = None
+    try:
+        info = Gio.DesktopAppInfo.new(desktop_id + ".desktop")
+    except TypeError:
+        pass
+    now = int(time.time())
+    note = {"pid": os.getpid(), "uid": os.getuid(), "signal": 0, "signal_name": "Python error", "time": now,
+            "comm": os.path.basename(sys.argv[0]), "exe": os.path.realpath(sys.argv[0]), "cmdline": sys.argv[:16],
+            "desktop_file": info.get_filename() if info else "", "traceback": details}
+    folder = crash_folder()
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        name = f"{now}-{os.getpid()}.json"
+        tmp = os.path.join(folder, "." + name)
+        with open(tmp, "w") as f:
+            json.dump(note, f)
+        os.rename(tmp, os.path.join(folder, name))
+    except OSError:
+        pass
+    log = os.path.join(GLib.get_user_cache_dir(), "halcyon", "logs", desktop_id + ".log")
+    try:
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(log, "a") as f:
+            f.write(time.strftime("\n--- %Y-%m-%d %H:%M:%S\n") + details)
+    except OSError:
+        pass
+
+
+def main(run, desktop_id):
+    """Run an app (usually App().run) and turn an uncaught error into a crash report instead
+    of a silent disappearance. Returns the exit status for sys.exit()."""
+    try:
+        return run()
+    except KeyboardInterrupt:
+        return 130
+    except Exception:  # noqa: BLE001 - reporting anything that escapes is the point
+        details = traceback.format_exc()
+        sys.stderr.write(details)
+        report_crash(desktop_id, details)
+        return 1
+
+
 def make_translucent(window):
     """Let a window be partly see-through so the compositor can blur behind it."""
     screen = window.get_screen()
@@ -86,6 +222,45 @@ def pointer_monitor_geometry():
     seat = display.get_default_seat()
     _, x, y = seat.get_pointer().get_position()
     return display.get_monitor_at_point(x, y).get_geometry()
+
+
+# ---------------------------------------------------------------- hardware state
+
+def wifi_state():
+    on = run("nmcli", "radio", "wifi") == "enabled"
+    ssid = ""
+    for line in run("nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active").splitlines():
+        name, _, kind = line.rpartition(":")
+        if kind == "802-11-wireless":
+            ssid = name.replace("\\:", ":")
+    return on, ssid
+
+
+def bluetooth_state():
+    try:
+        if not os.listdir("/sys/class/bluetooth"):
+            return None
+    except OSError:
+        return None
+    return "Powered: yes" in run("bluetoothctl", "show")
+
+
+def backlight():
+    out = run("brightnessctl", "-m", "-c", "backlight", "info")
+    if not out:
+        return None
+    try:
+        return int(out.split(",")[3].rstrip("%"))
+    except (IndexError, ValueError):
+        return None
+
+
+def volume():
+    out = run("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@")
+    try:
+        return min(1.0, float(out.split()[1])), "MUTED" in out
+    except (IndexError, ValueError):
+        return None, False
 
 
 # ---------------------------------------------------------------- privacy probes
@@ -164,6 +339,4 @@ def set_low_power(on, reason="manual"):
     elif os.path.exists(marker):
         os.remove(marker)
     spawn("halcyon-compositor", "--restart")
-    if have("gsettings"):
-        spawn("gsettings", "set", "net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/dock1/",
-              "zoom-enabled", "false" if on else "true")
+

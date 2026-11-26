@@ -24,7 +24,9 @@ sync_src() {
     vm sudo bash -c 'rm -rf /srv/halcyon/src && mv /srv/halcyon/src.new /srv/halcyon/src'
 }
 
-run() { vm sudo env ARCH="$ARCH" bash /srv/halcyon/src/build/build-iso.sh "$@"; }
+# The package version counts git commits, and git is here on the Mac, not in the VM.
+DEB_VERSION=$(build/version.sh)
+run() { vm sudo env ARCH="$ARCH" HALCYON_DEB_VERSION="$DEB_VERSION" bash /srv/halcyon/src/build/build-iso.sh "$@"; }
 
 write_iso() {
     mkdir -p out

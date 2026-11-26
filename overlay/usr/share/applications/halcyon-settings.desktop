@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Comment=Appearance, desktop, dock, displays, battery, network, updates and more
+Exec=halcyon-settings %u
+Icon=halcyon-settings
+Categories=Settings;System;
+Keywords=preferences;system;control;
+Terminal=false
+StartupNotify=true

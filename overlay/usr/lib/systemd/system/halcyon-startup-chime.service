@@ -1,0 +1,13 @@
+[Unit]
+Description=Halcyon startup sound
+After=sound.target alsa-restore.service
+Before=display-manager.service
+ConditionPathExists=!/etc/halcyon/no-startup-chime
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/halcyon/startup-chime
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

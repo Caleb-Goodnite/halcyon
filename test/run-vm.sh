@@ -14,7 +14,7 @@ DISK=out/test-disk.qcow2
 args=(-m 3072 -smp 4 -machine q35 -accel tcg,thread=multi -cpu max
       -vga std -display cocoa -device qemu-xhci -device usb-tablet
       -nic user,model=virtio-net-pci
-      -monitor unix:out/qemu-monitor.sock,server,nowait)
+      -monitor "${QEMU_MONITOR:-unix:out/qemu-monitor.sock,server,nowait}")
 if [ "$mode" = uefi ]; then
     [ -f out/efivars.fd ] || cp "$SHARE/edk2-i386-vars.fd" out/efivars.fd
     args+=(-drive if=pflash,format=raw,readonly=on,file="$SHARE/edk2-x86_64-code.fd"

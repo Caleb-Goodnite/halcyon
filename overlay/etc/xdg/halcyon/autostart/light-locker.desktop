@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Screen Locker
+Comment=Locks the screen after sleep or when you choose Lock Screen (not in the live USB session)
+Exec=sh -c '[ -d /run/live/medium ] || exec light-locker'
+NotShowIn=GNOME;Unity;
+NoDisplay=true

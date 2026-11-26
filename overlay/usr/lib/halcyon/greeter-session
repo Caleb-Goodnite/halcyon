@@ -1,0 +1,12 @@
+#!/bin/sh
+# LightDM runs this as the login window (see /usr/share/xgreeters/halcyon-greeter.desktop).
+# If Halcyon's greeter fails on its own (a missing library, a bug: exit status 1-127), start
+# slick-greeter instead, so the computer can always be logged in to. When LightDM stops the
+# greeter after a login it uses a signal (status 128+), and nothing else happens.
+python3 /usr/lib/halcyon/greeter "$@"
+status=$?
+if [ "$status" -ge 1 ] && [ "$status" -lt 128 ]; then
+    logger -t halcyon-greeter "Halcyon login window failed (status $status); using slick-greeter" 2>/dev/null
+    exec slick-greeter "$@"
+fi
+exit "$status"

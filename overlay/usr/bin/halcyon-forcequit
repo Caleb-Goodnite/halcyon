@@ -1,5 +1,10 @@
 #!/usr/bin/python3
-"""Force Quit Applications: pick an app that stopped responding and end it."""
+"""Force Quit Applications: pick an app that stopped responding and end it.
+
+    halcyon-forcequit           the usual window (Super+Alt+Escape)
+    halcyon-forcequit --memory  opened by the session agent when memory runs out: says so, and
+                                lists each app with how much memory it is using, biggest first
+"""
 import os
 import signal
 import sys
@@ -19,19 +24,49 @@ for w in screen.get_windows():
         a = w.get_application()
         apps.setdefault(w.get_pid(), (a.get_name() if a else w.get_name(), w.get_mini_icon()))
 
+MEMORY = "--memory" in sys.argv
+
+
+def memory_used(pid):
+    """Memory an app uses, its helper processes included (a browser's tabs, for example)."""
+    try:
+        import psutil
+        p = psutil.Process(pid)
+        return sum(q.memory_info().rss for q in [p] + p.children(recursive=True))
+    except Exception:
+        return 0
+
+
+def size_text(n):
+    return f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
+
+
 win = Gtk.Window(title="Force Quit Applications")
-win.set_default_size(360, 380)
+win.set_default_size(380 if MEMORY else 360, 400)
 win.set_keep_above(True)
+win.set_position(Gtk.WindowPosition.CENTER)
 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
 box.set_border_width(14)
-box.pack_start(hc.label("If an app doesn't respond for a while, select it and click Force Quit. "
-                        "Unsaved changes in that app will be lost.", "hc-caption", wrap=True), False, False, 0)
-store = Gtk.ListStore(int, GdkPixbuf.Pixbuf, str)
-for pid, (name, icon) in sorted(apps.items(), key=lambda kv: kv[1][0].lower()):
-    store.append([pid, icon, name])
+if MEMORY:
+    box.pack_start(hc.label("Your system has run out of application memory.", "hc-alert-title", wrap=True),
+                   False, False, 0)
+    box.pack_start(hc.label("To avoid problems with your computer, quit any applications you are not using.",
+                            "hc-caption", wrap=True), False, False, 0)
+else:
+    box.pack_start(hc.label("If an app doesn't respond for a while, select it and click Force Quit. "
+                            "Unsaved changes in that app will be lost.", "hc-caption", wrap=True), False, False, 0)
+store = Gtk.ListStore(int, GdkPixbuf.Pixbuf, str, str)
+rows = [(pid, icon, name, memory_used(pid) if MEMORY else 0) for pid, (name, icon) in apps.items()]
+rows.sort(key=(lambda r: -r[3]) if MEMORY else (lambda r: r[2].lower()))
+for pid, icon, name, mem in rows:
+    store.append([pid, icon, name, size_text(mem) if MEMORY and mem else ""])
 view = Gtk.TreeView(model=store, headers_visible=False)
 view.append_column(Gtk.TreeViewColumn("", Gtk.CellRendererPixbuf(), pixbuf=1))
-view.append_column(Gtk.TreeViewColumn("", Gtk.CellRendererText(), text=2))
+name_col = Gtk.TreeViewColumn("", Gtk.CellRendererText(), text=2)
+name_col.set_expand(True)
+view.append_column(name_col)
+mem_cell = Gtk.CellRendererText(xalign=1.0)
+view.append_column(Gtk.TreeViewColumn("", mem_cell, text=3))
 sw = Gtk.ScrolledWindow()
 sw.add(view)
 box.pack_start(sw, True, True, 0)

@@ -1,4 +1,6 @@
 #!/bin/sh
-# Full-screen grid of every installed app (Super+A, or the Apps icon in the dock).
+# Apps: every installed app on a full-screen page (Super+A, or the Apps icon in the dock).
+# Running it again while it's open closes it. If the page can't start, the rofi grid stands in.
+/usr/lib/halcyon/launcher "$@" && exit 0
 pkill -x rofi && exit 0
 exec /usr/lib/halcyon/rofi-launch apps

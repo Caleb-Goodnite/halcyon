@@ -1,0 +1,1427 @@
+#!/usr/bin/python3
+"""DMS, the Disk Management System: see every disk in the computer and look after it.
+
+    Sidebar     the disks (Internal, External) with their volumes underneath
+    Overview    how much space is used, the partition map, and the details that matter
+    First Aid   check a volume's file system and repair it; read a disk's health (S.M.A.R.T.)
+    Partition   add a volume in free space, or delete one
+    Erase       format a volume or a whole disk (ext4, exFAT, FAT32, NTFS, or ext4 encrypted)
+    Mount       mount, unmount, unlock an encrypted volume; Eject a removable disk
+
+Everything goes through UDisks (the system's disk service), so the usual rules apply: changing a
+removable disk is yours to do, changing an internal one asks for an administrator's password.
+DMS refuses to erase, partition or unmount what Halcyon itself is running from.
+"""
+import os
+import sys
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+
+UD = "org.freedesktop.UDisks2"
+I_DRIVE, I_ATA, I_NVME = UD + ".Drive", UD + ".Drive.Ata", UD + ".NVMe.Controller"
+I_BLOCK, I_PART, I_TABLE = UD + ".Block", UD + ".Partition", UD + ".PartitionTable"
+I_FS, I_CRYPT, I_SWAP, I_LOOP = UD + ".Filesystem", UD + ".Encrypted", UD + ".Swapspace", UD + ".Loop"
+MIB = 1024 * 1024
+LONG = 60 * 60 * 1000  # milliseconds: formatting a big disk can take a while
+CANCELLED_ERRORS = ("NotAuthorizedDismissed", "Cancelled")
+
+# (udisks type, menu name, what it's for, label length limit)
+FORMATS = [
+    ("ext4", "ext4 (Linux)", "Best for disks used only with Halcyon and other Linux computers.", 16),
+    ("exfat", "exFAT", "For drives shared with Windows and Mac computers. Holds files of any size.", 15),
+    ("vfat", "FAT32", "Works with almost any computer, camera or TV. Files can be up to 4 GB.", 11),
+    ("ntfs", "NTFS (Windows)", "For disks used mostly with Windows computers.", 32),
+    ("luks", "ext4 (Encrypted)", "ext4 locked with a password. Nothing on it can be read without the password.", 16),
+]
+SCHEMES = [("gpt", "GUID Partition Table (GPT)"), ("dos", "Master Boot Record (MBR)")]
+COLORS = ["#3e8ef7", "#45c486", "#ff9f2e", "#b06bff", "#ff6b5f", "#3ec7e0", "#f5c400"]
+
+CSS = b"""
+.dms-sidebar, .dms-sidebar treeview.view { background-color: @hc_sidebar; }
+.dms-sidebar treeview.view { padding: 2px 0; }
+.dms-sidebar treeview.view:selected { background-color: alpha(@hc_fg, 0.14); color: @hc_fg; }
+.dms-sidebar treeview.view:selected:focus { background-color: @hc_accent; color: #ffffff; }
+.dms-name { font-size: 1.35em; font-weight: 600; }
+.dms-big { font-size: 1.35em; font-weight: 300; }
+.dms-key { color: @hc_dim; }
+.dms-info { border: 1px solid alpha(@hc_fg, 0.12); border-radius: 6px; background-color: alpha(@hc_fg, 0.025); }
+.dms-info-row { border-bottom: 1px solid alpha(@hc_fg, 0.08); padding: 5px 10px; }
+button.dms-tool { padding: 2px 6px; min-width: 52px; }
+button.dms-tool label { font-size: 0.78em; }
+.dms-legend { font-size: 0.86em; }
+"""
+
+
+def human(n):
+    """Sizes the way the rest of Halcyon (and most disk labels) count them: 1 GB = 10^9 bytes."""
+    if n is None or n < 0:
+        return "—"
+    for unit, div in (("TB", 1e12), ("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if n >= div:
+            v = n / div
+            return f"{v:.2f} {unit}" if v < 10 else f"{v:.1f} {unit}" if v < 100 else f"{v:.0f} {unit}"
+    return f"{n} bytes"
+
+
+def text(b):
+    if isinstance(b, (bytes, bytearray)):
+        return bytes(b).rstrip(b"\0").decode(errors="replace")
+    if isinstance(b, list):
+        return bytes(b).rstrip(b"\0").decode(errors="replace")
+    return b or ""
+
+
+def is_system_mount(mp):
+    return mp in ("/", "/boot", "/boot/efi", "/efi", "/home", "/usr", "/var") or mp.startswith("/run/live")
+
+
+def rgb(hexcolor):
+    h = hexcolor.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def rounded(cr, x, y, w, h, r):
+    r = min(r, h / 2, w / 2)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -1.5708, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
+    cr.arc(x + r, y + h - r, r, 1.5708, 3.1416)
+    cr.arc(x + r, y + r, r, 3.1416, 4.7124)
+    cr.close_path()
+
+
+# ---------------------------------------------------------------- talking to UDisks
+
+class Disks:
+    """A live view of UDisks' objects, plus calls that run in the background."""
+
+    def __init__(self, on_change):
+        self.on_change = on_change
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.manager = Gio.DBusObjectManagerClient.new_for_bus_sync(
+            Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.NONE, UD, "/org/freedesktop/UDisks2",
+            None, None, None)
+        self.pending = 0
+        for sig in ("object-added", "object-removed", "interface-added", "interface-removed",
+                    "interface-proxy-properties-changed"):
+            self.manager.connect(sig, self.changed)
+
+    def changed(self, *_):
+        if not self.pending:
+            self.pending = GLib.timeout_add(250, self.fire)
+
+    def fire(self):
+        self.pending = 0
+        self.on_change()
+        return False
+
+    def paths(self):
+        return [o.get_object_path() for o in self.manager.get_objects()]
+
+    def has(self, path, iface):
+        obj = self.manager.get_object(path) if path and path != "/" else None
+        return obj is not None and obj.get_interface(iface) is not None
+
+    def get(self, path, iface, name, default=None):
+        obj = self.manager.get_object(path) if path and path != "/" else None
+        proxy = obj.get_interface(iface) if obj else None
+        v = proxy.get_cached_property(name) if proxy else None
+        return v.unpack() if v is not None else default
+
+    def call(self, path, iface, method, params, done):
+        """Call a UDisks method; done(result_tuple, error) runs when it finishes."""
+        def finished(conn, res, _data):
+            try:
+                r = conn.call_finish(res)
+                done(r.unpack() if r is not None else (), None)
+            except GLib.Error as e:
+                done(None, e)
+        self.bus.call(UD, path, iface, method, params, None,
+                      Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION, LONG, None, finished, None)
+
+    # ---- the pieces DMS shows
+    def mounts(self, block):
+        """Mount points of a volume (for an unlocked encrypted one, of what's inside)."""
+        out = [text(m) for m in self.get(block, I_FS, "MountPoints", []) or []]
+        clear = self.cleartext(block)
+        if clear:
+            out += [text(m) for m in self.get(clear, I_FS, "MountPoints", []) or []]
+        return out
+
+    def cleartext(self, block):
+        if not self.has(block, I_CRYPT):
+            return None
+        c = self.get(block, I_CRYPT, "CleartextDevice", "/")
+        if c and c != "/":
+            return c
+        for p in self.paths():  # older UDisks: find the device backed by this one
+            if self.get(p, I_BLOCK, "CryptoBackingDevice", "/") == block:
+                return p
+        return None
+
+    def device(self, block):
+        return text(self.get(block, I_BLOCK, "PreferredDevice")) or text(self.get(block, I_BLOCK, "Device"))
+
+    def drives(self):
+        out = []
+        for p in self.paths():
+            if self.has(p, I_DRIVE):
+                out.append(p)
+        out.sort(key=lambda p: self.get(p, I_DRIVE, "SortKey", "") or p)
+        return out
+
+    def whole_block(self, drive):
+        for p in self.paths():
+            if (self.get(p, I_BLOCK, "Drive") == drive and not self.has(p, I_PART)
+                    and self.get(p, I_BLOCK, "CryptoBackingDevice", "/") == "/"):
+                return p
+        return None
+
+    def volumes(self, drive, show_all=False):
+        """The volumes on a drive: its partitions, or the whole disk if it has a file system and
+        no partition table (many USB sticks and every CD)."""
+        whole = self.whole_block(drive)
+        if whole is None:
+            return []
+        if not self.has(whole, I_TABLE):
+            return [whole] if (self.has(whole, I_FS) or self.has(whole, I_CRYPT)
+                               or self.get(whole, I_BLOCK, "IdUsage")) else []
+        parts = []
+        for p in self.get(whole, I_TABLE, "Partitions", []) or []:
+            if self.get(p, I_PART, "IsContainer", False):
+                continue  # an MBR extended partition only holds the logical ones
+            if not show_all and self.get(p, I_BLOCK, "HintIgnore", False):
+                continue
+            parts.append(p)
+        parts.sort(key=lambda p: self.get(p, I_PART, "Offset", 0))
+        return parts
+
+    def loops(self):
+        return sorted(p for p in self.paths() if self.has(p, I_LOOP) and self.get(p, I_BLOCK, "Size", 0) > 0)
+
+    def drive_name(self, drive):
+        model = (self.get(drive, I_DRIVE, "Model", "") or "").strip()
+        vendor = (self.get(drive, I_DRIVE, "Vendor", "") or "").strip()
+        name = (vendor + " " + model).strip() if vendor and not model.lower().startswith(vendor.lower()) else model
+        return name or ("USB Drive" if self.external(drive) else "Disk")
+
+    def external(self, drive):
+        return (self.get(drive, I_DRIVE, "Removable", False) or self.get(drive, I_DRIVE, "Ejectable", False)
+                or self.get(drive, I_DRIVE, "ConnectionBus", "") in ("usb", "sdio", "ieee1394"))
+
+    def optical(self, drive):
+        return any(m.startswith("optical") for m in self.get(drive, I_DRIVE, "MediaCompatibility", []) or [])
+
+    def volume_name(self, block):
+        clear = self.cleartext(block)
+        label = (self.get(clear or block, I_BLOCK, "IdLabel", "") or "").strip()
+        if label:
+            return label
+        if "/" in self.mounts(block):
+            return "System"
+        usage = self.get(block, I_BLOCK, "IdUsage", "")
+        fstype = self.get(block, I_BLOCK, "IdType", "")
+        ptype = (self.get(block, I_PART, "Type", "") or "").lower()
+        pname = (self.get(block, I_PART, "Name", "") or "").strip()
+        if ptype in ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "0xef"):
+            return "EFI System"
+        if ptype == "21686148-6449-6e6f-744e-656564454649":
+            return "BIOS Boot"
+        if fstype == "swap":
+            return "Swap"
+        if usage == "crypto":
+            return pname or "Encrypted"
+        if pname:
+            return pname
+        return "Untitled" if fstype else "Not Formatted"
+
+    def volume_kind(self, block):
+        fstype = self.get(block, I_BLOCK, "IdType", "")
+        if self.has(block, I_CRYPT):
+            clear = self.cleartext(block)
+            inner = self.get(clear, I_BLOCK, "IdType", "") if clear else ""
+            return f"{fs_name(inner)} (Encrypted)" if inner else "Encrypted (Locked)"
+        return fs_name(fstype) if fstype else "Not formatted"
+
+
+def fs_name(t):
+    return {"ext4": "ext4", "ext3": "ext3", "ext2": "ext2", "vfat": "FAT32", "exfat": "exFAT", "ntfs": "NTFS",
+            "btrfs": "Btrfs", "xfs": "XFS", "iso9660": "ISO 9660 (CD/DVD)", "udf": "UDF", "swap": "Swap",
+            "crypto_LUKS": "Encrypted (LUKS)", "squashfs": "SquashFS", "hfsplus": "HFS+", "apfs": "APFS",
+            "f2fs": "F2FS"}.get(t, t or "—")
+
+
+# ---------------------------------------------------------------- drawing
+
+class Bar(Gtk.DrawingArea):
+    """A capacity bar: segments of (size, color, label, sublabel), with labels underneath."""
+
+    def __init__(self):
+        super().__init__()
+        self.segments, self.total, self.labels = [], 1, True
+        self.set_size_request(-1, 58)
+        self.connect("draw", self.draw)
+
+    def set(self, segments, total, labels=True):
+        self.segments, self.total, self.labels = segments, max(total, 1), labels
+        self.set_size_request(-1, 58 if labels else 24)
+        self.queue_draw()
+
+    def draw(self, _w, cr):
+        w = self.get_allocated_width()
+        h = 20
+        ctx = self.get_style_context()
+        fg = ctx.get_color(Gtk.StateFlags.NORMAL)
+        rounded(cr, 0.5, 0.5, w - 1, h, 5)
+        cr.save()
+        cr.clip_preserve()
+        cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.08)
+        cr.fill()
+        x = 0.0
+        spots = []
+        for size, color, label, sub in self.segments:
+            sw = max(2.0, w * size / self.total) if size > 0 else 0
+            if color:
+                cr.set_source_rgb(*rgb(color))
+                cr.rectangle(x, 0, sw, h + 1)
+                cr.fill()
+                cr.set_source_rgba(1, 1, 1, 0.55)
+                cr.rectangle(x + sw - 1, 0, 1, h + 1)
+                cr.fill()
+            spots.append((x, sw, color, label, sub))
+            x += sw
+        cr.restore()
+        rounded(cr, 0.5, 0.5, w - 1, h, 5)
+        cr.set_source_rgba(0, 0, 0, 0.18)
+        cr.set_line_width(1)
+        cr.stroke()
+        if not self.labels:
+            return
+        layout = self.create_pango_layout("")
+        for x, sw, color, label, sub in spots:
+            if sw < 46:
+                continue
+            cr.set_source_rgba(fg.red, fg.green, fg.blue, 1)
+            layout.set_markup(f"<small><b>{GLib.markup_escape_text(label)}</b></small>", -1)
+            layout.set_width(int((sw - 6) * Pango.SCALE))
+            layout.set_ellipsize(Pango.EllipsizeMode.END)
+            cr.move_to(x + 3, h + 6)
+            PangoCairo.show_layout(cr, layout)
+            cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.6)
+            layout.set_markup(f"<small>{GLib.markup_escape_text(sub)}</small>", -1)
+            cr.move_to(x + 3, h + 21)
+            PangoCairo.show_layout(cr, layout)
+
+
+def dot(color):
+    d = Gtk.DrawingArea()
+    d.set_size_request(10, 10)
+    d.set_valign(Gtk.Align.CENTER)
+
+    def draw(_w, cr):
+        cr.arc(5, 5, 4.5, 0, 6.2832)
+        if color:
+            cr.set_source_rgb(*rgb(color))
+            cr.fill()
+        else:
+            cr.set_source_rgba(0.5, 0.5, 0.5, 0.6)
+            cr.set_line_width(1)
+            cr.stroke()
+    d.connect("draw", draw)
+    return d
+
+
+# ---------------------------------------------------------------- dialogs
+
+class Progress(Gtk.Dialog):
+    """The sheet shown while DMS works: what's happening, then Done (with the details)."""
+
+    def __init__(self, parent, title):
+        super().__init__(transient_for=parent, modal=True, title="")
+        self.set_resizable(False)
+        self.set_deletable(False)
+        hc.add_class(self, "hc-alert")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_border_width(18)
+        top = Gtk.Box(spacing=16)
+        self.glyph = Gtk.Image.new_from_icon_name("halcyon-dms", Gtk.IconSize.DIALOG)
+        self.glyph.set_pixel_size(56)
+        top.pack_start(self.glyph, False, False, 0)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.head = hc.label(title, "hc-alert-title", wrap=True)
+        self.head.set_max_width_chars(44)
+        self.status = hc.label("", "hc-alert-text", wrap=True)
+        self.status.set_max_width_chars(48)
+        col.pack_start(self.head, False, False, 0)
+        col.pack_start(self.status, False, False, 0)
+        top.pack_start(col, True, True, 0)
+        box.pack_start(top, False, False, 0)
+        self.spinner = Gtk.ProgressBar()
+        self.spinner.set_pulse_step(0.08)
+        box.pack_start(self.spinner, False, False, 0)
+        self.details = Gtk.Expander(label="Show Details")
+        self.log_view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
+                                     wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        sw = Gtk.ScrolledWindow()
+        sw.set_size_request(440, 140)
+        sw.add(self.log_view)
+        self.details.add(sw)
+        box.pack_start(self.details, False, False, 0)
+        self.get_content_area().pack_start(box, True, True, 0)
+        self.done_button = self.add_button("Done", Gtk.ResponseType.OK)
+        hc.add_class(self.done_button, "suggested-action")
+        self.done_button.set_sensitive(False)
+        self.done_button.connect("clicked", lambda *_: self.destroy())
+        self.get_action_area().set_border_width(10)
+        self.timer = GLib.timeout_add(90, lambda: self.spinner.pulse() or True)
+        self.show_all()
+
+    def log(self, line):
+        buf = self.log_view.get_buffer()
+        buf.insert(buf.get_end_iter(), line + "\n")
+        self.status.set_text(line)
+
+    def finish(self, ok, message):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        self.spinner.set_fraction(1.0 if ok else 0.0)
+        self.spinner.hide()
+        self.glyph.set_from_icon_name("halcyon-dms" if ok else "dialog-warning", Gtk.IconSize.DIALOG)
+        self.glyph.set_pixel_size(56)
+        self.head.set_text(message)
+        self.status.set_text("Click Done to continue.")
+        self.done_button.set_sensitive(True)
+        self.done_button.grab_focus()
+
+
+def field_grid(rows):
+    g = Gtk.Grid(column_spacing=10, row_spacing=8)
+    for i, (key, widget) in enumerate(rows):
+        lbl = Gtk.Label(label=key, xalign=1)
+        g.attach(lbl, 0, i, 1, 1)
+        widget.set_hexpand(True)
+        g.attach(widget, 1, i, 1, 1)
+    return g
+
+
+def format_chooser(default="ext4"):
+    combo = Gtk.ComboBoxText()
+    for key, name, _desc, _n in FORMATS:
+        combo.append(key, name)
+    combo.set_active_id(default)
+    return combo
+
+
+def format_info(key):
+    return next(f for f in FORMATS if f[0] == key)
+
+
+# ---------------------------------------------------------------- the window
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="DMS")
+        self.app = app
+        self.set_default_size(900, 580)
+        self.set_icon_name("halcyon-dms")
+        self.selected = None
+        self.show_all_devices = False
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.disks = Disks(self.refresh)
+
+        bar = hc.titlebar(self, "DMS")
+        bar.set_subtitle(None)
+        self.tools = {}
+        for key, icon, label, cb in reversed((
+                ("firstaid", "security-high-symbolic", "First Aid", self.first_aid),
+                ("partition", "view-grid-symbolic", "Partition", self.partition),
+                ("erase", "edit-clear-all-symbolic", "Erase", self.erase),
+                ("mount", "media-eject-symbolic", "Unmount", self.mount_toggle),
+                ("eject", "media-eject-symbolic", "Eject", self.eject),
+                ("info", "dialog-information-symbolic", "Info", self.info))):
+            b = Gtk.Button(relief=Gtk.ReliefStyle.NONE, tooltip_text=label)
+            hc.add_class(b, "dms-tool")
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            img = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.LARGE_TOOLBAR)
+            lbl = Gtk.Label(label=label)
+            inner.pack_start(img, False, False, 0)
+            inner.pack_start(lbl, False, False, 0)
+            b.add(inner)
+            b.connect("clicked", lambda *_a, f=cb: f())
+            bar.pack_end(b)
+            self.tools[key] = (b, img, lbl)
+        hc.add_class(bar, "hc-music-bar")
+
+        paned = Gtk.Paned()
+        # sidebar
+        self.store = Gtk.TreeStore(str, str, str, str, bool)  # icon, markup, path, kind, selectable
+        self.tree = Gtk.TreeView(model=self.store, headers_visible=False, enable_search=False)
+        self.tree.set_show_expanders(False)
+        self.tree.set_level_indentation(14)
+        col = Gtk.TreeViewColumn()
+        icon = Gtk.CellRendererPixbuf(stock_size=Gtk.IconSize.LARGE_TOOLBAR)
+        col.pack_start(icon, False)
+        col.add_attribute(icon, "icon-name", 0)
+        txt = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
+        col.pack_start(txt, True)
+        col.add_attribute(txt, "markup", 1)
+        self.tree.append_column(col)
+        sel = self.tree.get_selection()
+        sel.set_select_function(lambda _s, model, path, _cur: model[path][4])
+        sel.connect("changed", self.on_select)
+        side = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        side.add(self.tree)
+        side.set_size_request(230, -1)
+        hc.add_class(side, "dms-sidebar", "sidebar")
+        paned.pack1(side, False, False)
+
+        # overview
+        self.main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.main.set_border_width(22)
+        head = Gtk.Box(spacing=14)
+        self.big_icon = Gtk.Image()
+        self.big_icon.set_pixel_size(64)
+        head.pack_start(self.big_icon, False, False, 0)
+        names = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        self.title_label = hc.label("", "dms-name")
+        self.title_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.sub = hc.label("", "hc-caption")
+        self.sub2 = hc.label("", "hc-caption")
+        for w in (self.title_label, self.sub, self.sub2):
+            names.pack_start(w, False, False, 0)
+        head.pack_start(names, True, True, 0)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        self.capacity = hc.label("", "dms-big", xalign=1)
+        self.capacity_sub = hc.label("", "hc-caption", xalign=1)
+        right.pack_start(self.capacity, False, False, 0)
+        right.pack_start(self.capacity_sub, False, False, 0)
+        head.pack_end(right, False, False, 0)
+        self.main.pack_start(head, False, False, 0)
+        self.bar = Bar()
+        self.main.pack_start(self.bar, False, False, 0)
+        self.legend = Gtk.Box(spacing=20)
+        self.main.pack_start(self.legend, False, False, 0)
+        self.info_box = Gtk.Grid(column_homogeneous=True)
+        hc.add_class(self.info_box, "dms-info")
+        self.main.pack_start(self.info_box, False, False, 0)
+        self.empty = hc.label("Select a disk or volume in the sidebar.", "hc-caption", xalign=0.5)
+        self.stack = Gtk.Stack()
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroller.add(self.main)
+        self.stack.add_named(scroller, "main")
+        self.stack.add_named(self.empty, "empty")
+        paned.pack2(self.stack, True, False)
+        self.add(paned)
+        self.refresh()
+        self.show_all()
+        self.select_first()
+
+    # ---- sidebar
+    def refresh(self):
+        keep = self.selected
+        d = self.disks
+        self.store.clear()
+        groups = {"Internal": [], "External": []}
+        for drive in d.drives():
+            groups["External" if d.external(drive) else "Internal"].append(drive)
+        found = None
+        for title, drives in groups.items():
+            if not drives:
+                continue
+            head = self.store.append(None, [None, f"<small><b>{title.upper()}</b></small>", "", "header", False])
+            for drive in drives:
+                icon = ("media-optical" if d.optical(drive) else
+                        "drive-removable-media" if d.external(drive) else "drive-harddisk")
+                size = d.get(drive, I_DRIVE, "Size", 0)
+                label = GLib.markup_escape_text(d.drive_name(drive))
+                if not d.get(drive, I_DRIVE, "MediaAvailable", True) or not size:
+                    label += " <small>(no media)</small>"
+                it = self.store.append(head, [icon, label, drive, "drive", True])
+                if drive == keep:
+                    found = it
+                for vol in d.volumes(drive, self.show_all_devices):
+                    mounted = bool(d.mounts(vol))
+                    vicon = "drive-harddisk-system" if "/" in d.mounts(vol) else (
+                        "changes-prevent-symbolic" if d.has(vol, I_CRYPT) and not d.cleartext(vol) else
+                        "drive-removable-media" if d.external(drive) else "drive-harddisk")
+                    vname = GLib.markup_escape_text(d.volume_name(vol))
+                    if not mounted and (d.has(vol, I_FS) or d.has(vol, I_CRYPT)):
+                        vname = f'<span alpha="60%">{vname}</span>'
+                    vit = self.store.append(it, [vicon, vname, vol, "volume", True])
+                    if vol == keep:
+                        found = vit
+        if self.show_all_devices:
+            loops = d.loops()
+            if loops:
+                head = self.store.append(None, [None, "<small><b>DISK IMAGES</b></small>", "", "header", False])
+                for lp in loops:
+                    backing = text(d.get(lp, I_LOOP, "BackingFile", b""))
+                    it = self.store.append(head, ["media-flash", GLib.markup_escape_text(
+                        os.path.basename(backing) or d.device(lp)), lp, "volume", True])
+                    if lp == keep:
+                        found = it
+        self.tree.expand_all()
+        if found is not None:
+            self.tree.get_selection().select_iter(found)
+            self.show_item(keep)
+        elif keep is not None:
+            self.select_first()
+
+    def select_first(self):
+        def walk(it):
+            while it is not None:
+                if self.store[it][4]:
+                    return it
+                child = walk(self.store.iter_children(it))
+                if child is not None:
+                    return child
+                it = self.store.iter_next(it)
+            return None
+        it = walk(self.store.get_iter_first())
+        if it is not None:
+            self.tree.get_selection().select_iter(it)
+        else:
+            self.selected = None
+            self.stack.set_visible_child_name("empty")
+            self.update_tools()
+
+    def on_select(self, sel):
+        model, it = sel.get_selected()
+        if it is None:
+            return
+        self.show_item(model[it][2])
+
+    # ---- overview
+    def show_item(self, path):
+        self.selected = path
+        self.stack.set_visible_child_name("main")
+        d = self.disks
+        for c in self.legend.get_children():
+            self.legend.remove(c)
+        for c in self.info_box.get_children():
+            self.info_box.remove(c)
+        if d.has(path, I_DRIVE):
+            self.show_drive(path)
+        else:
+            self.show_volume(path)
+        self.legend.show_all()
+        self.info_box.show_all()
+        self.update_tools()
+
+    def info_rows(self, pairs):
+        for i, (key, value) in enumerate(pairs):
+            row = Gtk.Box(spacing=8)
+            hc.add_class(row, "dms-info-row")
+            k = hc.label(key + ":", "dms-key")
+            v = hc.label(value or "—", xalign=1)
+            v.set_selectable(True)
+            v.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            row.pack_start(k, False, False, 0)
+            row.pack_end(v, True, True, 0)
+            self.info_box.attach(row, i % 2, i // 2, 1, 1)
+
+    def add_legend(self, color, label, value):
+        b = Gtk.Box(spacing=6)
+        hc.add_class(b, "dms-legend")
+        b.pack_start(dot(color), False, False, 0)
+        b.pack_start(hc.label(f"<b>{GLib.markup_escape_text(label)}</b>", markup=True), False, False, 0)
+        b.pack_start(hc.label(value, "hc-caption"), False, False, 0)
+        self.legend.pack_start(b, False, False, 0)
+
+    def show_drive(self, drive):
+        d = self.disks
+        whole = d.whole_block(drive)
+        size = d.get(drive, I_DRIVE, "Size", 0)
+        ext = d.external(drive)
+        self.big_icon.set_from_icon_name("media-optical" if d.optical(drive) else
+                                         "drive-removable-media" if ext else "drive-harddisk", Gtk.IconSize.DIALOG)
+        self.big_icon.set_pixel_size(64)
+        self.title_label.set_text(d.drive_name(drive))
+        table = d.get(whole, I_TABLE, "Type", "") if whole else ""
+        scheme = {"gpt": "GUID Partition Table", "dos": "Master Boot Record"}.get(table, "")
+        self.sub.set_text(f"{human(size)} {'External' if ext else 'Internal'} {self.kind(drive)}"
+                          + (f" • {scheme}" if scheme else ""))
+        self.sub2.set_text("")
+        self.capacity.set_text(human(size))
+        vols = d.volumes(drive, self.show_all_devices)
+        self.capacity_sub.set_text(f"{len(vols)} VOLUME{'S' if len(vols) != 1 else ''}")
+        segments = []
+        if whole and d.has(whole, I_TABLE):
+            pos = 0
+            for i, v in enumerate(vols):
+                off = d.get(v, I_PART, "Offset", 0)
+                vs = d.get(v, I_BLOCK, "Size", 0)
+                if off - pos > 32 * MIB:
+                    segments.append((off - pos, None, "Free", human(off - pos)))
+                segments.append((vs, COLORS[i % len(COLORS)], d.volume_name(v), human(vs)))
+                pos = off + vs
+            if size - pos > 32 * MIB:
+                segments.append((size - pos, None, "Free", human(size - pos)))
+        else:
+            for i, v in enumerate(vols):
+                segments.append((d.get(v, I_BLOCK, "Size", 0), COLORS[i % len(COLORS)], d.volume_name(v),
+                                 human(d.get(v, I_BLOCK, "Size", 0))))
+        self.bar.set(segments, size)
+        self.info_rows([
+            ("Location", "External" if ext else "Internal"),
+            ("Capacity", human(size)),
+            ("Connection", self.connection(drive, whole)),
+            ("Child count", str(len(vols))),
+            ("Partition Map", scheme or ("None" if whole else "—")),
+            ("Type", self.kind(drive)),
+            ("S.M.A.R.T. status", self.smart(drive)),
+            ("Device", d.device(whole) if whole else "—"),
+            ("Model", (d.get(drive, I_DRIVE, "Model", "") or "—").strip()),
+            ("Serial number", (d.get(drive, I_DRIVE, "Serial", "") or "—").strip()),
+        ])
+
+    def show_volume(self, vol):
+        d = self.disks
+        size = d.get(vol, I_BLOCK, "Size", 0)
+        mounts = d.mounts(vol)
+        mp = mounts[0] if mounts else ""
+        drive = d.get(vol, I_BLOCK, "Drive", "/")
+        ext = d.external(drive) if drive != "/" else False
+        self.big_icon.set_from_icon_name("drive-harddisk-system" if mp == "/" else
+                                         "drive-removable-media" if ext else "drive-harddisk", Gtk.IconSize.DIALOG)
+        self.big_icon.set_pixel_size(64)
+        self.title_label.set_text(d.volume_name(vol))
+        kind = d.volume_kind(vol)
+        self.sub.set_text(f"{kind} Volume" if kind not in ("Not formatted", "Swap") else kind)
+        self.sub2.set_text("Startup Disk" if mp == "/" else ("Mounted at " + mp) if mp else "Not mounted")
+        self.capacity.set_text(human(size))
+        self.capacity_sub.set_text("")
+        used = free = None
+        if mp:
+            try:
+                st = os.statvfs(mp)
+                total = st.f_blocks * st.f_frsize
+                free = st.f_bavail * st.f_frsize
+                used = total - st.f_bfree * st.f_frsize
+            except OSError:
+                pass
+        if used is not None:
+            self.bar.set([(used, "#3e8ef7", "Used", human(used)),
+                          (free, None, "Free", human(free))], used + free, labels=False)
+            self.add_legend("#3e8ef7", "Used", human(used))
+            self.add_legend(None, "Free", human(free))
+            self.capacity_sub.set_text(f"{human(free)} AVAILABLE")
+        else:
+            self.bar.set([(size, "#9aa3ae", "", "")], size, labels=False)
+            self.add_legend("#9aa3ae", "Size", human(size))
+        clear = d.cleartext(vol)
+        src = clear or vol
+        self.info_rows([
+            ("Mount Point", mp or "Not mounted"),
+            ("Capacity", human(size)),
+            ("Type", kind),
+            ("Available", human(free) if free is not None else "—"),
+            ("Owners", "Enabled" if d.get(src, I_BLOCK, "IdType", "") in ("ext4", "ext3", "ext2", "btrfs", "xfs")
+             else "Disabled" if src and d.has(src, I_FS) else "—"),
+            ("Used", human(used) if used is not None else "—"),
+            ("Connection", self.connection(drive, vol) if drive != "/" else "Disk Image"),
+            ("Device", d.device(vol)),
+            ("Label", d.get(src, I_BLOCK, "IdLabel", "") or "—"),
+            ("UUID", d.get(src, I_BLOCK, "IdUUID", "") or "—"),
+        ])
+
+    def kind(self, drive):
+        d = self.disks
+        if d.optical(drive):
+            return "Optical Drive"
+        rate = d.get(drive, I_DRIVE, "RotationRate", -1)
+        if rate == 0:
+            return "Solid State Disk"
+        if rate and rate > 0:
+            return f"Hard Disk ({rate} rpm)"
+        return "Disk"
+
+    def connection(self, drive, block):
+        d = self.disks
+        bus = d.get(drive, I_DRIVE, "ConnectionBus", "")
+        if bus:
+            return {"usb": "USB", "sdio": "SD Card", "ieee1394": "FireWire"}.get(bus, bus.upper())
+        dev = os.path.basename(d.device(block) if block else "")
+        for prefix, name in (("nvme", "PCI Express (NVMe)"), ("vd", "Virtual (VirtIO)"), ("mmcblk", "SD Card"),
+                             ("sr", "SATA (optical)"), ("sd", "SATA")):
+            if dev.startswith(prefix):
+                return name
+        return "—"
+
+    def smart(self, drive):
+        d = self.disks
+        if d.has(drive, I_ATA) and d.get(drive, I_ATA, "SmartSupported", False):
+            if not d.get(drive, I_ATA, "SmartEnabled", False):
+                return "Turned off"
+            return "Failing" if d.get(drive, I_ATA, "SmartFailing", False) else "Verified"
+        if d.has(drive, I_NVME):
+            warn = d.get(drive, I_NVME, "SmartCriticalWarning", None)
+            if warn is not None:
+                return "Failing" if warn else "Verified"
+        return "Not Supported"
+
+    # ---- what the toolbar can do for the selection
+    def update_tools(self):
+        d, p = self.disks, self.selected
+        is_drive = p is not None and d.has(p, I_DRIVE)
+        is_vol = p is not None and not is_drive and d.has(p, I_BLOCK)
+        whole = d.whole_block(p) if is_drive else None
+        mounts = d.mounts(p) if is_vol else []
+        locked = is_vol and d.has(p, I_CRYPT) and not d.cleartext(p)
+        mountable = is_vol and (d.has(p, I_FS) or d.has(p, I_CRYPT) or (d.cleartext(p) is not None))
+        media = is_drive and d.get(p, I_DRIVE, "MediaAvailable", True) and d.get(p, I_DRIVE, "Size", 0) > 0
+        sens = {
+            "firstaid": bool(is_vol and (d.has(p, I_FS) or d.cleartext(p)) or media),
+            "partition": bool(media and whole and not d.optical(p)) or bool(is_vol and d.has(p, I_PART)),
+            "erase": bool(media and not d.optical(p)) or bool(is_vol and not d.has(p, I_LOOP)),
+            "mount": bool(mountable),
+            "eject": bool(is_drive and (d.get(p, I_DRIVE, "Ejectable", False) or d.get(p, I_DRIVE, "CanPowerOff", False))
+                          or is_vol and d.external(d.get(p, I_BLOCK, "Drive", "/"))),
+            "info": p is not None,
+        }
+        for key, (button, img, lbl) in self.tools.items():
+            button.set_sensitive(sens[key])
+        _b, img, lbl = self.tools["mount"]
+        if locked:
+            lbl.set_text("Unlock")
+            img.set_from_icon_name("changes-allow-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        elif mounts:
+            lbl.set_text("Unmount")
+            img.set_from_icon_name("media-eject-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        else:
+            lbl.set_text("Mount")
+            img.set_from_icon_name("folder-open-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+
+    # ---- running a series of UDisks calls
+    def steps(self, gen, done):
+        """Run a generator that yields (path, interface, method, params) calls one at a time;
+        each result is sent back in. done(error, value) at the end."""
+        def step(value=None, error=None):
+            try:
+                req = gen.throw(error) if error is not None else gen.send(value)
+            except StopIteration as stop:
+                done(None, stop.value)
+                return
+            except Exception as e:  # noqa: BLE001 - shown to the person, never a crash
+                done(e, None)
+                return
+            self.disks.call(*req, lambda res, err: step(res, err))
+        step()
+
+    @staticmethod
+    def cancelled(err):
+        return isinstance(err, GLib.Error) and any(c in (err.message or "") for c in CANCELLED_ERRORS) or (
+            isinstance(err, GLib.Error) and "dismissed" in (err.message or "").lower())
+
+    def problem(self, title, err):
+        msg = err.message if isinstance(err, GLib.Error) else str(err)
+        msg = msg.split("GDBus.Error:")[-1]
+        if ": " in msg and msg.split(": ", 1)[0].startswith("org.freedesktop"):
+            msg = msg.split(": ", 1)[1]
+        hc.alert(title, msg.strip(), parent=self, icon="dialog-warning")
+
+    def system_reason(self, blocks):
+        """Why these volumes can't be changed (None if they can)."""
+        d = self.disks
+        for b in blocks:
+            for mp in d.mounts(b):
+                if is_system_mount(mp):
+                    return ("it holds the system Halcyon is running from" if not mp.startswith("/run/live")
+                            else "Halcyon is running from it")
+            if d.get(b, I_SWAP, "Active", False):
+                return "it is being used as swap space"
+        return None
+
+    def all_blocks(self, path):
+        """A volume, or every volume on a disk (and the disk itself)."""
+        d = self.disks
+        if d.has(path, I_DRIVE):
+            whole = d.whole_block(path)
+            return ([whole] if whole else []) + d.volumes(path, True)
+        return [path]
+
+    def unmount_all(self, blocks):
+        """Generator steps: unmount (and lock) everything on these volumes first."""
+        d = self.disks
+        for b in blocks:
+            clear = d.cleartext(b)
+            for target in ([clear] if clear else []) + [b]:
+                if d.has(target, I_FS) and d.get(target, I_FS, "MountPoints", []):
+                    yield (target, I_FS, "Unmount", GLib.Variant("(a{sv})", ({},)))
+            if clear:
+                yield (b, I_CRYPT, "Lock", GLib.Variant("(a{sv})", ({},)))
+
+    # ---- Mount / Unmount / Unlock
+    def mount_toggle(self):
+        d, p = self.disks, self.selected
+        if p is None:
+            return
+        if d.has(p, I_CRYPT) and not d.cleartext(p):
+            self.unlock(p)
+            return
+        target = d.cleartext(p) or p
+        if d.mounts(p):
+            reason = self.system_reason([p])
+            if reason:
+                hc.alert(f"“{d.volume_name(p)}” can't be unmounted.", f"It can't be unmounted because {reason}.",
+                         parent=self, icon="dialog-warning")
+                return
+            gen = self.unmount_all([p])
+            title = f"Couldn't unmount “{d.volume_name(p)}”."
+        else:
+            def mount():
+                yield (target, I_FS, "Mount", GLib.Variant("(a{sv})", ({},)))
+            gen = mount()
+            title = f"Couldn't mount “{d.volume_name(p)}”."
+
+        def done(err, _v):
+            if err and not self.cancelled(err):
+                self.problem(title, err)
+        self.steps(gen, done)
+
+    def unlock(self, p):
+        d = self.disks
+        entry = Gtk.Entry(visibility=False, activates_default=True, input_purpose=Gtk.InputPurpose.PASSWORD)
+        r = hc.alert(f"Enter the password to unlock “{d.volume_name(p)}”.", "", ("Cancel", "Unlock"),
+                     default="Unlock", icon="changes-prevent", parent=self, extra=entry)
+        if r != "Unlock":
+            return
+        password = entry.get_text()
+
+        def gen():
+            res = yield (p, I_CRYPT, "Unlock", GLib.Variant("(sa{sv})", (password, {})))
+            clear = res[0]
+            yield (clear, I_FS, "Mount", GLib.Variant("(a{sv})", ({},)))
+
+        def done(err, _v):
+            if err and not self.cancelled(err):
+                if "passphrase" in (err.message or "").lower() or "No key available" in (err.message or ""):
+                    hc.alert("That password isn't right.", "Try again.", parent=self, icon="dialog-warning")
+                else:
+                    self.problem(f"Couldn't unlock “{d.volume_name(p)}”.", err)
+        self.steps(gen(), done)
+
+    # ---- Eject
+    def eject(self):
+        d, p = self.disks, self.selected
+        drive = p if d.has(p, I_DRIVE) else d.get(p, I_BLOCK, "Drive", "/")
+        if not drive or drive == "/":
+            return
+        blocks = self.all_blocks(drive)
+        reason = self.system_reason(blocks)
+        if reason:
+            hc.alert(f"“{d.drive_name(drive)}” can't be ejected.", f"It can't be ejected because {reason}.",
+                     parent=self, icon="dialog-warning")
+            return
+
+        def gen():
+            yield from self.unmount_all(blocks)
+            if d.get(drive, I_DRIVE, "Ejectable", False):
+                yield (drive, I_DRIVE, "Eject", GLib.Variant("(a{sv})", ({},)))
+            elif d.get(drive, I_DRIVE, "CanPowerOff", False):
+                yield (drive, I_DRIVE, "PowerOff", GLib.Variant("(a{sv})", ({},)))
+
+        def done(err, _v):
+            if err and not self.cancelled(err):
+                self.problem(f"Couldn't eject “{d.drive_name(drive)}”.", err)
+            elif not err:
+                hc.spawn("notify-send", "-a", "DMS", "-i", "media-eject",
+                         f"“{d.drive_name(drive)}” can be removed safely.", "")
+        self.steps(gen(), done)
+
+    # ---- Erase
+    def erase(self):
+        d, p = self.disks, self.selected
+        if p is None:
+            return
+        whole_disk = d.has(p, I_DRIVE)
+        target = d.whole_block(p) if whole_disk else p
+        name = d.drive_name(p) if whole_disk else d.volume_name(p)
+        reason = self.system_reason(self.all_blocks(p))
+        if reason:
+            hc.alert(f"“{name}” can't be erased.", f"It can't be erased because {reason}.",
+                     parent=self, icon="dialog-warning")
+            return
+        if target is None:
+            return
+        ext = d.external(p if whole_disk else d.get(p, I_BLOCK, "Drive", "/"))
+        default_fmt = "exfat" if ext else "ext4"
+        name_entry = Gtk.Entry(text="Untitled", activates_default=True)
+        fmt = format_chooser(default_fmt)
+        desc = hc.label(format_info(default_fmt)[2], "hc-caption", wrap=True)
+        desc.set_max_width_chars(44)
+        pw1 = Gtk.Entry(visibility=False, placeholder_text="Password")
+        pw2 = Gtk.Entry(visibility=False, placeholder_text="Verify")
+        rows = [("Name:", name_entry), ("Format:", fmt), ("", desc)]
+        scheme = None
+        if whole_disk:
+            scheme = Gtk.ComboBoxText()
+            for key, label in SCHEMES:
+                scheme.append(key, label)
+            scheme.set_active_id("gpt")
+            rows.append(("Scheme:", scheme))
+        rows += [("Password:", pw1), ("Verify:", pw2)]
+        grid = field_grid(rows)
+        for w in (pw1, pw2):
+            w.set_no_show_all(True)
+            grid.get_child_next_to(w, Gtk.PositionType.LEFT).set_no_show_all(True)
+
+        def fmt_changed(*_):
+            info = format_info(fmt.get_active_id())
+            desc.set_text(info[2])
+            name_entry.set_max_length(info[3])
+            enc = fmt.get_active_id() == "luks"
+            for w in (pw1, pw2):
+                w.set_visible(enc)
+                grid.get_child_next_to(w, Gtk.PositionType.LEFT).set_visible(enc)
+        fmt.connect("changed", fmt_changed)
+        grid.show_all()
+        fmt_changed()
+        what = "disk" if whole_disk else "volume"
+        while True:
+            r = hc.alert(f"Erase “{name}”?",
+                         f"Erasing “{name}” will permanently delete all data stored on it, and can't be undone. "
+                         f"Give the {what} a name and choose a format.",
+                         ("Cancel", "Erase"), default="Erase", icon="halcyon-dms", parent=self, extra=grid)
+            if r != "Erase":
+                return
+            if fmt.get_active_id() == "luks" and (not pw1.get_text() or pw1.get_text() != pw2.get_text()):
+                hc.alert("The passwords don't match." if pw1.get_text() else "Choose a password.",
+                         "Type the same password in both fields.", parent=self, icon="dialog-warning")
+                continue
+            break
+        label = name_entry.get_text().strip() or "Untitled"
+        fkey = fmt.get_active_id()
+        fstype = "ext4" if fkey == "luks" else fkey
+        if fstype == "vfat":
+            label = label.upper()
+        opts = {"label": GLib.Variant("s", label), "take-ownership": GLib.Variant("b", True),
+                "update-partition-type": GLib.Variant("b", True)}
+        if fkey == "luks":
+            opts["encrypt.passphrase"] = GLib.Variant("s", pw1.get_text())
+            opts["encrypt.type"] = GLib.Variant("s", "luks2")
+        blocks = self.all_blocks(p)
+        sheet = Progress(self, f"Erasing “{name}” and creating “{label}”…")
+
+        def gen():
+            sheet.log("Unmounting…")
+            yield from self.unmount_all(blocks)
+            if whole_disk:
+                table = scheme.get_active_id()
+                sheet.log(f"Creating a new {'GPT' if table == 'gpt' else 'MBR'} partition map…")
+                yield (target, I_BLOCK, "Format", GLib.Variant("(sa{sv})", (table, {})))
+                sheet.log(f"Formatting “{label}” as {format_info(fkey)[1]}…")
+                res = yield (target, I_TABLE, "CreatePartitionAndFormat",
+                             GLib.Variant("(ttssa{sv}sa{sv})", (MIB, 0, "", "", {}, fstype, opts)))
+                new = res[0]
+            else:
+                sheet.log(f"Formatting “{label}” as {format_info(fkey)[1]}…")
+                yield (target, I_BLOCK, "Format", GLib.Variant("(sa{sv})", (fstype, opts)))
+                new = target
+            if fkey != "luks":
+                sheet.log("Mounting…")
+                try:
+                    yield (new, I_FS, "Mount", GLib.Variant("(a{sv})", ({},)))
+                except GLib.Error as e:
+                    sheet.log(f"Not mounted: {e.message}")
+            return new
+
+        def done(err, _v):
+            if err is not None:
+                if self.cancelled(err):
+                    sheet.destroy()
+                    return
+                sheet.log(err.message if isinstance(err, GLib.Error) else str(err))
+                sheet.finish(False, f"Erasing “{name}” failed.")
+            else:
+                sheet.log("Done.")
+                sheet.finish(True, "The erase process is complete.")
+        self.steps(gen(), done)
+
+    # ---- First Aid
+    def first_aid(self):
+        d, p = self.disks, self.selected
+        if p is None:
+            return
+        is_drive = d.has(p, I_DRIVE)
+        name = d.drive_name(p) if is_drive else d.volume_name(p)
+        r = hc.alert(f"Run First Aid on “{name}”?",
+                     "First Aid checks " + ("the disk's health and each of its volumes" if is_drive else
+                                            "the volume's file system") +
+                     " for errors and repairs them if needed. Volumes are unmounted while they're checked.",
+                     ("Cancel", "Run"), default="Run", icon="halcyon-dms", parent=self)
+        if r != "Run":
+            return
+        sheet = Progress(self, f"Running First Aid on “{name}”…")
+        vols = d.volumes(p) if is_drive else [p]
+        report = {"problems": 0, "fixed": 0, "skipped": 0, "checked": 0}
+
+        def gen():
+            if is_drive:
+                health = self.smart(p)
+                if d.has(p, I_ATA) and d.get(p, I_ATA, "SmartSupported", False):
+                    try:
+                        yield (p, I_ATA, "SmartUpdate", GLib.Variant("(a{sv})", ({},)))
+                        health = self.smart(p)
+                    except GLib.Error:
+                        pass
+                sheet.log(f"Disk health (S.M.A.R.T.): {health}")
+                if health == "Failing":
+                    report["problems"] += 1
+            for v in vols:
+                vname = d.volume_name(v)
+                reason = self.system_reason([v])
+                if reason:
+                    sheet.log(f"“{vname}”: skipped, {reason}. It's checked automatically when the computer starts.")
+                    report["skipped"] += 1
+                    continue
+                clear = d.cleartext(v)
+                target = clear or v
+                if not d.has(target, I_FS):
+                    sheet.log(f"“{vname}”: nothing to check" + (" (locked)" if d.has(v, I_CRYPT) else "") + ".")
+                    continue
+                was_mounted = bool(d.get(target, I_FS, "MountPoints", []))
+                if was_mounted:
+                    sheet.log(f"Unmounting “{vname}”…")
+                    yield (target, I_FS, "Unmount", GLib.Variant("(a{sv})", ({},)))
+                sheet.log(f"Checking the file system on “{vname}”…")
+                try:
+                    res = yield (target, I_FS, "Check", GLib.Variant("(a{sv})", ({},)))
+                    report["checked"] += 1
+                    if res and not res[0]:
+                        report["problems"] += 1
+                        sheet.log(f"“{vname}” has problems. Repairing…")
+                        res = yield (target, I_FS, "Repair", GLib.Variant("(a{sv})", ({},)))
+                        if res and res[0]:
+                            report["fixed"] += 1
+                            sheet.log(f"“{vname}” was repaired.")
+                        else:
+                            sheet.log(f"“{vname}” couldn't be repaired. Back up its files and erase it.")
+                    else:
+                        sheet.log(f"“{vname}” appears to be OK.")
+                except GLib.Error as e:
+                    if self.cancelled(e):
+                        raise
+                    sheet.log(f"“{vname}” can't be checked: {e.message.split(': ')[-1]}")
+                    report["skipped"] += 1
+                if was_mounted:
+                    try:
+                        yield (target, I_FS, "Mount", GLib.Variant("(a{sv})", ({},)))
+                    except GLib.Error:
+                        pass
+
+        def done(err, _v):
+            if err is not None:
+                if self.cancelled(err):
+                    sheet.destroy()
+                    return
+                sheet.log(err.message if isinstance(err, GLib.Error) else str(err))
+                sheet.finish(False, "First Aid couldn't finish.")
+                return
+            if report["problems"] and report["fixed"] < report["problems"]:
+                sheet.finish(False, "First Aid found problems it couldn't fix.")
+            elif report["fixed"]:
+                sheet.finish(True, "First Aid found problems and repaired them.")
+            elif report["checked"] or is_drive:
+                sheet.finish(True, "First Aid process is complete. No problems were found.")
+            else:
+                sheet.finish(True, "There was nothing First Aid could check right now.")
+        self.steps(gen(), done)
+
+    # ---- Partition
+    def partition(self):
+        d, p = self.disks, self.selected
+        drive = p if d.has(p, I_DRIVE) else d.get(p, I_BLOCK, "Drive", "/")
+        if not drive or drive == "/":
+            return
+        whole = d.whole_block(drive)
+        if whole is None or not d.has(whole, I_TABLE):
+            hc.alert(f"“{d.drive_name(drive)}” has no partition map.",
+                     "Select the disk and click Erase to give it one; then you can add volumes.",
+                     parent=self, icon="dialog-information")
+            return
+        PartitionDialog(self, drive, whole, p if p != drive else None)
+
+    # ---- Info
+    def info(self):
+        d, p = self.disks, self.selected
+        if p is None:
+            return
+        rows = []
+        for iface in (I_DRIVE, I_ATA, I_BLOCK, I_PART, I_TABLE, I_FS, I_CRYPT, I_LOOP):
+            obj = d.manager.get_object(p)
+            proxy = obj.get_interface(iface) if obj else None
+            if proxy is None:
+                continue
+            rows.append((iface.rsplit(".", 1)[-1], None))
+            for key in sorted(proxy.get_cached_property_names() or []):
+                v = proxy.get_cached_property(key)
+                val = v.unpack() if v is not None else ""
+                if isinstance(val, (bytes, bytearray)):
+                    val = text(val)
+                elif isinstance(val, list) and val and isinstance(val[0], (bytes, bytearray)):
+                    val = ", ".join(text(x) for x in val)
+                elif isinstance(val, dict) or (isinstance(val, list) and val and isinstance(val[0], tuple)):
+                    continue
+                rows.append((key, str(val)))
+        win = Gtk.Window(title=f"{d.drive_name(p) if d.has(p, I_DRIVE) else d.volume_name(p)} Info",
+                         transient_for=self)
+        win.set_default_size(480, 520)
+        store = Gtk.ListStore(str, str, int)
+        for k, v in rows:
+            store.append([k, v or "", 700 if v is None else 400])
+        view = Gtk.TreeView(model=store, headers_visible=False)
+        for i, xalign in ((0, 0.0), (1, 0.0)):
+            cell = Gtk.CellRendererText(xalign=xalign, ellipsize=Pango.EllipsizeMode.MIDDLE if i else 0)
+            colv = Gtk.TreeViewColumn("", cell, text=i, weight=2)
+            colv.set_expand(i == 1)
+            view.append_column(colv)
+        sw = Gtk.ScrolledWindow()
+        sw.add(view)
+        win.add(sw)
+        win.show_all()
+
+
+class PartitionDialog(Gtk.Dialog):
+    """Add a volume in free space, or delete one. Changes are made right away, one at a time."""
+
+    def __init__(self, win, drive, whole, selected):
+        super().__init__(transient_for=win, modal=True, title="Partition")
+        self.win, self.d, self.drive, self.whole = win, win.disks, drive, whole
+        self.set_default_size(560, -1)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_border_width(18)
+        box.pack_start(hc.label(f"Partition “{self.d.drive_name(drive)}”", "hc-alert-title"), False, False, 0)
+        box.pack_start(hc.label("Add a volume in the free space, or select a volume and click − to delete it. "
+                                "Deleting a volume erases everything on it.", "hc-caption", wrap=True),
+                       False, False, 0)
+        self.bar = Bar()
+        box.pack_start(self.bar, False, False, 0)
+        self.store = Gtk.ListStore(str, str, str, str)  # path, name, kind, size
+        self.view = Gtk.TreeView(model=self.store)
+        for i, title in ((1, "Volume"), (2, "Format"), (3, "Size")):
+            c = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=i)
+            c.set_expand(i == 1)
+            self.view.append_column(c)
+        sw = Gtk.ScrolledWindow()
+        sw.set_size_request(-1, 160)
+        sw.add(self.view)
+        box.pack_start(sw, True, True, 0)
+        tools = Gtk.Box(spacing=0)
+        hc.add_class(tools, "linked")
+        add = Gtk.Button.new_from_icon_name("list-add-symbolic", Gtk.IconSize.BUTTON)
+        add.set_tooltip_text("Add a volume")
+        add.connect("clicked", lambda *_: self.add_volume())
+        remove = Gtk.Button.new_from_icon_name("list-remove-symbolic", Gtk.IconSize.BUTTON)
+        remove.set_tooltip_text("Delete the selected volume")
+        remove.connect("clicked", lambda *_: self.delete_volume())
+        tools.pack_start(add, False, False, 0)
+        tools.pack_start(remove, False, False, 0)
+        box.pack_start(tools, False, False, 0)
+        self.get_content_area().pack_start(box, True, True, 0)
+        done = self.add_button("Done", Gtk.ResponseType.OK)
+        hc.add_class(done, "suggested-action")
+        self.get_action_area().set_border_width(10)
+        self.connect("response", lambda *_: self.destroy())
+        self.load(selected)
+        self.show_all()
+
+    def parts(self):
+        return self.d.volumes(self.drive, True)
+
+    def free_regions(self):
+        size = self.d.get(self.whole, I_BLOCK, "Size", 0)
+        start, regions = MIB, []
+        for p in self.parts():
+            off = self.d.get(p, I_PART, "Offset", 0)
+            if off - start >= 16 * MIB:
+                regions.append((start, off - start))
+            start = max(start, off + self.d.get(p, I_BLOCK, "Size", 0))
+        end = size - MIB
+        if end - start >= 16 * MIB:
+            regions.append((start, end - start))
+        return regions
+
+    def load(self, selected=None):
+        self.store.clear()
+        segs = []
+        size = self.d.get(self.whole, I_BLOCK, "Size", 0)
+        pos = 0
+        for i, p in enumerate(self.parts()):
+            off = self.d.get(p, I_PART, "Offset", 0)
+            ps = self.d.get(p, I_BLOCK, "Size", 0)
+            if off - pos > 32 * MIB:
+                segs.append((off - pos, None, "Free", human(off - pos)))
+            segs.append((ps, COLORS[i % len(COLORS)], self.d.volume_name(p), human(ps)))
+            pos = off + ps
+            it = self.store.append([p, self.d.volume_name(p), self.d.volume_kind(p), human(ps)])
+            if p == selected:
+                self.view.get_selection().select_iter(it)
+        if size - pos > 32 * MIB:
+            segs.append((size - pos, None, "Free", human(size - pos)))
+        self.bar.set(segs, size)
+
+    def add_volume(self):
+        regions = self.free_regions()
+        if not regions:
+            hc.alert("There's no free space on this disk.",
+                     "Delete a volume first to make room for a new one.", parent=self, icon="dialog-information")
+            return
+        start, length = max(regions, key=lambda r: r[1])
+        name_entry = Gtk.Entry(text="Untitled", activates_default=True)
+        fmt = format_chooser("exfat" if self.d.external(self.drive) else "ext4")
+        gb = Gtk.SpinButton.new_with_range(0.02, length / 1e9, 0.1)
+        gb.set_digits(2)
+        gb.set_value(length / 1e9)
+        pw = Gtk.Entry(visibility=False, placeholder_text="Password (for encrypted)")
+        grid = field_grid([("Name:", name_entry), ("Format:", fmt), ("Size (GB):", gb), ("Password:", pw)])
+        grid.show_all()
+        r = hc.alert("Add a volume", f"Up to {human(length)} of free space is available.",
+                     ("Cancel", "Add"), default="Add", icon="halcyon-dms", parent=self, extra=grid)
+        if r != "Add":
+            return
+        fkey = fmt.get_active_id()
+        if fkey == "luks" and not pw.get_text():
+            hc.alert("Choose a password for the encrypted volume.", parent=self, icon="dialog-warning")
+            return
+        size = min(length, int(gb.get_value() * 1e9) // MIB * MIB)
+        if length - size < 16 * MIB:
+            size = 0  # the rest of the space: let UDisks align the end
+        label = name_entry.get_text().strip() or "Untitled"
+        fstype = "ext4" if fkey == "luks" else fkey
+        if fstype == "vfat":
+            label = label.upper()[:11]
+        opts = {"label": GLib.Variant("s", label[:format_info(fkey)[3]]),
+                "take-ownership": GLib.Variant("b", True), "update-partition-type": GLib.Variant("b", True)}
+        if fkey == "luks":
+            opts["encrypt.passphrase"] = GLib.Variant("s", pw.get_text())
+            opts["encrypt.type"] = GLib.Variant("s", "luks2")
+        sheet = Progress(self, f"Adding “{label}”…")
+
+        def gen():
+            sheet.log(f"Creating a {human(size or length)} volume and formatting it as {format_info(fkey)[1]}…")
+            res = yield (self.whole, I_TABLE, "CreatePartitionAndFormat",
+                         GLib.Variant("(ttssa{sv}sa{sv})", (start, size, "", "", {}, fstype, opts)))
+            if fkey != "luks":
+                try:
+                    yield (res[0], I_FS, "Mount", GLib.Variant("(a{sv})", ({},)))
+                except GLib.Error:
+                    pass
+            return res[0]
+
+        def done(err, new):
+            if err is not None:
+                if self.win.cancelled(err):
+                    sheet.destroy()
+                    return
+                sheet.log(err.message if isinstance(err, GLib.Error) else str(err))
+                sheet.finish(False, f"Couldn't add “{label}”.")
+                return
+            sheet.finish(True, f"“{label}” was added.")
+            GLib.timeout_add(600, lambda: self.load(new) and False)
+        self.win.steps(gen(), done)
+
+    def delete_volume(self):
+        model, it = self.view.get_selection().get_selected()
+        if it is None:
+            hc.alert("Select a volume to delete.", parent=self, icon="dialog-information")
+            return
+        p, name = model[it][0], model[it][1]
+        reason = self.win.system_reason([p])
+        if reason:
+            hc.alert(f"“{name}” can't be deleted.", f"It can't be deleted because {reason}.",
+                     parent=self, icon="dialog-warning")
+            return
+        r = hc.alert(f"Delete “{name}”?", "Everything on this volume will be erased. This can't be undone.",
+                     ("Cancel", "Delete"), default="Cancel", icon="dialog-warning", parent=self)
+        if r != "Delete":
+            return
+
+        def gen():
+            yield from self.win.unmount_all([p])
+            yield (p, I_PART, "Delete", GLib.Variant("(a{sv})", ({},)))
+
+        def done(err, _v):
+            if err is not None and not self.win.cancelled(err):
+                self.win.problem(f"Couldn't delete “{name}”.", err)
+            GLib.timeout_add(600, lambda: self.load() and False)
+        self.win.steps(gen(), done)
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.DMS")
+        self.window = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        for name, cb in (("about", self.about), ("quit", lambda: self.quit()),
+                         ("first-aid", lambda: self.window.first_aid()),
+                         ("erase", lambda: self.window.erase()), ("partition", lambda: self.window.partition()),
+                         ("mount", lambda: self.window.mount_toggle()), ("eject", lambda: self.window.eject()),
+                         ("info", lambda: self.window.info())):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, f=cb: f())
+            self.add_action(a)
+        show_all = Gio.SimpleAction.new_stateful("show-all", None, GLib.Variant("b", False))
+        show_all.connect("activate", self.toggle_all)
+        self.add_action(show_all)
+        for accel, action in (("<Control>q", "app.quit"), ("<Control>i", "app.info"), ("<Control>e", "app.eject"),
+                              ("<Control><Shift>e", "app.erase"), ("<Control>2", "app.show-all")):
+            self.set_accels_for_action(action, [accel])
+        appmenu = Gio.Menu()
+        appmenu.append("About DMS", "app.about")
+        q = Gio.Menu()
+        q.append("Quit DMS", "app.quit")
+        appmenu.append_section(None, q)
+        self.set_app_menu(appmenu)
+        menubar = Gio.Menu()
+        file = Gio.Menu()
+        file.append("Get Info", "app.info")
+        edit = Gio.Menu()
+        for label, action in (("First Aid…", "app.first-aid"), ("Partition…", "app.partition"),
+                              ("Erase…", "app.erase"), ("Mount / Unmount", "app.mount"), ("Eject", "app.eject")):
+            edit.append(label, action)
+        view = Gio.Menu()
+        view.append("Show All Devices", "app.show-all")
+        for label, sub in (("File", file), ("Disk", edit), ("View", view)):
+            menubar.append_submenu(label, sub)
+        self.set_menubar(menubar)
+
+    def toggle_all(self, action, _param):
+        on = not action.get_state().unpack()
+        action.set_state(GLib.Variant("b", on))
+        self.window.show_all_devices = on
+        self.window.refresh()
+
+    def do_activate(self):
+        if self.window is None:
+            try:
+                self.window = Window(self)
+            except GLib.Error as e:
+                hc.alert("DMS can't see the disks.", f"The disk service (UDisks) isn't available: {e.message}",
+                         icon="dialog-warning")
+                self.quit()
+                return
+        self.window.present()
+
+    def about(self):
+        dlg = Gtk.AboutDialog(transient_for=self.window, modal=True, program_name="DMS",
+                              logo_icon_name="halcyon-dms", comments="Disk Management System",
+                              license_type=Gtk.License.GPL_3_0, website="https://github.com/Caleb-Goodnite/halcyon")
+        dlg.run()
+        dlg.destroy()
+
+
+if __name__ == "__main__":
+    sys.exit(hc.main(lambda: App().run(sys.argv), "halcyon-dms"))

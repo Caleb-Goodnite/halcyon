@@ -5,7 +5,7 @@
   <vendor>Halcyon OS</vendor>
   <action id="org.halcyon.power-mode">
     <description>Turn Low Power Mode on or off</description>
-    <message>Changing the power mode requires permission</message>
+    <message>Settings is trying to change the power mode.</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
@@ -14,8 +14,8 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/halcyon/power-mode</annotate>
   </action>
   <action id="org.halcyon.system-settings">
-    <description>Change Halcyon firewall, update and clock settings</description>
-    <message>Authentication is required to change system security settings</message>
+    <description>Change Halcyon firewall, update, clock and startup sound settings</description>
+    <message>Settings is trying to change system settings.</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>

@@ -1,0 +1,6 @@
+#!/bin/sh
+# halcyon-desktop: apply system-wide Halcyon settings (names, menus, icon caches, branding).
+set -e
+if [ "$1" = configure ]; then
+  /usr/lib/halcyon/configure-system
+fi

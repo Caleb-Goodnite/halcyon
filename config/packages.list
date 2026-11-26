@@ -85,6 +85,9 @@ pipewire-pulse
 pipewire-alsa
 wireplumber
 alsa-utils
+# system sounds: GTK event sounds and canberra-gtk-play for Halcyon's own tools
+libcanberra-gtk3-module
+gnome-session-canberra
 pavucontrol
 
 # --- Graphics stack (X11: works on very old GPUs) ---
@@ -105,6 +108,9 @@ at-spi2-core
 # --- Desktop shell ---
 lightdm
 slick-greeter
+# Halcyon's login window is a LightDM greeter written in Python (slick-greeter is its fallback)
+gir1.2-lightdm-1
+gir1.2-polkit-1.0
 xfwm4
 xfce4-panel
 xfce4-session
@@ -120,7 +126,6 @@ xfce4-power-manager-plugins
 xfce4-notifyd
 light-locker
 lxpolkit
-plank
 rofi
 dconf-cli
 dconf-gsettings-backend
@@ -148,9 +153,13 @@ firefox-esr
 xfce4-terminal
 mousepad
 ristretto
-galculator
 parole
 gstreamer1.0-plugins-good
+# Mail, Calendar, Contacts (they share accounts through evolution-data-server), Photos
+geary
+gnome-calendar
+gnome-contacts
+shotwell
 xfce4-screenshooter
 xfce4-taskmanager
 
@@ -162,6 +171,7 @@ picom
 tlp
 tlp-rdw
 zram-tools
+earlyoom
 mesa-va-drivers
 brightnessctl
 xfce4-weather-plugin
@@ -179,6 +189,10 @@ python3-psutil
 gir1.2-gtk-3.0
 gir1.2-wnck-3.0
 gir1.2-nm-1.0
+# Halcyon Music: GStreamer playback and tag reading
+gir1.2-gstreamer-1.0
+gir1.2-gst-plugins-base-1.0
+python3-mutagen
 wmctrl
 xdotool
 

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+Comment=Add, subtract, multiply and divide
+Exec=halcyon-calculator
+Icon=accessories-calculator
+Categories=Utility;Calculator;
+Keywords=calculator;math;add;sum;
+Terminal=false
+StartupNotify=true
+StartupWMClass=halcyon-calculator

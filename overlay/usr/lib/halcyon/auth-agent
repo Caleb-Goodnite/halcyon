@@ -1,0 +1,341 @@
+#!/usr/bin/python3
+"""Halcyon's administrator password prompt (a polkit authentication agent).
+
+When an app needs an administrator's permission (Settings changing users, installing updates,
+mounting a disk...), polkit asks the agent of that person's session to check a password. This is
+that agent, drawn like the rest of Halcyon:
+
+    [icon]  Settings is trying to change Users & Groups.
+            Enter your password to allow this.
+
+                User Name: [ Caleb          v ]
+                 Password: [ ••••••           ]
+                                    [Cancel] [ OK ]
+
+A wrong password shakes the window and lets you try again. The password itself never passes
+through this program's hands beyond the polkit helper (polkit-agent-helper-1 checks it with PAM).
+
+If this agent can't start (it needs polkit's GObject bindings), the session falls back to lxpolkit.
+"""
+import grp
+import math
+import os
+import pwd
+import sys
+import time
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Polkit", "1.0")
+gi.require_version("PolkitAgent", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Polkit, PolkitAgent  # noqa: E402
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+
+OBJECT_PATH = "/org/halcyon/AuthenticationAgent"
+CANCELLED = "org.freedesktop.PolicyKit1.Error.Cancelled"
+FAILED = "org.freedesktop.PolicyKit1.Error.Failed"
+INTERFACE = """
+<node>
+  <interface name="org.freedesktop.PolicyKit1.AuthenticationAgent">
+    <method name="BeginAuthentication">
+      <arg type="s" name="action_id" direction="in"/>
+      <arg type="s" name="message" direction="in"/>
+      <arg type="s" name="icon_name" direction="in"/>
+      <arg type="a{ss}" name="details" direction="in"/>
+      <arg type="s" name="cookie" direction="in"/>
+      <arg type="a(sa{sv})" name="identities" direction="in"/>
+    </method>
+    <method name="CancelAuthentication">
+      <arg type="s" name="cookie" direction="in"/>
+    </method>
+  </interface>
+</node>
+"""
+
+
+def people(identities):
+    """polkit's identities (users, or groups such as sudo) as [(uid, account, display name)]."""
+    uids = []
+    for kind, attrs in identities:
+        if kind == "unix-user" and "uid" in attrs:
+            uids.append(int(attrs["uid"]))
+        elif kind == "unix-group" and "gid" in attrs:
+            try:
+                g = grp.getgrgid(int(attrs["gid"]))
+            except KeyError:
+                continue
+            for member in g.gr_mem:
+                try:
+                    uids.append(pwd.getpwnam(member).pw_uid)
+                except KeyError:
+                    pass
+            uids += [p.pw_uid for p in pwd.getpwall() if p.pw_gid == g.gr_gid]
+    out, seen = [], set()
+    for uid in uids:
+        if uid in seen:
+            continue
+        seen.add(uid)
+        try:
+            p = pwd.getpwuid(uid)
+        except KeyError:
+            continue
+        full = p.pw_gecos.split(",")[0].strip()
+        out.append((uid, p.pw_name, full or p.pw_name))
+    return out
+
+
+def sentence(text):
+    text = (text or "").strip()
+    if text and text[-1] not in ".!?":
+        text += "."
+    return text
+
+
+class Request:
+    """One question from polkit: the dialog, and the PAM conversation behind it."""
+
+    def __init__(self, agent, invocation, message, icon_name, cookie, users):
+        self.agent, self.invocation, self.cookie, self.users = agent, invocation, cookie, users
+        self.session = None
+        self.waiting = False      # the helper is waiting for a password
+        self.pending = None       # a password typed before the helper asked for it
+        self.finished = False
+        me = os.getuid()
+        self.uid = me if any(u[0] == me for u in users) else users[0][0]
+
+        d = self.dialog = Gtk.Window(type_hint=Gdk.WindowTypeHint.DIALOG, resizable=False,
+                                     window_position=Gtk.WindowPosition.CENTER, title="Authenticate")
+        d.set_keep_above(True)
+        d.set_urgency_hint(True)
+        d.get_style_context().add_class("hc-auth")
+        d.connect("delete-event", lambda *_: self.cancel() or True)
+        d.connect("key-press-event", self.on_key)
+
+        grid = Gtk.Grid(column_spacing=18, row_spacing=6)
+        grid.set_border_width(20)
+        icon = Gtk.Image.new_from_icon_name(icon_name or "dialog-password", Gtk.IconSize.DIALOG)
+        icon.set_pixel_size(64)
+        icon.set_valign(Gtk.Align.START)
+        grid.attach(icon, 0, 0, 1, 3)
+        title = Gtk.Label(label=sentence(message) or "An app is trying to make changes.", xalign=0,
+                          wrap=True, max_width_chars=44)
+        title.get_style_context().add_class("hc-alert-title")
+        grid.attach(title, 1, 0, 1, 1)
+        if me in (u[0] for u in users):
+            ask = "Enter your password to allow this."
+        else:
+            ask = "Enter an administrator's name and password to allow this."
+        sub = Gtk.Label(label=ask, xalign=0, wrap=True, max_width_chars=44)
+        sub.get_style_context().add_class("hc-alert-text")
+        grid.attach(sub, 1, 1, 1, 1)
+
+        form = Gtk.Grid(column_spacing=8, row_spacing=8, halign=Gtk.Align.END)
+        form.set_margin_top(14)
+        form.attach(Gtk.Label(label="User Name:", xalign=1), 0, 0, 1, 1)
+        if len(users) > 1:
+            self.who = Gtk.ComboBoxText()
+            for uid, _acct, name in users:
+                self.who.append(str(uid), name)
+            self.who.set_active_id(str(self.uid))
+            self.who.connect("changed", self.on_user_changed)
+        else:
+            self.who = Gtk.Entry(text=users[0][2], editable=False, can_focus=False)
+        self.who.set_size_request(230, -1)
+        form.attach(self.who, 1, 0, 1, 1)
+        form.attach(Gtk.Label(label="Password:", xalign=1), 0, 1, 1, 1)
+        self.password = Gtk.Entry(visibility=False, input_purpose=Gtk.InputPurpose.PASSWORD,
+                                  activates_default=True)
+        self.password.set_invisible_char("●")
+        self.password.connect("changed", lambda *_: self.note.set_text(""))
+        form.attach(self.password, 1, 1, 1, 1)
+        self.note = Gtk.Label(xalign=1)
+        self.note.get_style_context().add_class("hc-caption")
+        form.attach(self.note, 0, 2, 2, 1)
+        grid.attach(form, 1, 2, 1, 1)
+
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        buttons.set_margin_top(10)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", lambda *_: self.cancel())
+        self.ok = Gtk.Button(label="OK", can_default=True)
+        self.ok.get_style_context().add_class("suggested-action")
+        self.ok.set_size_request(80, -1)
+        self.ok.connect("clicked", lambda *_: self.submit())
+        buttons.pack_start(cancel, False, False, 0)
+        buttons.pack_start(self.ok, False, False, 0)
+        grid.attach(buttons, 0, 3, 2, 1)
+
+        d.add(grid)
+        d.set_default(self.ok)
+        d.show_all()
+        d.present()
+        self.password.grab_focus()
+        self.start()
+
+    # ---- the conversation with polkit's helper
+    def start(self):
+        if self.session is not None:
+            self.session.cancel()
+        self.waiting = False
+        s = self.session = PolkitAgent.Session.new(Polkit.UnixUser.new(self.uid), self.cookie)
+        s.connect("request", self.on_request)
+        s.connect("show-error", lambda _s, text: self.note.set_text(text.strip()))
+        s.connect("show-info", lambda _s, text: self.note.set_text(text.strip()))
+        s.connect("completed", self.on_completed)
+        s.initiate()
+
+    def on_request(self, session, _prompt, _echo_on):
+        if session is not self.session:
+            return
+        self.waiting = True
+        if self.pending is not None:
+            value, self.pending = self.pending, None
+            self.waiting = False
+            session.response(value)
+
+    def on_completed(self, session, gained):
+        if session is not self.session or self.finished:
+            return
+        if gained:
+            self.finish()
+            self.invocation.return_value(None)
+            return
+        # Wrong password: shake, clear, ask again (a fresh helper for the next try).
+        self.set_busy(False)
+        self.password.set_text("")
+        self.password.grab_focus()
+        self.shake()
+        self.start()
+
+    def submit(self):
+        text = self.password.get_text()
+        if not text:
+            self.shake()
+            return
+        self.set_busy(True)
+        if self.waiting:
+            self.waiting = False
+            self.session.response(text)
+        else:
+            self.pending = text
+
+    def cancel(self):
+        if self.finished:
+            return
+        if self.session is not None:
+            self.session.cancel()
+        self.finish()
+        self.invocation.return_dbus_error(CANCELLED, "The request was cancelled.")
+
+    def cancelled_by_polkit(self):
+        if self.finished:
+            return
+        if self.session is not None:
+            self.session.cancel()
+        self.finish()
+        self.invocation.return_dbus_error(CANCELLED, "polkit cancelled the request.")
+
+    def finish(self):
+        self.finished = True
+        self.agent.requests.pop(self.cookie, None)
+        self.dialog.destroy()
+
+    # ---- pieces
+    def on_user_changed(self, combo):
+        self.uid = int(combo.get_active_id())
+        self.password.set_text("")
+        self.pending = None
+        self.start()
+        self.password.grab_focus()
+
+    def on_key(self, _w, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self.cancel()
+            return True
+        return False
+
+    def set_busy(self, busy):
+        self.password.set_sensitive(not busy)
+        self.ok.set_sensitive(not busy)
+        self.who.set_sensitive(not busy)
+
+    def shake(self):
+        win = self.dialog.get_window()
+        if win is None:
+            return
+        x0, y0 = self.dialog.get_position()
+        start = time.monotonic()
+
+        def step():
+            t = time.monotonic() - start
+            if t > 0.45 or self.finished:
+                if not self.finished:
+                    self.dialog.move(x0, y0)
+                return False
+            self.dialog.move(x0 + int(12 * math.sin(t * 2 * math.pi * 6) * (1 - t / 0.45)), y0)
+            return True
+        GLib.timeout_add(16, step)
+
+
+class Agent:
+    def __init__(self):
+        self.requests = {}
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        info = Gio.DBusNodeInfo.new_for_xml(INTERFACE).interfaces[0]
+        self.bus.register_object(OBJECT_PATH, info, self.on_call, None, None)
+        authority = Polkit.Authority.get_sync(None)
+        sid = os.environ.get("XDG_SESSION_ID")
+        subject = (Polkit.UnixSession.new(sid) if sid else
+                   Polkit.UnixSession.new_for_process_sync(os.getpid(), None))
+        lang = os.environ.get("LANG", "C")
+        authority.register_authentication_agent_sync(subject, lang, OBJECT_PATH, None)
+
+    def polkit_owner(self):
+        try:
+            r = self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                   "GetNameOwner", GLib.Variant("(s)", ("org.freedesktop.PolicyKit1",)),
+                                   GLib.VariantType("(s)"), Gio.DBusCallFlags.NONE, 2000, None)
+            return r.unpack()[0]
+        except GLib.Error:
+            return None
+
+    def on_call(self, _conn, sender, _path, _iface, method, params, invocation):
+        if sender != self.polkit_owner():
+            invocation.return_dbus_error(FAILED, "Only polkit can ask for authentication.")
+            return
+        if method == "BeginAuthentication":
+            _action, message, icon_name, _details, cookie, identities = params.unpack()
+            users = people(identities)
+            if not users:
+                invocation.return_dbus_error(FAILED, "No one can approve this request.")
+                return
+            old = self.requests.pop(cookie, None)
+            if old:
+                old.cancelled_by_polkit()
+            self.requests[cookie] = Request(self, invocation, message, icon_name, cookie, users)
+        elif method == "CancelAuthentication":
+            (cookie,) = params.unpack()
+            req = self.requests.get(cookie)
+            if req:
+                req.cancelled_by_polkit()
+            invocation.return_value(None)
+        else:
+            invocation.return_dbus_error(FAILED, f"Unknown method {method}")
+
+
+def main():
+    try:
+        Agent()
+    except GLib.Error as e:
+        # Another agent is already registered for this session, or polkit isn't running.
+        sys.stderr.write(f"halcyon auth-agent: {e.message}\n")
+        return 1
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

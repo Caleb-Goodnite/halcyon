@@ -1,0 +1,360 @@
+#!/usr/bin/python3
+"""Menu-bar Wi-Fi menu.
+
+Shows the signal of the current network, lists known and nearby networks, joins them
+(asking for a password when one is needed), and turns Wi-Fi on or off. It follows
+NetworkManager's D-Bus signals instead of polling, so it uses no CPU while idle."""
+import sys
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("NM", "1.0")
+from gi.repository import GLib, Gtk, NM  # noqa: E402
+
+AP_FLAGS = getattr(NM, "80211ApFlags")
+AP_SEC = getattr(NM, "80211ApSecurityFlags")
+CONNECTING = (NM.DeviceState.PREPARE, NM.DeviceState.CONFIG, NM.DeviceState.NEED_AUTH,
+              NM.DeviceState.IP_CONFIG, NM.DeviceState.IP_CHECK, NM.DeviceState.SECONDARIES)
+AUTH_FAILURES = (NM.DeviceStateReason.NO_SECRETS, NM.DeviceStateReason.SUPPLICANT_DISCONNECT,
+                 NM.DeviceStateReason.SUPPLICANT_TIMEOUT, NM.DeviceStateReason.SUPPLICANT_FAILED)
+MAX_OTHER = 12
+
+
+def ssid_text(data):
+    return NM.utils_ssid_to_utf8(data.get_data()) if data else ""
+
+
+def level(strength):
+    return 3 if strength >= 75 else 2 if strength >= 50 else 1 if strength >= 25 else 0
+
+
+def security(ap):
+    """'' for open networks, 'enterprise', 'sae' (WPA3 only), 'wep', or 'psk'."""
+    wpa, rsn = ap.get_wpa_flags(), ap.get_rsn_flags()
+    if (wpa | rsn) & AP_SEC.KEY_MGMT_802_1X:
+        return "enterprise"
+    if rsn & AP_SEC.KEY_MGMT_SAE and not rsn & AP_SEC.KEY_MGMT_PSK:
+        return "sae"
+    if wpa or rsn:
+        return "psk"
+    return "wep" if ap.get_flags() & AP_FLAGS.PRIVACY else ""
+
+
+def security_name(kind):
+    return {"sae": "WPA3", "wep": "WEP", "psk": "WPA2"}.get(kind, "")
+
+
+class WifiMenu:
+    def __init__(self):
+        self.client = NM.Client.new(None)
+        self.dev = None
+        self.ap = None
+        self.pending = None        # (ssid, connection we created) while joining a new network
+        self.spin = 0
+        self.spin_id = 0
+        self.icon = Gtk.StatusIcon()
+        self.icon.set_title("Wi-Fi")
+        self.icon.connect("activate", self.popup)
+        self.icon.connect("popup-menu", lambda *_: self.popup())
+        self.client.connect("notify::wireless-enabled", lambda *_: self.refresh())
+        self.client.connect("device-added", lambda *_: self.bind_device())
+        self.client.connect("device-removed", lambda *_: self.bind_device())
+        self.bind_device()
+
+    # ---------------------------------------------------------------- state
+
+    def bind_device(self):
+        devs = [d for d in self.client.get_devices() if d.get_device_type() == NM.DeviceType.WIFI]
+        dev = devs[0] if devs else None
+        if dev is not self.dev:
+            self.dev = dev
+            if dev is not None:
+                dev.connect("notify::active-access-point", lambda *_: self.bind_ap())
+                dev.connect("state-changed", self.on_state)
+        self.bind_ap()
+
+    def bind_ap(self):
+        ap = self.dev.get_active_access_point() if self.dev else None
+        if ap is not self.ap:
+            self.ap = ap
+            if ap is not None:
+                ap.connect("notify::strength", lambda *_: self.refresh())
+        self.refresh()
+
+    def on_state(self, _dev, new, _old, reason):
+        if self.pending and new == NM.DeviceState.FAILED and reason in AUTH_FAILURES:
+            ssid, conn = self.pending
+            self.pending = None
+            if conn is not None:          # don't keep a profile with the wrong password
+                conn.delete_async(None, None, None)
+            GLib.idle_add(self.ask_password, ssid, self.find_ap(ssid), True)
+        elif new == NM.DeviceState.ACTIVATED:
+            self.pending = None
+        self.refresh()
+
+    def refresh(self):
+        if self.dev is None:
+            self.icon.set_visible(False)
+            return
+        self.icon.set_visible(True)
+        state = self.dev.get_state()
+        connecting = state in CONNECTING
+        if connecting and not self.spin_id:
+            self.spin_id = GLib.timeout_add(350, self.tick)
+        elif not connecting and self.spin_id:
+            GLib.source_remove(self.spin_id)
+            self.spin_id = 0
+        if not self.client.wireless_get_enabled():
+            name, tip = "off", "Wi-Fi: Off"
+        elif connecting:
+            name, tip = str(self.spin), "Wi-Fi: Connecting…"
+        elif self.ap is not None and state == NM.DeviceState.ACTIVATED:
+            name, tip = str(level(self.ap.get_strength())), "Wi-Fi: " + ssid_text(self.ap.get_ssid())
+        else:
+            name, tip = "none", "Wi-Fi: Not Connected"
+        self.icon.set_from_icon_name(f"halcyon-wifi-{name}-symbolic")
+        self.icon.set_tooltip_text(tip)
+
+    def tick(self):
+        self.spin = (self.spin + 1) % 4
+        self.icon.set_from_icon_name(f"halcyon-wifi-{self.spin}-symbolic")
+        return True
+
+    def known(self):
+        out = {}
+        for conn in self.client.get_connections():
+            sw = conn.get_setting_wireless()
+            if sw is not None and conn.get_connection_type() == "802-11-wireless":
+                out.setdefault(ssid_text(sw.get_ssid()), conn)
+        return out
+
+    def nearby(self):
+        """Strongest access point per network name."""
+        best = {}
+        for ap in self.dev.get_access_points() if self.dev else []:
+            name = ssid_text(ap.get_ssid())
+            if name and (name not in best or ap.get_strength() > best[name].get_strength()):
+                best[name] = ap
+        return best
+
+    def find_ap(self, ssid):
+        return self.nearby().get(ssid)
+
+    # ---------------------------------------------------------------- menu
+
+    def popup(self, *_):
+        if self.dev is not None and self.client.wireless_get_enabled():
+            self.dev.request_scan_async(None, None, None)
+        menu = Gtk.Menu()
+        on = self.client.wireless_get_enabled()
+        self.add_item(menu, "Wi-Fi: On" if on else "Wi-Fi: Off", sensitive=False)
+        self.add_item(menu, "Turn Wi-Fi Off" if on else "Turn Wi-Fi On", lambda: self.set_enabled(not on))
+        if on and self.dev is not None:
+            menu.append(Gtk.SeparatorMenuItem())
+            current = ssid_text(self.ap.get_ssid()) if self.ap is not None else ""
+            nearby, known = self.nearby(), self.known()
+            if current:
+                self.add_network(menu, current, nearby.get(current) or self.ap, checked=True)
+            mine = sorted((n for n in nearby if n in known and n != current),
+                          key=lambda n: -nearby[n].get_strength())
+            others = sorted((n for n in nearby if n not in known and n != current),
+                            key=lambda n: -nearby[n].get_strength())[:MAX_OTHER]
+            if mine:
+                self.add_header(menu, "Known Networks")
+                for n in mine:
+                    self.add_network(menu, n, nearby[n])
+            if others:
+                self.add_header(menu, "Other Networks")
+                for n in others:
+                    self.add_network(menu, n, nearby[n])
+            if not nearby and not current:
+                self.add_item(menu, "No networks found", sensitive=False)
+            menu.append(Gtk.SeparatorMenuItem())
+            self.add_item(menu, "Join Other Network…", self.join_other)
+        menu.append(Gtk.SeparatorMenuItem())
+        self.add_item(menu, "Open Network Preferences…", self.open_preferences)
+        menu.show_all()
+        menu.popup(None, None, Gtk.StatusIcon.position_menu, self.icon, 0, Gtk.get_current_event_time())
+        self.menu = menu  # keep a reference while it is open
+
+    def add_item(self, menu, text, action=None, sensitive=True):
+        item = Gtk.MenuItem(label=text)
+        item.set_sensitive(sensitive)
+        if action is not None:
+            item.connect("activate", lambda *_: action())
+        menu.append(item)
+
+    def add_header(self, menu, text):
+        item = Gtk.MenuItem()
+        lbl = hc.label(text)
+        lbl.set_markup(f"<small><b>{GLib.markup_escape_text(text)}</b></small>")
+        item.add(lbl)
+        item.set_sensitive(False)
+        menu.append(item)
+
+    def add_network(self, menu, ssid, ap, checked=False):
+        row = Gtk.Box(spacing=6)
+        tick = hc.label("✓" if checked else "")
+        tick.set_size_request(12, -1)
+        row.pack_start(tick, False, False, 0)
+        row.pack_start(hc.label(ssid), True, True, 0)
+        if ap is not None and security(ap):
+            row.pack_start(Gtk.Image.new_from_icon_name("halcyon-lock-symbolic", Gtk.IconSize.MENU), False, False, 0)
+        strength = ap.get_strength() if ap is not None else 0
+        row.pack_start(Gtk.Image.new_from_icon_name(f"halcyon-wifi-{level(strength)}-symbolic", Gtk.IconSize.MENU),
+                       False, False, 0)
+        item = Gtk.MenuItem()
+        item.add(row)
+        if not checked:
+            item.connect("activate", lambda *_: self.join(ssid, ap))
+        menu.append(item)
+
+    # ---------------------------------------------------------------- actions
+
+    def set_enabled(self, on):
+        try:
+            self.client.dbus_set_property(NM.DBUS_PATH, NM.DBUS_INTERFACE, "WirelessEnabled",
+                                          GLib.Variant("b", on), -1, None, None, None)
+        except (AttributeError, GLib.Error):
+            hc.spawn("nmcli", "radio", "wifi", "on" if on else "off")
+
+    def join(self, ssid, ap):
+        conn = self.known().get(ssid)
+        if conn is not None:
+            self.client.activate_connection_async(conn, self.dev, None, None, None, None)
+            return
+        kind = security(ap) if ap is not None else ""
+        if kind == "enterprise":
+            hc.spawn("nm-connection-editor", "--create", "--type=802-11-wireless")
+        elif kind:
+            self.ask_password(ssid, ap)
+        else:
+            self.add_and_activate(ssid, ap, None, "")
+
+    def add_and_activate(self, ssid, ap, password, kind, hidden=False):
+        conn = NM.SimpleConnection.new()
+        s_con = NM.SettingConnection.new()
+        s_con.set_property(NM.SETTING_CONNECTION_ID, ssid)
+        s_con.set_property(NM.SETTING_CONNECTION_TYPE, "802-11-wireless")
+        s_con.set_property(NM.SETTING_CONNECTION_UUID, NM.utils_uuid_generate())
+        conn.add_setting(s_con)
+        s_wifi = NM.SettingWireless.new()
+        s_wifi.set_property(NM.SETTING_WIRELESS_SSID, GLib.Bytes.new(ssid.encode()))
+        s_wifi.set_property(NM.SETTING_WIRELESS_HIDDEN, hidden)
+        conn.add_setting(s_wifi)
+        if kind:
+            s_sec = NM.SettingWirelessSecurity.new()
+            if kind == "wep":
+                s_sec.set_property(NM.SETTING_WIRELESS_SECURITY_KEY_MGMT, "none")
+                s_sec.set_property(NM.SETTING_WIRELESS_SECURITY_WEP_KEY_TYPE, NM.WepKeyType.PASSPHRASE)
+                s_sec.set_property(NM.SETTING_WIRELESS_SECURITY_WEP_KEY0, password)
+            else:
+                s_sec.set_property(NM.SETTING_WIRELESS_SECURITY_KEY_MGMT, "sae" if kind == "sae" else "wpa-psk")
+                s_sec.set_property(NM.SETTING_WIRELESS_SECURITY_PSK, password)
+            conn.add_setting(s_sec)
+        self.pending = (ssid, None)
+
+        def done(client, result):
+            try:
+                active = client.add_and_activate_connection_finish(result)
+                if self.pending and self.pending[0] == ssid:
+                    self.pending = (ssid, active.get_connection())
+            except GLib.Error as e:
+                self.pending = None
+                self.alert(f"Couldn't join “{ssid}”.", e.message)
+        self.client.add_and_activate_connection_async(conn, self.dev, ap.get_path() if ap is not None else None,
+                                                      None, done)
+
+    def ask_password(self, ssid, ap, retry=False):
+        kind = security(ap) if ap is not None else "psk"
+        dlg = self.dialog("Join")
+        body = dlg.get_content_area()
+        head = Gtk.Box(spacing=14)
+        head.pack_start(Gtk.Image.new_from_icon_name("halcyon-wifi-3-symbolic", Gtk.IconSize.DIALOG), False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        first = "Incorrect password." if retry else f"The Wi-Fi network “{ssid}” requires a {security_name(kind)} password."
+        text.pack_start(hc.label(f"<b>{GLib.markup_escape_text(first)}</b>", markup=True, wrap=True), False, False, 0)
+        if retry:
+            text.pack_start(hc.label(f"Enter the password for “{ssid}” again.", wrap=True), False, False, 0)
+        head.pack_start(text, True, True, 0)
+        body.pack_start(head, False, False, 0)
+        entry, show = self.password_row(body)
+        join = dlg.get_widget_for_response(Gtk.ResponseType.OK)
+        minimum = 5 if kind == "wep" else 8
+        entry.connect("changed", lambda e: join.set_sensitive(len(e.get_text()) >= minimum))
+        join.set_sensitive(False)
+        dlg.show_all()
+        if dlg.run() == Gtk.ResponseType.OK:
+            self.add_and_activate(ssid, ap, entry.get_text(), kind)
+        dlg.destroy()
+        return False
+
+    def join_other(self):
+        dlg = self.dialog("Join")
+        body = dlg.get_content_area()
+        body.pack_start(hc.label("<b>Find and join a Wi-Fi network.</b>", markup=True), False, False, 0)
+        body.pack_start(hc.label("Enter the name and security type of the network you want to join."), False, False, 0)
+        grid = Gtk.Grid(column_spacing=8, row_spacing=8)
+        name = Gtk.Entry(activates_default=True)
+        sec = Gtk.ComboBoxText()
+        for key, text in (("", "None"), ("psk", "WPA/WPA2 Personal"), ("sae", "WPA3 Personal"), ("wep", "WEP")):
+            sec.append(key, text)
+        sec.set_active_id("psk")
+        grid.attach(hc.label("Network Name:", xalign=1.0), 0, 0, 1, 1)
+        grid.attach(name, 1, 0, 1, 1)
+        grid.attach(hc.label("Security:", xalign=1.0), 0, 1, 1, 1)
+        grid.attach(sec, 1, 1, 1, 1)
+        body.pack_start(grid, False, False, 0)
+        entry, _ = self.password_row(body)
+        sec.connect("changed", lambda c: entry.set_sensitive(c.get_active_id() != ""))
+        dlg.show_all()
+        if dlg.run() == Gtk.ResponseType.OK and name.get_text():
+            kind = sec.get_active_id()
+            self.add_and_activate(name.get_text(), None, entry.get_text() if kind else None, kind, hidden=True)
+        dlg.destroy()
+
+    def password_row(self, body):
+        row = Gtk.Box(spacing=8)
+        row.pack_start(hc.label("Password:"), False, False, 0)
+        entry = Gtk.Entry(visibility=False, activates_default=True, input_purpose=Gtk.InputPurpose.PASSWORD)
+        entry.set_width_chars(28)
+        row.pack_start(entry, True, True, 0)
+        body.pack_start(row, False, False, 0)
+        show = Gtk.CheckButton(label="Show password")
+        show.connect("toggled", lambda b: entry.set_visibility(b.get_active()))
+        body.pack_start(show, False, False, 0)
+        entry.grab_focus()
+        return entry, show
+
+    def dialog(self, ok_text):
+        dlg = Gtk.Dialog(title="Wi-Fi")
+        dlg.set_resizable(False)
+        dlg.set_keep_above(True)
+        dlg.set_position(Gtk.WindowPosition.CENTER)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        ok = dlg.add_button(ok_text, Gtk.ResponseType.OK)
+        ok.get_style_context().add_class("suggested-action")
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        body = dlg.get_content_area()
+        body.set_spacing(10)
+        body.set_border_width(18)
+        return dlg
+
+    def alert(self, title, detail):
+        dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.OK, text=title)
+        dlg.format_secondary_text(detail)
+        dlg.run()
+        dlg.destroy()
+
+    def open_preferences(self):
+        if hc.have("halcyon-settings"):
+            hc.spawn("halcyon-settings", "network")
+        else:
+            hc.spawn("nm-connection-editor")
+
+
+if __name__ == "__main__":
+    WifiMenu()
+    Gtk.main()

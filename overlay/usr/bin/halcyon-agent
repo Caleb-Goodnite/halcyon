@@ -5,15 +5,24 @@
   microphone, a green dot while any app uses the camera. The first time an app starts
   using either in a session you also get a notification naming the app.
 * Battery care: at 20% on battery, Low Power Mode turns on by itself and tells you so;
-  it turns off again when you plug in (only if it was turned on automatically).
+  it turns off again when you plug in (only if it was turned on automatically). At 10% and
+  5% you're warned that the computer will sleep soon unless it's plugged in.
+* Crash reporting: when an app crashes, "<App> quit unexpectedly." with Ignore, Report… (the
+  details, which stay on this computer) and Reopen. Notes come from the kernel-side handler
+  (/usr/lib/halcyon/crash-handler) and from Halcyon's own Python apps.
+* Disk space: a warning when the startup disk or your home folder is almost full.
 """
+import json
 import os
+import re
+import shutil
 import sys
+import time
 
 sys.path.insert(0, "/usr/lib/halcyon")
 import hc  # noqa: E402
 import cairo  # noqa: E402
-from gi.repository import GdkPixbuf, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
 
 try:
     import psutil
@@ -22,6 +31,19 @@ except ImportError:
 
 POLL_SECONDS = 5
 LOW_BATTERY = 20
+BATTERY_WARNINGS = (10, 5)
+DISK_CHECK_SECONDS = 600
+DISK_LOW_FRACTION = 0.05
+DISK_LOW_BYTES = 1_500_000_000
+# Out of memory: offer Force Quit (with each app's memory) before the system has to step in.
+# earlyoom ends the biggest app by itself if memory runs out completely, so the computer
+# never freezes.
+MEMORY_LOW_FRACTION = 0.07
+MEMORY_OK_FRACTION = 0.20
+INTERPRETERS = re.compile(r"^(python[0-9.]*|perl|ruby[0-9.]*|node|nodejs|gjs|bash|sh|dash|java|mono)$")
+SIGNAL_TEXT = {"SIGSEGV": "Segmentation fault", "SIGABRT": "Abort trap", "SIGBUS": "Bus error",
+               "SIGILL": "Illegal instruction", "SIGFPE": "Floating-point exception", "SIGTRAP": "Trace trap",
+               "SIGSYS": "Bad system call", "SIGQUIT": "Quit"}
 MIC = (0.96, 0.58, 0.15)
 CAM = (0.24, 0.75, 0.36)
 
@@ -44,6 +66,147 @@ def dots_pixbuf(colors, size=22):
     return GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(rgba)), GdkPixbuf.Colorspace.RGB, True, 8, size, size, size * 4)
 
 
+def os_version():
+    rel = {}
+    for line in hc.read("/etc/os-release").splitlines():
+        k, _, v = line.partition("=")
+        rel[k] = v.strip('"')
+    return rel.get("PRETTY_NAME", "Halcyon")
+
+
+class CrashReporter:
+    """Turns crash notes into the "quit unexpectedly" alert."""
+
+    def __init__(self):
+        self.folder = hc.crash_folder()
+        os.makedirs(self.folder, mode=0o700, exist_ok=True)
+        self.recent = {}
+        self.started = time.time()
+        self.monitor = Gio.File.new_for_path(self.folder).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+        self.monitor.connect("changed", lambda *_: GLib.timeout_add(200, self.scan))
+        self.scan()
+
+    def scan(self):
+        try:
+            names = sorted(os.listdir(self.folder))
+        except OSError:
+            return False
+        for name in names:
+            if name.startswith(".") or not name.endswith(".json"):
+                continue
+            path = os.path.join(self.folder, name)
+            try:
+                with open(path) as f:
+                    note = json.load(f)
+            except (OSError, ValueError):
+                note = None
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            # Notes left from before this login (e.g. apps that fell over while logging out) are old news.
+            if note and note.get("time", 0) >= self.started - 60:
+                self.handle(note)
+        return False
+
+    @staticmethod
+    def find_app(note):
+        cmd = note.get("cmdline") or []
+        if any(a == "-contentproc" or a.startswith("--type=") for a in cmd):
+            return None  # a browser's helper process: the browser deals with those itself
+        df = note.get("desktop_file") or ""
+        if df and os.path.exists(df):
+            try:
+                return Gio.DesktopAppInfo.new_from_filename(df)
+            except TypeError:
+                pass
+        exe = note.get("exe") or ""
+        targets = {os.path.realpath(exe)} if exe else set()
+        if INTERPRETERS.match(os.path.basename(exe)) and len(cmd) > 1:
+            script = next((a for a in cmd[1:] if not a.startswith("-")), None)
+            if script:
+                targets.add(os.path.realpath(shutil.which(script) or script))
+        for info in Gio.AppInfo.get_all():
+            if not isinstance(info, Gio.DesktopAppInfo) or info.get_nodisplay():
+                continue
+            path = shutil.which(info.get_executable() or "")
+            if path and os.path.realpath(path) in targets:
+                return info
+        return None
+
+    def handle(self, note):
+        app = self.find_app(note)
+        if app is None:
+            return  # not an app (a helper or a command-line tool): the system log has the details
+        key = app.get_id() or app.get_name()
+        if time.time() - self.recent.get(key, 0) < 15:
+            return
+        self.recent[key] = time.time()
+        name = app.get_display_name() or app.get_name()
+
+        def chosen(label):
+            if label == "Reopen":
+                try:
+                    app.launch([], Gdk.Display.get_default().get_app_launch_context())
+                except GLib.Error:
+                    pass
+            elif label == "Report…":
+                self.show_report(app, note)
+        hc.alert(f"{name} quit unexpectedly.",
+                 "Click Reopen to open the application again. Click Report to see more detailed information.",
+                 ("Ignore", "Report…", "Reopen"), default="Reopen", gicon=app.get_icon(), on_response=chosen)
+
+    def report_text(self, app, note):
+        when = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(note.get("time", time.time())))
+        sig = note.get("signal_name", "")
+        lines = [
+            f"Process:         {note.get('comm', '?')} [{note.get('pid', '?')}]",
+            f"Path:            {note.get('exe', '')}",
+            f"Command:         {' '.join(note.get('cmdline') or [])}",
+            f"App:             {app.get_display_name()} ({app.get_id()})",
+            f"Date/Time:       {when}",
+            f"OS Version:      {os_version()}",
+            f"Kernel:          {os.uname().release} ({os.uname().machine})",
+            "",
+            f"Crashed With:    {sig}" + (f" ({SIGNAL_TEXT[sig]})" if sig in SIGNAL_TEXT else ""),
+        ]
+        if note.get("traceback"):
+            lines += ["", "Python traceback:", note["traceback"].rstrip()]
+        log = hc.run("journalctl", "-b", "--no-pager", "-o", "short", "-n", "40", f"_PID={note.get('pid', 0)}",
+                     timeout=5)
+        if log and "No entries" not in log:
+            lines += ["", "Messages from the app before it quit:", log]
+        return "\n".join(lines) + "\n"
+
+    def show_report(self, app, note):
+        text = self.report_text(app, note)
+        win = Gtk.Window(title=f"Problem Report for {app.get_display_name()}")
+        win.set_default_size(640, 460)
+        win.set_position(Gtk.WindowPosition.CENTER)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_border_width(14)
+        box.pack_start(hc.label(f"{app.get_display_name()} quit unexpectedly. Here's what was recorded. "
+                                "This report stays on your computer: nothing is sent anywhere.",
+                                "hc-caption", wrap=True), False, False, 0)
+        view = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        view.set_left_margin(8)
+        view.set_top_margin(6)
+        view.get_buffer().set_text(text)
+        sw = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN)
+        sw.add(view)
+        box.pack_start(sw, True, True, 0)
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        copy = Gtk.Button(label="Copy to Clipboard")
+        copy.connect("clicked", lambda *_: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1))
+        ok = hc.add_class(Gtk.Button(label="OK"), "suggested-action")
+        ok.connect("clicked", lambda *_: win.destroy())
+        buttons.pack_start(copy, False, False, 0)
+        buttons.pack_start(ok, False, False, 0)
+        box.pack_start(buttons, False, False, 0)
+        win.add(box)
+        win.show_all()
+
+
 class Agent:
     def __init__(self):
         self.icon = Gtk.StatusIcon()
@@ -53,8 +216,15 @@ class Agent:
         self.seen = set()
         self.last = None
         self.warned_low = False
+        self.battery_warned = set()
+        self.disk_warned = set()
+        self.memory_warned = False
+        self.crashes = CrashReporter()
         self.tick()
         GLib.timeout_add_seconds(POLL_SECONDS, self.tick)
+        GLib.timeout_add_seconds(30, lambda: self.check_disks() and False)
+        GLib.timeout_add_seconds(DISK_CHECK_SECONDS, self.check_disks)
+        GLib.timeout_add_seconds(6, lambda: self.check_shutdown() and False)
 
     def notify(self, title, body, icon="dialog-information"):
         hc.spawn("notify-send", "-a", "Halcyon", "-i", icon, title, body)
@@ -62,7 +232,28 @@ class Agent:
     def tick(self):
         self.check_privacy()
         self.check_battery()
+        self.check_memory()
         return True
+
+    def check_memory(self):
+        info = {}
+        for line in hc.read("/proc/meminfo").splitlines():
+            key, _, rest = line.partition(":")
+            try:
+                info[key] = int(rest.split()[0]) * 1024
+            except (IndexError, ValueError):
+                pass
+        total, avail = info.get("MemTotal", 0), info.get("MemAvailable", 0)
+        swap_total, swap_free = info.get("SwapTotal", 0), info.get("SwapFree", 0)
+        if not total:
+            return
+        swap_low = swap_total == 0 or swap_free < swap_total * 0.25
+        if avail < total * MEMORY_LOW_FRACTION and swap_low and not self.memory_warned:
+            self.memory_warned = True
+            hc.play_sound("dialog-warning")
+            hc.spawn("halcyon-forcequit", "--memory")
+        elif avail > total * MEMORY_OK_FRACTION:
+            self.memory_warned = False
 
     def check_privacy(self):
         mic, cam = hc.microphone_users(), hc.camera_users()
@@ -97,6 +288,7 @@ class Agent:
         auto_marker = os.path.join(hc.CONFIG, "low-power-auto")
         if bat.power_plugged:
             self.warned_low = False
+            self.battery_warned.clear()
             if os.path.exists(auto_marker) and hc.low_power_on():
                 hc.set_low_power(False)
                 self.notify("Low Power Mode turned off", "Your computer is charging.", "battery-good-charging")
@@ -108,6 +300,52 @@ class Agent:
                 self.notify(f"Battery at {round(bat.percent)}%: Low Power Mode is on",
                             "Effects are reduced and the processor slows down to last longer. "
                             "Turn it off any time in Control Center.", "battery-caution")
+        for level in BATTERY_WARNINGS:
+            if bat.percent <= level and level not in self.battery_warned:
+                self.battery_warned.update(lv for lv in BATTERY_WARNINGS if lv >= level)
+                hc.play_sound("battery-caution", "Low battery")
+                hc.spawn("notify-send", "-a", "Halcyon", "-u", "critical", "-i", "battery-empty",
+                         "Low Battery", f"Your computer will sleep soon unless plugged into a power outlet. "
+                         f"({round(bat.percent)}% left)")
+                break
+
+    def check_shutdown(self):
+        """After a power cut, a held-down power button or a freeze: say so once, at the first
+        login after it (see /usr/lib/halcyon/shutdown-check)."""
+        if not os.path.exists("/run/halcyon/unclean-shutdown"):
+            return
+        boot = hc.read("/proc/sys/kernel/random/boot_id").strip()
+        told = os.path.join(os.path.expanduser("~"), ".cache", "halcyon", "told-unclean-shutdown")
+        if hc.read(told).strip() == boot:
+            return
+        try:
+            os.makedirs(os.path.dirname(told), exist_ok=True)
+            with open(told, "w") as f:
+                f.write(boot + "\n")
+        except OSError:
+            pass
+        hc.alert("Your computer wasn't shut down properly.",
+                 "This happens after a power cut, when the power button is held down, or if the "
+                 "computer stopped responding. Apps that were open may have lost unsaved changes.",
+                 ("OK",), default="OK", icon="dialog-warning", on_response=lambda _l: None)
+
+    def check_disks(self):
+        """Warn once per login when the startup disk or the home folder's disk is nearly full."""
+        for where, label in (("/", "startup disk"), (os.path.expanduser("~"), "home folder's disk")):
+            try:
+                st = os.statvfs(where)
+            except OSError:
+                continue
+            total, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+            dev = os.stat(where).st_dev
+            if total and (free < total * DISK_LOW_FRACTION or free < DISK_LOW_BYTES) and dev not in self.disk_warned:
+                if where == "/" and hc.read("/proc/cmdline").find("boot=live") >= 0:
+                    continue  # the live USB's own space isn't the person's disk
+                self.disk_warned.add(dev)
+                self.notify(f"Your {label} is almost full",
+                            f"Only {free / 1e9:.1f} GB is left. Make room by emptying the Trash or "
+                            "removing files and apps you no longer need.", "drive-harddisk")
+        return True
 
 
 if __name__ == "__main__":

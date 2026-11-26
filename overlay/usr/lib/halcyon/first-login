@@ -1,10 +1,9 @@
 #!/bin/sh
 # One-time per-user setup: keyboard shortcuts and folders.
-marker="$HOME/.config/halcyon/setup-1"
+marker="$HOME/.config/halcyon/setup-2"
 [ -e "$marker" ] && exit 0
 mkdir -p "$HOME/.config/halcyon"
 xdg-user-dirs-update 2>/dev/null
-shots=$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME")
 cmd() { xfconf-query -c xfce4-keyboard-shortcuts -p "/commands/custom/$1" -n -t string -s "$2"; }
 wm()  { xfconf-query -c xfce4-keyboard-shortcuts -p "/xfwm4/custom/$1" -n -t string -s "$2"; }
 cmd "<Super>space" halcyon-search
@@ -14,9 +13,10 @@ cmd "<Super>e" thunar
 cmd "<Super>t" xfce4-terminal
 cmd "<Primary><Super>q" xflock4
 cmd "<Alt><Super>Escape" halcyon-forcequit
-cmd "<Shift><Super>3" "xfce4-screenshooter -f -s $shots"
-cmd "<Shift><Super>4" "xfce4-screenshooter -r -s $shots"
-cmd "<Shift><Super>5" xfce4-screenshooter
+cmd "<Shift><Super>3" "halcyon-screenshot full"
+cmd "<Shift><Super>4" "halcyon-screenshot area"
+cmd "<Shift><Super>5" "halcyon-screenshot tool"
+cmd Print "halcyon-screenshot full"
 wm "<Super>q" close_window_key
 wm "<Super>m" hide_window_key
 wm "<Super>h" hide_window_key

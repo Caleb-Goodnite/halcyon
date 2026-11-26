@@ -3,7 +3,8 @@
   <property name="Net" type="empty">
     <property name="ThemeName" type="string" value="Halcyon"/>
     <property name="IconThemeName" type="string" value="Halcyon"/>
-    <property name="EnableEventSounds" type="bool" value="false"/>
+    <property name="SoundThemeName" type="string" value="Halcyon"/>
+    <property name="EnableEventSounds" type="bool" value="true"/>
     <property name="EnableInputFeedbackSounds" type="bool" value="false"/>
   </property>
   <property name="Gtk" type="empty">
@@ -18,6 +19,7 @@
     <property name="ShellShowsMenubar" type="bool" value="true"/>
     <property name="ShellShowsAppmenu" type="bool" value="true"/>
     <property name="CanChangeAccels" type="bool" value="false"/>
+    <property name="Modules" type="string" value="canberra-gtk-module"/>
   </property>
   <property name="Xft" type="empty">
     <property name="Antialias" type="int" value="1"/>

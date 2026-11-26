@@ -6,6 +6,7 @@ Usage: generate.py OUTDIR VERSION   (env R = path to the target rootfs, used for
 """
 import math
 import os
+import shutil
 import random
 import struct
 import subprocess
@@ -95,6 +96,236 @@ SEARCH_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
 """
 
 
+def wifi_svg(level, ink):
+    """Wi-Fi fan: a dot and three arcs in a 90-degree wedge. level None = outline only (off);
+    otherwise the dot and the first `level` arcs are solid and the rest faint (-1 = all faint)."""
+    import math
+    cx, cy = 8.0, 14.2
+    bands = [(0.0, 2.3), (3.4, 5.4), (6.5, 8.5), (9.6, 11.2)]
+    a0, a1 = math.radians(-135), math.radians(-45)
+
+    def sector(r0, r1):
+        p = lambda r, a: f"{cx + r * math.cos(a):.2f} {cy + r * math.sin(a):.2f}"
+        if r0 == 0:
+            return f"M{cx} {cy} L{p(r1, a0)} A{r1} {r1} 0 0 1 {p(r1, a1)} Z"
+        return (f"M{p(r0, a0)} L{p(r1, a0)} A{r1} {r1} 0 0 1 {p(r1, a1)} "
+                f"L{p(r0, a1)} A{r0} {r0} 0 0 0 {p(r0, a0)} Z")
+    parts = []
+    for i, (r0, r1) in enumerate(bands):
+        d = sector(r0, r1)
+        if level is None:
+            parts.append(f'<path d="{d}" fill="none" stroke="{ink}" stroke-width="0.8" stroke-linejoin="round" opacity="0.75"/>')
+        else:
+            parts.append(f'<path d="{d}" fill="{ink}" opacity="{1 if i <= level else 0.25}"/>')
+    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">' + "".join(parts) + "</svg>\n"
+
+
+LOCK_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <path d="M5 7 V5.2 a3 3 0 0 1 6 0 V7" fill="none" stroke="INK" stroke-width="1.5"/>
+  <rect x="3.5" y="7" width="9" height="7" rx="1.4" fill="INK"/>
+</svg>
+"""
+
+
+# Folders: light blue, flat with a soft gradient, and an engraved glyph on the front.
+FOLDER_GLYPHS = {
+    "": "",
+    "documents": '<path d="M26 29.5h9l5 5V49H26z M35 29.5v5h5 M29.5 39.5h7 M29.5 43.5h7"/>',
+    "download": '<circle cx="32" cy="40" r="8.5"/><path d="M32 34.5v10.5 M27.8 41l4.2 4.2 4.2-4.2"/>',
+    "music": '<path d="M30 46V33.5l10-2.2V44"/><circle cx="27.6" cy="46" r="2.5" fill="G"/><circle cx="37.6" cy="44" r="2.5" fill="G"/>',
+    "pictures": '<rect x="23.5" y="32" width="17" height="15" rx="1.5"/><path d="M24 45.5l6-6.5 4 4 2.6-2.6 3.9 3.9"/><circle cx="36" cy="36" r="1.6" fill="G"/>',
+    "videos": '<rect x="23.5" y="32" width="17" height="16" rx="2"/><path d="M29.5 36v8l7-4z" fill="G"/>',
+    "templates": '<path d="M24.5 33h15 M32 33v15 M27 48h10"/>',
+    "publicshare": '<circle cx="32" cy="35.5" r="3.6"/><path d="M24.8 48.5a7.2 6.4 0 0 1 14.4 0"/>',
+    "remote": '<circle cx="32" cy="40" r="8.5"/><ellipse cx="32" cy="40" rx="3.6" ry="8.5"/><path d="M23.5 40h17"/>',
+    "desktop": '<rect x="23" y="31.5" width="18" height="12.5" rx="1.5"/><path d="M32 44v3.5 M28 48h8"/>',
+    "home": '<path d="M23.5 40.5l8.5-7.5 8.5 7.5 M26.8 38v10h10.4V38"/>',
+}
+FOLDER_ICONS = {
+    "": ["folder", "folder-open", "folder-drag-accept", "folder-visiting", "inode-directory"],
+    "documents": ["folder-documents", "folder-documents-open"],
+    "download": ["folder-download", "folder-download-open"],
+    "music": ["folder-music", "folder-music-open"],
+    "pictures": ["folder-pictures", "folder-pictures-open"],
+    "videos": ["folder-videos", "folder-videos-open"],
+    "templates": ["folder-templates", "folder-templates-open"],
+    "publicshare": ["folder-publicshare", "folder-publicshare-open"],
+    "remote": ["folder-remote", "folder-remote-open", "network-workgroup"],
+    "desktop": ["user-desktop"],
+    "home": ["user-home", "folder-home"],
+}
+
+
+def folder_svg(glyph):
+    g = FOLDER_GLYPHS[glyph]
+    art = ""
+    if g:
+        # engraved: a white edge one step below, then the darker glyph on top
+        art = (f'<g fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round" '
+               f'stroke-linejoin="round" transform="translate(0 0.9)">{g.replace("fill=\"G\"", "fill=\"#ffffff\"")}</g>'
+               f'<g fill="none" stroke="#3b84c4" stroke-opacity="0.62" stroke-width="2" stroke-linecap="round" '
+               f'stroke-linejoin="round">{g.replace("fill=\"G\"", "fill=\"#3b84c4\"")}</g>')
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#9ad3fa"/><stop offset="1" stop-color="#6db4ef"/>
+    </linearGradient>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6fb5ee"/><stop offset="1" stop-color="#4f9ae0"/>
+    </linearGradient>
+  </defs>
+  <path d="M6 13.5a2.5 2.5 0 0 1 2.5-2.5h14.2a3 3 0 0 1 2.2 1l2.6 2.8h28a2.5 2.5 0 0 1 2.5 2.5V53H6z" fill="url(#back)"/>
+  <rect x="4" y="19.5" width="56" height="36.5" rx="3" fill="#3f86c9" opacity="0.35"/>
+  <rect x="4" y="19" width="56" height="36.5" rx="3" fill="url(#front)"/>
+  <rect x="4.5" y="19.5" width="55" height="1.2" rx="0.6" fill="#ffffff" opacity="0.55"/>
+  <path d="M4 52.5v0.5a3 3 0 0 0 3 3h50a3 3 0 0 0 3-3v-0.5a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3z" fill="#3f86c9" opacity="0.6"/>
+  {art}
+</svg>
+"""
+
+
+# ---------------------------------------------------------------- original app icons (Yosemite-era style)
+
+SHADOW = """<filter id="sh" x="-20%" y="-20%" width="140%" height="150%">
+  <feDropShadow dx="0" dy="2.5" stdDeviation="2.5" flood-color="#000" flood-opacity="0.28"/></filter>"""
+
+MUSIC_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#ff6aa2"/><stop offset="0.5" stop-color="#9b5cff"/><stop offset="1" stop-color="#3f6dff"/></linearGradient>
+  <linearGradient id="hi" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#fff" stop-opacity="0.35"/><stop offset="0.5" stop-color="#fff" stop-opacity="0"/></linearGradient></defs>
+  <circle cx="64" cy="62" r="54" fill="url(#g)" filter="url(#sh)"/>
+  <circle cx="64" cy="62" r="54" fill="url(#hi)"/>
+  <circle cx="64" cy="62" r="53.5" fill="none" stroke="#000" stroke-opacity="0.12"/>
+  <g fill="#fff">
+    <path d="M50 40 L88 31 L88 43 L50 52 Z"/>
+    <rect x="50" y="44" width="6" height="40" rx="1"/>
+    <rect x="82" y="35" width="6" height="40" rx="1"/>
+    <ellipse cx="45" cy="85" rx="11" ry="8.5" transform="rotate(-18 45 85)"/>
+    <ellipse cx="77" cy="76" rx="11" ry="8.5" transform="rotate(-18 77 76)"/></g></svg>"""
+
+MAIL_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <linearGradient id="p" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e4e9f0"/></linearGradient>
+  <linearGradient id="f" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4f6f9"/><stop offset="1" stop-color="#d7dee8"/></linearGradient>
+  <linearGradient id="st" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6fb2ff"/><stop offset="1" stop-color="#2f7ae6"/></linearGradient>
+  <clipPath id="c"><rect x="10" y="30" width="108" height="72" rx="6"/></clipPath></defs>
+  <rect x="10" y="30" width="108" height="72" rx="6" fill="url(#p)" filter="url(#sh)"/>
+  <g clip-path="url(#c)">
+    <path d="M10 102 L64 64 L118 102 Z" fill="#000" fill-opacity="0.05"/>
+    <path d="M10 30 L64 72 L118 30 Z" fill="url(#f)" stroke="#a9b6c7" stroke-width="1.2"/>
+    <g fill="#3d8ef7"><path d="M10 30 h10 l-10 8z"/><path d="M118 102 h-10 l10 -8z"/></g></g>
+  <rect x="10.5" y="30.5" width="107" height="71" rx="5.5" fill="none" stroke="#000" stroke-opacity="0.14"/>
+  <g transform="translate(84 74)">
+    <rect width="26" height="20" rx="1.5" fill="#fff" stroke="#b8c2cf" stroke-dasharray="2 1.4"/>
+    <rect x="3" y="3" width="20" height="14" rx="1" fill="url(#st)"/>
+    <path d="M5 12 q4 -4 8 0 t8 0" fill="none" stroke="#fff" stroke-width="1.8"/></g></svg>"""
+
+def calendar_svg(blank):
+    grid = "" if blank else "".join(
+        f'<rect x="{30 + c * 14}" y="{58 + r * 13}" width="9" height="8" rx="1.5" fill="{"#f0504a" if (r, c) == (1, 3) else "#c9c9ce"}"/>'
+        for r in range(3) for c in range(5))
+    return """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff6b5f"/><stop offset="1" stop-color="#e2443b"/></linearGradient>
+  <linearGradient id="p" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#ececef"/></linearGradient>
+  <clipPath id="c"><rect x="18" y="14" width="92" height="100" rx="10"/></clipPath></defs>
+  <rect x="18" y="14" width="92" height="100" rx="10" fill="url(#p)" filter="url(#sh)"/>
+  <g clip-path="url(#c)"><rect x="18" y="14" width="92" height="30" fill="url(#b)"/>
+    <rect x="18" y="44" width="92" height="1.2" fill="#000" fill-opacity="0.12"/></g>
+  <rect x="18.5" y="14.5" width="91" height="99" rx="9.5" fill="none" stroke="#000" stroke-opacity="0.15"/>""" + grid + "</svg>"
+
+CONTACTS_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <linearGradient id="k" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5cc6b9"/><stop offset="1" stop-color="#25877e"/></linearGradient></defs>
+  <g fill="#f2f2f2" stroke="#000" stroke-opacity="0.12">
+    <rect x="98" y="24" width="10" height="16" rx="2" fill="#f6c343"/>
+    <rect x="98" y="44" width="10" height="16" rx="2" fill="#ef6f5e"/>
+    <rect x="98" y="64" width="10" height="16" rx="2" fill="#6aa8f5"/></g>
+  <rect x="20" y="14" width="84" height="100" rx="8" fill="url(#k)" filter="url(#sh)"/>
+  <rect x="20" y="14" width="12" height="100" rx="6" fill="#000" fill-opacity="0.16"/>
+  <rect x="20.5" y="14.5" width="83" height="99" rx="7.5" fill="none" stroke="#000" stroke-opacity="0.15"/>
+  <g fill="#fff"><circle cx="66" cy="52" r="15"/>
+    <path d="M38 96 c2 -18 14 -25 28 -25 s26 7 28 25 z"/></g></svg>"""
+
+PHOTOS_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7db8ff"/><stop offset="1" stop-color="#d8ecff"/></linearGradient>
+  <linearGradient id="m1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7c8a9e"/><stop offset="1" stop-color="#4c5a6c"/></linearGradient>
+  <linearGradient id="m2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5f9e5a"/><stop offset="1" stop-color="#3d7a3b"/></linearGradient></defs>
+  <rect x="22" y="22" width="84" height="72" rx="3" fill="#f7f7f7" transform="rotate(-9 64 58)" filter="url(#sh)"/>
+  <g filter="url(#sh)"><rect x="18" y="32" width="92" height="76" rx="3" fill="#ffffff"/></g>
+  <rect x="25" y="39" width="78" height="56" fill="url(#sky)"/>
+  <circle cx="86" cy="54" r="7" fill="#ffd34d"/>
+  <path d="M25 95 L25 80 L46 58 L62 74 L74 64 L103 90 L103 95 Z" fill="url(#m1)"/>
+  <path d="M25 95 L25 88 Q50 76 72 84 T103 82 L103 95 Z" fill="url(#m2)"/>
+  <rect x="18.5" y="32.5" width="91" height="75" rx="2.5" fill="none" stroke="#000" stroke-opacity="0.15"/></svg>"""
+
+def gear_path(cx, cy, teeth, r_out, r_in, hole):
+    """A gear outline (teeth with sloped flanks) and its centre hole, as one even-odd path."""
+    pts = []
+    step = 2 * math.pi / teeth
+    for i in range(teeth):
+        a = i * step
+        for da, r in ((-0.30, r_in), (-0.17, r_out), (0.17, r_out), (0.30, r_in)):
+            pts.append((cx + r * math.cos(a + da * step), cy + r * math.sin(a + da * step)))
+    d = "M" + " L".join(f"{x:.2f} {y:.2f}" for x, y in pts) + " Z"
+    d += f" M{cx + hole} {cy} a{hole} {hole} 0 1 0 {-2 * hole} 0 a{hole} {hole} 0 1 0 {2 * hole} 0 Z"
+    return d
+
+
+SETTINGS_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <linearGradient id="t" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9aa1aa"/><stop offset="1" stop-color="#5d646e"/></linearGradient>
+  <linearGradient id="gr" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4f5f7"/><stop offset="1" stop-color="#c3c8cf"/></linearGradient>
+  <linearGradient id="hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0.30"/><stop offset="0.5" stop-color="#fff" stop-opacity="0"/></linearGradient></defs>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#t)" filter="url(#sh)"/>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#hi)"/>
+  <rect x="12.5" y="12.5" width="103" height="103" rx="23.5" fill="none" stroke="#000" stroke-opacity="0.18"/>
+  <path d='""" + gear_path(64, 64, 12, 40, 32, 13) + """' fill="url(#gr)" fill-rule="evenodd" stroke="#3d434b" stroke-opacity="0.45"/>
+  <circle cx="64" cy="64" r="22" fill="none" stroke="#8a919b" stroke-width="3"/>
+  <circle cx="64" cy="64" r="13" fill="none" stroke="#3d434b" stroke-opacity="0.45"/></svg>"""
+
+APPS_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <radialGradient id="b" cx="0.5" cy="0.35" r="0.7"><stop offset="0" stop-color="#4a5468"/><stop offset="1" stop-color="#232838"/></radialGradient>
+  <linearGradient id="hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0.22"/><stop offset="0.5" stop-color="#fff" stop-opacity="0"/></linearGradient></defs>
+  <circle cx="64" cy="62" r="54" fill="url(#b)" filter="url(#sh)"/>
+  <circle cx="64" cy="62" r="54" fill="url(#hi)"/>
+  <circle cx="64" cy="62" r="53.5" fill="none" stroke="#000" stroke-opacity="0.25"/>""" + "".join(
+    f'<rect x="{35 + c * 21}" y="{33 + r * 21}" width="16" height="16" rx="4.5" fill="{col}"/>'
+    for (r, c), col in zip([(r, c) for r in range(3) for c in range(3)],
+                           ["#ff6b5f", "#ffb340", "#ffd84d", "#5fd36b", "#3ec7e0", "#4c8dff",
+                            "#9d6bff", "#ff6fb5", "#e8ecf2"])) + "</svg>"
+
+DMS_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <linearGradient id="m" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#eef0f3"/><stop offset="0.55" stop-color="#c9ced6"/><stop offset="1" stop-color="#9ba2ad"/></linearGradient>
+  <linearGradient id="f" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5a616c"/><stop offset="1" stop-color="#363b43"/></linearGradient></defs>
+  <g filter="url(#sh)">
+    <rect x="12" y="34" width="104" height="58" rx="9" fill="url(#m)"/>
+    <rect x="12" y="78" width="104" height="14" rx="0" fill="url(#f)"/>
+    <path d="M12 78 h104 v5 a9 9 0 0 1 -9 9 h-86 a9 9 0 0 1 -9 -9z" fill="url(#f)"/></g>
+  <rect x="12.5" y="34.5" width="103" height="57" rx="8.5" fill="none" stroke="#000" stroke-opacity="0.2"/>
+  <g fill="#000" fill-opacity="0.18"><circle cx="22" cy="44" r="2.2"/><circle cx="106" cy="44" r="2.2"/></g>
+  <circle cx="24" cy="85" r="2.6" fill="#59e07a"/>
+  <g fill="#9aa3ae"><rect x="34" y="83.5" width="22" height="3" rx="1.5"/></g>
+  <g transform="translate(84 62)">
+    <circle r="27" fill="#fff" filter="url(#sh)"/>
+    <path d="M0 0 L0 -23 A23 23 0 0 1 21.9 -7.1 Z" fill="#ff9f2e"/>
+    <path d="M0 0 L21.9 -7.1 A23 23 0 0 1 -13.5 18.6 Z" fill="#3e8ef7"/>
+    <path d="M0 0 L-13.5 18.6 A23 23 0 0 1 0 -23 Z" fill="#45c486"/>
+    <circle r="8" fill="#fff"/></g></svg>"""
+
+NOTE_SYMBOLIC = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g fill="INK">
+  <path d="M5.5 3.6 L13 2 V4 L5.5 5.6 Z"/><rect x="5.5" y="4" width="1.3" height="7"/><rect x="11.7" y="2.6" width="1.3" height="7"/>
+  <ellipse cx="4.6" cy="11.4" rx="2.1" ry="1.6"/><ellipse cx="10.8" cy="10" rx="2.1" ry="1.6"/></g></svg>"""
+
+APP_ICONS = {
+    "halcyon-music": MUSIC_SVG,
+    "org.gnome.Geary": MAIL_SVG,
+    "org.gnome.Calendar": calendar_svg(False),
+    "halcyon-calendar-blank": calendar_svg(True),
+    "org.gnome.Contacts": CONTACTS_SVG,
+    "org.gnome.Shotwell": PHOTOS_SVG,
+    "halcyon-settings": SETTINGS_SVG,
+    "halcyon-apps": APPS_SVG,
+    "halcyon-dms": DMS_SVG,
+}
+
 def render_svg(svg_text, size, out):
     tmp = out + ".svg"
     with open(tmp, "w") as f:
@@ -125,7 +356,7 @@ def write_icons():
 Name={theme}
 Comment=Halcyon menu bar icons on top of {base}
 Inherits={base},hicolor
-Directories=scalable/apps
+Directories=scalable/apps,scalable/places
 
 [scalable/apps]
 Size=16
@@ -133,13 +364,36 @@ MinSize=8
 MaxSize=512
 Type=Scalable
 Context=Applications
+
+[scalable/places]
+Size=64
+MinSize=8
+MaxSize=512
+Type=Scalable
+Context=Places
 """)
+        for glyph, names in FOLDER_ICONS.items():
+            svg = folder_svg(glyph)
+            for name in names:
+                with open(path(root, f"scalable/places/{name}.svg"), "w") as f:
+                    f.write(svg)
         with open(path(root, "scalable/apps/halcyon-logo-symbolic.svg"), "w") as f:
             f.write(logo_svg(ink))
         with open(path(root, "scalable/apps/halcyon-control-center-symbolic.svg"), "w") as f:
             f.write(CONTROL_CENTER_SVG.replace("#2e3436", ink).replace('fill="#fff"', 'fill="' + ("#ffffff" if ink != "#f2f2f2" else "#2b2b2b") + '"'))
         with open(path(root, "scalable/apps/halcyon-search-symbolic.svg"), "w") as f:
             f.write(SEARCH_SVG.replace("INK", ink))
+        # off = outline only; none = on but not connected (all faint); 0-3 = signal strength
+        for name, level in (("off", None), ("none", -1), ("0", 0), ("1", 1), ("2", 2), ("3", 3)):
+            with open(path(root, f"scalable/apps/halcyon-wifi-{name}-symbolic.svg"), "w") as f:
+                f.write(wifi_svg(level, ink))
+        with open(path(root, "scalable/apps/halcyon-lock-symbolic.svg"), "w") as f:
+            f.write(LOCK_SVG.replace("INK", ink))
+        with open(path(root, "scalable/apps/halcyon-music-note-symbolic.svg"), "w") as f:
+            f.write(NOTE_SYMBOLIC.replace("INK", ink))
+        for name, svg in APP_ICONS.items():
+            with open(path(root, f"scalable/apps/{name}.svg"), "w") as f:
+                f.write(svg)
 
 
 # ---------------------------------------------------------------- wallpapers
@@ -227,11 +481,16 @@ def wallpaper(kind, w=2560, h=1600, seed=11):
     return Image.blend(img, noise, 0.02).convert("RGB")
 
 
+WALLPAPERS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wallpapers")
+
+
 def write_wallpapers():
+    """The Half Dome photos are the defaults; the drawn ridges stay as extra choices."""
     for kind, name in (("day", "ridge-day"), ("night", "ridge-night")):
-        wp = wallpaper(kind)
-        wp.save(path(ROOT, f"usr/share/backgrounds/halcyon/{name}.jpg"), quality=90)
-    return wp  # night version, reused for boot art
+        wallpaper(kind).save(path(ROOT, f"usr/share/backgrounds/halcyon/{name}.jpg"), quality=90)
+    for name in ("half-dome.jpg", "half-dome-night.jpg", "CREDITS"):
+        shutil.copyfile(os.path.join(WALLPAPERS, name), path(ROOT, f"usr/share/backgrounds/halcyon/{name}"))
+    return Image.open(os.path.join(WALLPAPERS, "half-dome-night.jpg")).convert("RGB")  # reused for boot art
 
 
 # ---------------------------------------------------------------- window decorations (xfwm4)
@@ -268,12 +527,25 @@ def title_template(style, state, width=64):
     mask = Image.new("L", (W, H), 0)
     box = [0, 0, W - 1, H + RADIUS * S * 2]
     ImageDraw.Draw(mask).rounded_rectangle(box, radius=RADIUS * S, fill=255)
-    img = Image.composite(grad, Image.new("RGBA", (W, H), (0, 0, 0, 0)), mask)
-    d = ImageDraw.Draw(img)
+    # The edge lines are blended ONTO the title bar, never written as see-through pixels: a
+    # translucent edge lets the wallpaper show through as a seam, so the title bar looks narrower
+    # than the window and detached from it.
+    img = grad.copy()
+    lines = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(lines)
     d.rounded_rectangle([S, S, W - 1 - S, H + RADIUS * S * 2], radius=RADIUS * S - S, outline=style["highlight"], width=S)
     d.rounded_rectangle(box, radius=RADIUS * S, outline=outline, width=S)
     d.rectangle([0, H - S, W, H], fill=style["sep"])
+    img.alpha_composite(lines)
+    img.putalpha(mask)
     return img.resize((width, TITLE_H), Image.LANCZOS)
+
+
+def solid(color, under):
+    """A translucent frame colour as the solid colour it looks like over the window."""
+    r, g, b, a = color
+    t = a / 255
+    return tuple(round(u * (1 - t) + c * t) for u, c in zip(under, (r, g, b))) + (255,)
 
 
 def draw_button(bg_column, color, glyph, kind):
@@ -316,7 +588,7 @@ def write_xfwm4():
             mid = t.crop((RADIUS, 0, RADIUS + 8, TITLE_H))
             for i in range(1, 6):
                 mid.save(f"{out}/title-{i}-{state}.png")
-            line = st["outline" if state == "active" else "outline_inactive"]
+            line = solid(st["outline" if state == "active" else "outline_inactive"], st[state][1])
             for part, size in (("left", (1, 8)), ("right", (1, 8)), ("bottom", (8, 1)),
                                ("bottom-left", (1, 1)), ("bottom-right", (1, 1))):
                 Image.new("RGBA", size, line).save(f"{out}/{part}-{state}.png")
@@ -458,20 +730,87 @@ def write_calamares(day, logo):
     welcome.convert("RGB").save(f"{out}/welcome.png")
 
 
+# Default user pictures (Settings > Users & Groups, the login window): original flat art on soft
+# gradients, cropped to a circle where they're shown.
+def _pic(c1, c2, body):
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><defs><linearGradient id="g" '
+            f'x1="0" y1="0" x2="0.3" y2="1"><stop offset="0" stop-color="{c1}"/><stop offset="1" '
+            f'stop-color="{c2}"/></linearGradient></defs><rect width="256" height="256" fill="url(#g)"/>{body}</svg>')
+
+
+USER_PICTURES = {
+    "sunrise": _pic("#ffb35c", "#f0607a",
+                    '<path d="M48 168h160" stroke="#fff" stroke-width="10" stroke-linecap="round"/>'
+                    '<path d="M84 160a44 44 0 0 1 88 0z" fill="#fff"/>'
+                    + "".join(f'<path d="M128 104v-22" stroke="#fff" stroke-width="9" stroke-linecap="round" '
+                              f'transform="rotate({a} 128 160)"/>' for a in (-60, -30, 0, 30, 60))
+                    + '<path d="M78 194h100M100 216h56" stroke="#fff" stroke-opacity=".7" stroke-width="9" stroke-linecap="round"/>'),
+    "wave": _pic("#43d6c8", "#1f7fc4",
+                 '<path d="M30 170c30-10 44-70 98-70 40 0 58 30 46 52-8 14-28 14-34 2 18 2 22-22 2-26-34-6-50 40-30 '
+                 '62 26 28 86 18 114-20v58H30z" fill="#fff"/>'),
+    "leaf": _pic("#9be070", "#2f9e57",
+                 '<path d="M70 190c-8-70 40-120 126-124 0 90-50 136-120 128" fill="#fff"/>'
+                 '<path d="M70 192c30-40 60-70 96-96" stroke="#3aa564" stroke-width="7" stroke-linecap="round" fill="none"/>'),
+    "mountains": _pic("#8fb4ff", "#5b4aa8",
+                      '<circle cx="178" cy="80" r="20" fill="#fff" fill-opacity=".9"/>'
+                      '<path d="M0 200l70-92 44 54 36-40 106 112H0z" fill="#fff" fill-opacity=".55"/>'
+                      '<path d="M0 230l92-96 60 70 34-30 70 86H0z" fill="#fff"/>'),
+    "moon": _pic("#2b3a74", "#101733",
+                 '<path d="M150 64a70 70 0 1 0 50 112 58 58 0 1 1-50-112z" fill="#f6e7a8"/>'
+                 '<g fill="#fff"><circle cx="70" cy="70" r="4"/><circle cx="96" cy="44" r="3"/>'
+                 '<circle cx="198" cy="58" r="3.5"/><circle cx="60" cy="140" r="2.5"/></g>'),
+    "flower": _pic("#ffa7c8", "#e2588f",
+                   "".join(f'<ellipse cx="128" cy="86" rx="24" ry="40" fill="#fff" transform="rotate({a} 128 128)"/>'
+                           for a in range(0, 360, 60))
+                   + '<circle cx="128" cy="128" r="22" fill="#ffd34d"/>'),
+    "plane": _pic("#8fd6ff", "#3f8fe6",
+                  '<path d="M44 128l168-70-50 150-34-52z" fill="#fff"/><path d="M128 156l84-98-112 84z" fill="#dbeeff"/>'
+                  '<path d="M128 156v40l20-28z" fill="#cfe6ff"/>'),
+    "snowflake": _pic("#cfeeff", "#6fb6ea",
+                      '<g stroke="#fff" stroke-width="12" stroke-linecap="round" fill="none">'
+                      + "".join(f'<g transform="rotate({a} 128 128)"><path d="M128 52v152"/>'
+                                f'<path d="M128 78l-18-18M128 78l18-18M128 178l-18 18M128 178l18 18"/></g>'
+                                for a in (0, 60, 120)) + '</g>'),
+    "cactus": _pic("#ffe2a8", "#f3b162",
+                   '<path d="M112 210V84a16 16 0 0 1 32 0v126z" fill="#3fa267"/>'
+                   '<path d="M112 160H90a14 14 0 0 1-14-14v-32a10 10 0 0 1 20 0v26h16zM144 140h22v-30a10 10 0 0 1 20 0v38'
+                   'a12 12 0 0 1-12 12h-30z" fill="#3fa267"/><rect x="84" y="206" width="88" height="20" rx="6" fill="#c86b3c"/>'),
+    "planet": _pic("#b99cff", "#5a3fb8",
+                   '<circle cx="128" cy="128" r="52" fill="#fff"/>'
+                   '<ellipse cx="128" cy="128" rx="96" ry="26" fill="none" stroke="#ffe08a" stroke-width="10" '
+                   'transform="rotate(-18 128 128)"/>'
+                   '<path d="M76 128a52 52 0 0 0 104 0" fill="#fff"/>'),
+    "bolt": _pic("#ffe066", "#ff9a3d", '<path d="M142 40L70 146h48l-10 70 76-110h-50z" fill="#fff"/>'),
+    "paw": _pic("#e9b88a", "#a8683f",
+                '<g fill="#fff"><ellipse cx="128" cy="160" rx="42" ry="36"/><ellipse cx="78" cy="112" rx="16" ry="21"/>'
+                '<ellipse cx="108" cy="84" rx="16" ry="22"/><ellipse cx="148" cy="84" rx="16" ry="22"/>'
+                '<ellipse cx="178" cy="112" rx="16" ry="21"/></g>'),
+}
+
+
+def write_user_pictures():
+    for name, svg in USER_PICTURES.items():
+        render_svg(svg, 256, path(ROOT, "usr/share/halcyon/user-pictures", name + ".png"))
+
+
 def main():
     os.makedirs(ROOT, exist_ok=True)
+    write_user_pictures()
     write_icons()
     tmp = os.path.join(OUT, "tmp")
     os.makedirs(tmp, exist_ok=True)
     logo = render_svg(logo_svg(), 512, f"{tmp}/logo.png")
     logo_white = render_svg(logo_svg("#ffffff"), 512, f"{tmp}/logo-white.png")
     night = write_wallpapers()
-    day = Image.open(os.path.join(ROOT, "usr/share/backgrounds/halcyon/ridge-day.jpg"))
+    day = Image.open(os.path.join(WALLPAPERS, "half-dome.jpg")).convert("RGB")
     write_xfwm4()
     write_plymouth(logo_white)
     write_grub(night, logo_white)
     write_calamares(day, logo)
-    print("artwork generated in", OUT)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import sounds
+    sounds.write_theme(ROOT)
+    print("artwork and sounds generated in", OUT)
 
 
 if __name__ == "__main__":

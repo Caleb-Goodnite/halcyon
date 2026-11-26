@@ -1,0 +1,23 @@
+#!/bin/sh
+# halcyon-screenshot full|area|window|tool
+#   Shift-Super-3 takes the whole screen, Shift-Super-4 an area you drag out, Shift-Super-5 opens
+#   the screenshot tool. Pictures land on the Desktop as "Screen Shot <date> at <time>.png",
+#   with a camera-shutter sound (unless sound effects are off).
+case "${1:-full}" in
+    full) flag=-f ;;
+    area) flag=-r ;;
+    window) flag=-w ;;
+    *) exec xfce4-screenshooter ;;
+esac
+tmp=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/halcyon-shot.XXXXXX") || exit 1
+trap 'rm -rf "$tmp"' EXIT
+xfce4-screenshooter $flag -s "$tmp" >/dev/null 2>&1
+shot=$(find "$tmp" -type f -name '*.png' | head -n 1)
+[ -n "$shot" ] || exit 0                         # cancelled (Esc while dragging out an area)
+desk=$(xdg-user-dir DESKTOP 2>/dev/null)
+[ -n "$desk" ] && [ "$desk" != "$HOME" ] || desk="$HOME/Desktop"
+mkdir -p "$desk"
+name="Screen Shot $(date '+%Y-%m-%d at %-I.%M.%S %p').png"
+mv "$shot" "$desk/$name"
+[ "$(xfconf-query -c xsettings -p /Net/EnableEventSounds 2>/dev/null)" = false ] ||
+    canberra-gtk-play -i screen-capture -d "Screen Shot" >/dev/null 2>&1

@@ -13,9 +13,9 @@ esac
 echo "$mode" > "$state"
 
 if [ "$mode" = dark ]; then
-    gtk=Halcyon-Dark icons=Halcyon-Dark wp=ridge-night panel="0.17 0.17 0.18 0.82" scheme=prefer-dark
+    gtk=Halcyon-Dark icons=Halcyon-Dark wp=half-dome-night panel="0.17 0.17 0.18 0.82" scheme=prefer-dark
 else
-    gtk=Halcyon icons=Halcyon wp=ridge-day panel="0.965 0.965 0.965 0.80" scheme=default
+    gtk=Halcyon icons=Halcyon wp=half-dome panel="0.965 0.965 0.965 0.80" scheme=default
 fi
 q() { xfconf-query "$@" 2>/dev/null; }
 q -c xsettings -p /Net/ThemeName -n -t string -s "$gtk"
@@ -23,7 +23,6 @@ q -c xsettings -p /Net/IconThemeName -n -t string -s "$icons"
 q -c xfwm4 -p /general/theme -n -t string -s "$gtk"
 set -- $panel
 q -c xfce4-panel -p /panels/panel-1/background-rgba -n -t double -t double -t double -t double -s "$1" -s "$2" -s "$3" -s "$4"
-gsettings set net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/dock1/ theme "$gtk" 2>/dev/null
 gsettings set org.gnome.desktop.interface color-scheme "$scheme" 2>/dev/null
 gsettings set org.gnome.desktop.interface gtk-theme "$gtk" 2>/dev/null
 

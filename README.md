@@ -6,19 +6,20 @@ traffic-light window buttons. It adds modern privacy and battery features, and e
 asset is original.
 
 Built on Debian 13 and the Linux kernel, booted by GRUB (BIOS and UEFI, Secure Boot
-via Debian's signed shim). Runs on old hardware: X11, no GPU required, about 600 MB of RAM at idle.
+via Debian's signed shim). Runs on old hardware: X11, no GPU required, about 720 MB of RAM at idle.
 
 ## What's in it
 
 | Mac idea | Halcyon |
 |---|---|
-| Menu bar with app menus | Xfce panel: logo menu (About, Settings, Sleep, Restart, Shut Down), global app menu, weather, Wi-Fi, sound, battery %, clock |
-| Dock | Plank with launch bounce, running-app dots, optional magnification |
+| Menu bar with app menus | Xfce panel: logo menu (About, Settings, Sleep, Restart, Shut Down), global app menu, weather, Wi-Fi menu (current, known and nearby networks), sound, battery %, clock |
+| Dock | **Halcyon Dock**: frosted bar, launch bounce, running-app dots, name bubbles, divider and Trash, optional magnification, reachable in full screen |
 | Spotlight | **Search**, Super+Space (local only, nothing leaves the computer) |
 | Launchpad | **Apps** grid, Super+A |
 | Mission Control | **Overview**, Super+Up |
 | Control Center | Wi-Fi, Bluetooth, Dark Mode, Low Power, Do Not Disturb, brightness, volume |
-| Finder | **Files** (Thunar) |
+| Finder | **Files** (Thunar) with blue folders and a single toolbar |
+| System Preferences | **Settings**: a grid of panes (General, Desktop, Dock, Displays, Battery, Sound, Network, Date & Time, Software Update...) |
 | Force Quit | Alt+Super+Esc |
 | Screenshots | Shift+Super+3 / 4 / 5 |
 | Privacy indicators | Orange dot = microphone, green dot = camera, with a notification naming the app |
@@ -69,12 +70,25 @@ Then boot the laptop from USB. The installer can go **alongside** an existing OS
 a partition), **replace** one partition, use **manual** partitioning, or erase the disk.
 Disk encryption is optional.
 
+## Updates
+
+Every change merged into `main` becomes an update. `.github/workflows/updates.yml` builds the
+`halcyon-desktop` package (all of `overlay/` plus the artwork) and publishes it to a signed apt
+repository on GitHub Pages. Installed computers see it in **Settings > Software Update**, next to
+Debian's security updates. Release tags (`v1.1`) feed the `stable` channel; `config/updates.conf`
+picks the channel new installs follow.
+
+One-time setup: run `build/make-signing-key.sh` (it stores the signing key as a GitHub secret and
+writes the public key to `config/halcyon-archive-keyring.gpg`, which you commit), then turn on
+GitHub Pages for the `gh-pages` branch.
+
 ## Layout
 
 ```
 build.sh                  host wrapper (Lima)
 build/build-iso.sh        stages: rootfs → customize → squashfs → iso
-build/chroot-setup.sh     system setup run inside the image
+build/chroot-setup.sh     image-only setup run inside the image
+build/make-deb.sh         builds the halcyon-desktop package (also used by the update workflow)
 build/grub.cfg            live USB boot menu
 config/packages*.list     package sets (shared + per-architecture; arm64 is prepared)
 assets/generate.py        draws wallpapers, logo, window buttons, boot and installer art

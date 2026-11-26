@@ -85,16 +85,18 @@ decoration { border-radius: 5px 5px 0 0; box-shadow: 0 10px 28px alpha(black, 0.
 decoration:backdrop { box-shadow: 0 4px 14px alpha(black, 0.18), 0 0 0 1px alpha(black, 0.12); }
 
 /* Traffic-light buttons for apps that draw their own title bar */
-button.titlebutton {
-  min-width: 12px; min-height: 12px; padding: 0; margin: 0 4px;
+/* :not(.appmenu) matches Adwaita's own selector so these sizes win over its 6px padding */
+button.titlebutton:not(.appmenu), headerbar button.titlebutton:not(.appmenu), .titlebar button.titlebutton:not(.appmenu) {
+  min-width: 12px; min-height: 12px; padding: 0; margin: 0 3px;
   border-radius: 50%; border: 1px solid alpha(black, 0.16); background-image: none; box-shadow: none;
 }
-button.titlebutton image { opacity: 0; }
-button.titlebutton:hover image { opacity: 0.7; color: alpha(black, 0.65); -gtk-icon-transform: scale(0.65); }
-button.titlebutton.close { background-color: #f2665c; }
-button.titlebutton.minimize { background-color: #f5b83d; }
-button.titlebutton.maximize { background-color: #4cc463; }
-headerbar:backdrop button.titlebutton, .titlebar:backdrop button.titlebutton { background-color: @hc_light_inactive; }
+/* the 16px icon would make the button 16px: let it overhang so the light stays 12px */
+button.titlebutton:not(.appmenu) image, headerbar button.titlebutton:not(.appmenu) image { opacity: 0; margin: -2px; }
+button.titlebutton:not(.appmenu):hover image { opacity: 0.7; color: alpha(black, 0.65); -gtk-icon-transform: scale(0.65); }
+button.titlebutton.close:not(.appmenu) { background-color: #f2665c; border-color: shade(#f2665c, 0.82); }
+button.titlebutton.minimize:not(.appmenu) { background-color: #f5b83d; border-color: shade(#f5b83d, 0.82); }
+button.titlebutton.maximize:not(.appmenu) { background-color: #4cc463; border-color: shade(#4cc463, 0.82); }
+headerbar:backdrop button.titlebutton:not(.appmenu), .titlebar:backdrop button.titlebutton:not(.appmenu) { background-color: @hc_light_inactive; border-color: alpha(black, 0.12); }
 
 /* Sidebars (file manager, settings, file chooser) */
 .sidebar, placessidebar, placessidebar list, stacksidebar, .navigation-sidebar,
@@ -103,6 +105,38 @@ headerbar:backdrop button.titlebutton, .titlebar:backdrop button.titlebutton { b
 }
 placessidebar row, .sidebar row { min-height: 26px; border-radius: 4px; margin: 0 6px; }
 .sidebar .view:selected, placessidebar row:selected { background-color: alpha(@hc_accent, 0.85); color: #fff; }
+
+/* Files: one toolbar under the title bar with bordered buttons, like the classic Finder */
+.thunar toolbar, .thunar .toolbar {
+  padding: 4px 8px; border-bottom: 1px solid @hc_border_strong;
+  background-image: linear-gradient(to bottom, shade(@hc_header_bottom, 1.03), shade(@hc_header_bottom, 0.96));
+}
+.thunar toolbar button, .thunar toolbar button.flat, .thunar toolbar .linked button {
+  min-height: 20px; min-width: 24px; padding: 1px 6px; border-radius: 4px;
+  border: 1px solid @hc_border; border-bottom-color: @hc_border_strong;
+  background-image: linear-gradient(to bottom, @hc_button_top, @hc_button_bottom);
+  box-shadow: 0 1px alpha(white, 0.25);
+}
+.thunar toolbar button:checked, .thunar toolbar button:active { background-image: none; background-color: @hc_button_pressed; }
+.thunar toolbar entry { border-radius: 4px; min-height: 20px; }
+.thunar .path-bar button, .thunar .location-button { min-width: 0; }
+.thunar .sidebar, .thunar .shortcuts-pane, .thunar .sidebar treeview.view { background-color: @hc_sidebar; font-size: 0.95em; }
+.thunar .sidebar treeview.view:selected { background-color: alpha(@hc_fg, 0.14); color: @hc_fg; }
+.thunar .sidebar treeview.view:selected:focus { background-color: @hc_accent; color: #ffffff; }
+.thunar .standard-view, .thunar iconview { background-color: @hc_view; }
+
+/* Settings: toolbar under the title bar, then rows of panes in alternating bands */
+.hc-toolbar {
+  padding: 5px 8px; border-bottom: 1px solid @hc_border_strong;
+  background-image: linear-gradient(to bottom, shade(@hc_header_bottom, 1.03), shade(@hc_header_bottom, 0.96));
+}
+.hc-toolbar button { min-height: 20px; min-width: 22px; padding: 1px 6px; }
+.hc-toolbar entry { min-height: 20px; border-radius: 4px; }
+.hc-prefs-alt { background-color: alpha(@hc_fg, 0.035); }
+.hc-prefs-plain { background-color: transparent; }
+.hc-prefs-item { padding: 6px 2px; border-radius: 6px; }
+.hc-prefs-item label { font-size: 0.88em; }
+.hc-prefs-item:hover { background-color: alpha(@hc_fg, 0.06); }
 
 /* Scrollbars: thin overlay style */
 scrollbar { background: transparent; border: none; }
@@ -135,6 +169,108 @@ notebook > header tab:checked { background-color: @hc_view; }
 .hc-overview .hc-card:hover, .hc-overview flowboxchild:selected .hc-card { background-color: alpha(white, 0.18); }
 .hc-overview flowboxchild:selected { background-color: transparent; }
 .hc-overview label { color: #ffffff; text-shadow: 0 1px 2px alpha(black, 0.6); }
+/* Control Center: frosted panel with rounded tiles, round toggles, thick sliders */
+.hc-control-center { background-color: alpha(@hc_menu_bg, 0.82); border-radius: 12px; border: 1px solid @hc_border; }
+.hc-control-center .hc-tile {
+  border-radius: 12px; padding: 10px 12px; background-color: @hc_tile;
+  border: 1px solid alpha(@hc_fg, 0.07); box-shadow: 0 1px 2px alpha(black, 0.10);
+}
+.hc-control-center .hc-round {
+  min-width: 28px; min-height: 28px; border: none; box-shadow: none;
+  background-image: none; background-color: alpha(@hc_fg, 0.12);
+}
+.hc-control-center .hc-round:hover { background-color: alpha(@hc_fg, 0.18); }
+.hc-control-center .hc-round.on { background-color: @hc_accent; }
+.hc-control-center .hc-round.on image { color: #ffffff; }
+.hc-control-center .hc-heading { font-weight: 600; font-size: 0.95em; }
+.hc-control-center .hc-small-title { font-size: 0.82em; }
+.hc-control-center scale { padding: 0; }
+.hc-control-center scale trough {
+  min-height: 20px; border-radius: 10px; border: 1px solid alpha(@hc_fg, 0.10);
+  background-color: alpha(@hc_fg, 0.10);
+}
+.hc-control-center scale highlight { min-height: 20px; border-radius: 10px; background-color: #ffffff; border: none; }
+.hc-control-center scale slider {
+  min-width: 20px; min-height: 20px; margin: -1px; background-image: none; background-color: #ffffff;
+  border: 1px solid alpha(black, 0.12); box-shadow: 0 1px 3px alpha(black, 0.25);
+}
+.hc-control-center button.hc-link { color: @hc_accent; padding: 0 6px; min-height: 18px; }
 .hc-good { color: #2f9e48; }
 .hc-warn { color: #d9822b; }
-.hc-alert { color: #e0453c; }
+.hc-bad { color: #e0453c; }
+
+/* Music: toolbar with transport, centred now-playing display, text tabs, album grid */
+headerbar.hc-music-bar { min-height: 50px; padding: 0 10px; }
+headerbar.hc-music-bar .hc-volume { margin: 0 6px; }
+headerbar.hc-prefs-bar { min-height: 38px; }
+headerbar.hc-prefs-bar .title { font-weight: 600; }
+.hc-music-bar .hc-transport { padding: 2px 4px; min-width: 0; min-height: 0; color: alpha(@hc_fg, 0.72); }
+.hc-music-bar .hc-transport:hover { color: @hc_fg; background: none; }
+.hc-music-bar .hc-transport:active { color: alpha(@hc_fg, 0.45); }
+.hc-volume trough { min-height: 3px; }
+.hc-volume slider { min-width: 13px; min-height: 13px; margin: -6px; }
+.hc-lcd {
+  border-radius: 4px; border: 1px solid alpha(@hc_fg, 0.16); padding: 2px 10px 1px;
+  background-image: linear-gradient(to bottom, alpha(@hc_view, 0.92), alpha(@hc_view, 0.70));
+  box-shadow: inset 0 1px 1px alpha(black, 0.05);
+}
+.hc-lcd-idle { color: alpha(@hc_fg, 0.35); }
+.hc-lcd-title { font-size: 0.86em; font-weight: 600; color: @hc_fg; }
+.hc-lcd-sub { font-size: 0.80em; color: @hc_dim; }
+.hc-lcd-time { font-size: 0.70em; color: @hc_dim; font-feature-settings: "tnum"; }
+.hc-lcd-bar { padding: 0; margin: 0; }
+.hc-lcd-bar trough { min-height: 3px; border-radius: 0; border: none; background-color: alpha(@hc_fg, 0.14); }
+.hc-lcd-bar highlight { min-height: 3px; border-radius: 0; background-image: none; background-color: alpha(@hc_fg, 0.55); }
+.hc-lcd-bar slider { min-width: 0; min-height: 0; margin: 0; padding: 0; background: none; border: none; box-shadow: none; }
+.hc-lcd:hover .hc-lcd-bar slider { min-width: 3px; min-height: 9px; margin: -3px 0; border-radius: 1px; background-color: alpha(@hc_fg, 0.7); }
+.hc-music-tabs { padding: 3px 0; border-bottom: 1px solid @hc_border; background-color: @hc_header_backdrop; }
+.hc-music-switch button, .hc-music-switch button.text-button {
+  min-width: 0; background: none; border: none; box-shadow: none; padding: 1px 10px; min-height: 18px;
+  border-radius: 4px; font-size: 0.92em; color: @hc_fg;
+}
+.hc-music-switch button:hover { background-color: alpha(@hc_fg, 0.06); }
+.hc-music-switch button:checked { background-color: alpha(@hc_fg, 0.13); color: @hc_fg; }
+.hc-albums { background-color: @hc_view; padding: 18px 0 30px; }
+.hc-album-row { padding: 0 18px 22px; }
+.hc-album-cover { box-shadow: 0 1px 3px alpha(black, 0.25); }
+.hc-album-title { font-size: 0.86em; margin-top: 5px; }
+.hc-album-artist { font-size: 0.80em; color: @hc_dim; }
+.hc-album-panel { padding: 26px 26px 26px; margin: 0 0 22px; }
+.hc-album-panel label { color: #f4f4f4; }
+.hc-panel-title { font-size: 1.45em; font-weight: 300; }
+.hc-panel-sub { font-size: 0.9em; color: alpha(white, 0.6); }
+.hc-album-panel .hc-panel-sub { color: alpha(white, 0.6); }
+.hc-panel-button { color: alpha(white, 0.8); padding: 0 2px; min-height: 0; min-width: 0; }
+.hc-panel-button:hover { color: white; background: none; }
+.hc-panel-sep { background-color: alpha(white, 0.16); min-height: 1px; }
+.hc-panel-track { padding: 3px 4px; border-radius: 3px; }
+.hc-panel-track:hover { background-color: alpha(white, 0.07); }
+.hc-album-panel .hc-track-num, .hc-album-panel .hc-track-time { color: alpha(white, 0.5); font-size: 0.86em; }
+.hc-album-panel .hc-track-title { font-size: 0.9em; }
+.hc-album-panel .hc-panel-track.hc-playing label { color: #8cc4ff; }
+.hc-artist-list row { padding: 5px 12px; }
+.hc-artist-detail { background-color: @hc_view; padding: 18px 24px 30px; }
+.hc-artist-name { font-size: 1.6em; font-weight: 300; }
+.hc-artist-album { font-size: 1.05em; font-weight: 600; }
+.hc-panel-sub-plain { color: @hc_dim; font-size: 0.86em; }
+.hc-track { padding: 3px 6px; border-bottom: 1px solid alpha(@hc_fg, 0.05); }
+.hc-track:hover { background-color: alpha(@hc_fg, 0.04); }
+.hc-track .hc-track-num, .hc-track .hc-track-time { color: @hc_dim; font-size: 0.86em; }
+.hc-track .hc-track-title { font-size: 0.92em; }
+.hc-track.hc-playing label { color: @hc_accent; }
+.hc-songs { font-size: 0.92em; }
+.hc-empty-title { font-size: 1.3em; font-weight: 300; }
+
+/* Alerts: icon left, bold message, smaller explanation, buttons right (default in blue) */
+.hc-alert-title { font-weight: bold; font-size: 1.0em; }
+.hc-alert-text { font-size: 0.92em; }
+.hc-alert .dialog-action-area button, .hc-alert buttonbox button { min-width: 72px; }
+
+/* Settings > Users & Groups */
+.hc-users-list { background-color: @hc_sidebar; }
+.hc-users-list row { padding: 0 4px; }
+.hc-users-header { font-size: 0.78em; font-weight: bold; color: @hc_dim; margin: 8px 8px 2px; }
+.hc-users-name { font-size: 1.25em; font-weight: 600; }
+.hc-users-tools button { min-width: 22px; min-height: 18px; padding: 1px 4px; }
+button.hc-users-picture { padding: 0; border-radius: 50%; background: none; border: none; box-shadow: none; }
+button.hc-users-picture:hover { box-shadow: 0 0 0 2px alpha(@hc_accent, 0.6); }

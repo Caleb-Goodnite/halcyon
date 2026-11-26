@@ -1,0 +1,8 @@
+#!/bin/sh
+# Plays Halcyon's startup sound once per boot, straight to the sound card (nobody is logged in
+# yet, so there is no sound server to go through). Turn it off in Settings > Sound.
+f=/usr/share/sounds/Halcyon/stereo/system-bootup.wav
+[ -e /etc/halcyon/no-startup-chime ] && exit 0
+[ -r "$f" ] || exit 0
+aplay -q -D sysdefault "$f" 2>/dev/null || aplay -q -D plughw:0,0 "$f" 2>/dev/null
+exit 0

@@ -5,7 +5,12 @@ window { location: north; anchor: north; y-offset: 18%; width: 680px; border-rad
 mainbox { children: [ inputbar, listview ]; spacing: 0; }
 inputbar { children: [ icon-search, entry ]; padding: 12px 16px; spacing: 10px; }
 icon-search { expand: false; filename: "system-search-symbolic"; size: 22px; vertical-align: 0.5; }
-entry { placeholder: "Search"; placeholder-color: @hc-dim; font: "Inter Light 22"; vertical-align: 0.5; }
+entry {
+    placeholder: "Search";
+    placeholder-color: @hc-dim;
+    font: "Inter Light 22";
+    vertical-align: 0.5;
+}
 listview { lines: 8; fixed-height: false; dynamic: true; scrollbar: false; padding: 2px 0 4px;
            border: 1px 0 0 0; border-color: @hc-border; }
 element { padding: 4px 12px; spacing: 10px; border-radius: 0; }

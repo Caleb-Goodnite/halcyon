@@ -1,0 +1,242 @@
+#!/usr/bin/python3
+"""Calculator: a simple four-function calculator. Type on the keyboard or click the keys;
+Escape clears, Backspace deletes a digit, Ctrl+C / Ctrl+V copy and paste the number."""
+import sys
+from decimal import Decimal, DivisionByZero, InvalidOperation, getcontext
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+getcontext().prec = 28
+MAX_DIGITS = 12
+CSS = b"""
+.hc-calc { background-color: #2b2b2d; }
+.hc-calc headerbar { background: #2b2b2d; border: none; box-shadow: none; min-height: 24px; padding: 0 6px; }
+.hc-calc-display { color: #ffffff; font-weight: 200; padding: 0 14px 4px 14px; }
+.hc-calc-keys button { border-radius: 0; border: none; box-shadow: none; background-image: none; margin: 0;
+  font-size: 1.25em; font-weight: 300; min-height: 46px; min-width: 56px; text-shadow: none; }
+.hc-calc-keys button.num { background-color: #e0e0e2; color: #1f1f1f; }
+.hc-calc-keys button.num:active { background-color: #b6b6b8; }
+.hc-calc-keys button.fn { background-color: #d2d2d4; color: #1f1f1f; }
+.hc-calc-keys button.fn:active { background-color: #aaaaac; }
+.hc-calc-keys button.op { background-color: #f59d23; color: #ffffff; font-size: 1.45em; }
+.hc-calc-keys button.op:active, .hc-calc-keys button.op.selected { background-color: #c9791a; }
+.hc-calc-keys { background-color: #8e8e90; }
+"""
+OPS = {"+": lambda a, b: a + b, "−": lambda a, b: a - b, "×": lambda a, b: a * b, "÷": lambda a, b: a / b}
+
+
+def show(value):
+    if isinstance(value, str):
+        return value
+    if value == value.to_integral_value() and abs(value) < Decimal(10) ** MAX_DIGITS:
+        return f"{int(value):,}"
+    if abs(value) >= Decimal(10) ** MAX_DIGITS or (value != 0 and abs(value) < Decimal("1e-8")):
+        return f"{value:.6e}".replace("e+", "e")
+    text = f"{value:.10f}".rstrip("0").rstrip(".")
+    whole, _, frac = text.partition(".")
+    whole = f"{int(whole):,}" if whole not in ("-0", "") else whole
+    return (whole + "." + frac)[:MAX_DIGITS + 4] if frac else whole
+
+
+class Calculator(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Calculator", resizable=False)
+        self.set_icon_name("accessories-calculator")
+        hc.add_class(self, "hc-calc")
+        bar = hc.titlebar(self)
+        bar.set_decoration_layout("close,minimize:")
+        self.entry = "0"        # digits being typed
+        self.acc = None         # the number waiting for an operator
+        self.op = None
+        self.fresh = True       # the next digit starts a new number
+        self.op_buttons = {}
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.display = Gtk.Label(label="0", xalign=1.0)
+        hc.add_class(self.display, "hc-calc-display")
+        self.display.set_ellipsize(Pango.EllipsizeMode.START)
+        self.display.set_size_request(-1, 62)
+        box.pack_start(self.display, False, False, 0)
+        grid = Gtk.Grid(column_spacing=1, row_spacing=1, column_homogeneous=True)
+        hc.add_class(grid, "hc-calc-keys")
+        layout = [
+            [("AC", "fn"), ("±", "fn"), ("%", "fn"), ("÷", "op")],
+            [("7", "num"), ("8", "num"), ("9", "num"), ("×", "op")],
+            [("4", "num"), ("5", "num"), ("6", "num"), ("−", "op")],
+            [("1", "num"), ("2", "num"), ("3", "num"), ("+", "op")],
+            [("0", "num"), None, (".", "num"), ("=", "op")],
+        ]
+        for r, row in enumerate(layout):
+            for c, key in enumerate(row):
+                if key is None:
+                    continue
+                label, kind = key
+                b = Gtk.Button(label=label, can_focus=False)
+                hc.add_class(b, kind)
+                b.connect("clicked", lambda _b, k=label: self.press(k))
+                grid.attach(b, c, r + 1, 2 if label == "0" else 1, 1)
+                if kind == "op" and label != "=":
+                    self.op_buttons[label] = b
+                if label == "AC":
+                    self.clear_button = b
+        box.pack_start(grid, True, True, 0)
+        self.add(box)
+        self.connect("key-press-event", self.on_key)
+        self.refresh()
+        self.show_all()
+
+    # ---- the arithmetic
+    def current(self):
+        try:
+            return Decimal(self.entry.replace(",", ""))
+        except InvalidOperation:
+            return Decimal(0)
+
+    def press(self, key):
+        if key.isdigit():
+            if self.fresh or self.entry in ("0", "Error"):
+                self.entry = key
+            elif len(self.entry.replace(".", "").replace("-", "")) < MAX_DIGITS:
+                self.entry += key
+            self.fresh = False
+        elif key == ".":
+            if self.fresh or self.entry == "Error":
+                self.entry, self.fresh = "0.", False
+            elif "." not in self.entry:
+                self.entry += "."
+        elif key == "AC":
+            if self.clear_button.get_label() == "C" and not self.fresh:
+                self.entry, self.fresh = "0", True
+            else:
+                self.entry, self.acc, self.op, self.fresh = "0", None, None, True
+        elif key == "±":
+            if self.entry not in ("0", "Error"):
+                self.entry = self.entry[1:] if self.entry.startswith("-") else "-" + self.entry
+        elif key == "%":
+            self.entry = self.fmt(self.current() / 100)
+            self.fresh = True
+        elif key in OPS:
+            if self.op and not self.fresh:
+                self.apply()
+            else:
+                self.acc = self.current()
+            self.op, self.fresh = key, True
+        elif key == "=":
+            if self.op:
+                self.apply()
+                self.op = None
+            self.fresh = True
+        self.refresh()
+
+    def apply(self):
+        try:
+            result = OPS[self.op](self.acc if self.acc is not None else Decimal(0), self.current())
+            self.entry = self.fmt(result)
+            self.acc = result
+        except (DivisionByZero, InvalidOperation, ZeroDivisionError):
+            self.entry, self.acc = "Error", None
+        self.fresh = True
+
+    @staticmethod
+    def fmt(value):
+        return show(value).replace(",", "") if not isinstance(value, str) else value
+
+    def refresh(self):
+        shown = self.entry
+        if shown not in ("Error",) and not shown.endswith(".") and "e" not in shown:
+            try:
+                d = Decimal(shown)
+                if "." in shown:
+                    whole, frac = shown.split(".")
+                    shown = f"{int(whole or 0):,}" + "." + frac if whole not in ("-0", "-") else shown
+                    if self.entry.startswith("-") and not shown.startswith("-"):
+                        shown = "-" + shown
+                else:
+                    shown = show(d)
+            except InvalidOperation:
+                pass
+        size = 34 if len(shown) <= 7 else 26 if len(shown) <= 10 else 20
+        self.display.set_markup(f'<span size="{size * 1024}">{GLib.markup_escape_text(shown)}</span>')
+        self.clear_button.set_label("C" if not self.fresh and self.entry != "0" else "AC")
+        for k, b in self.op_buttons.items():
+            ctx = b.get_style_context()
+            (ctx.add_class if k == self.op and self.fresh else ctx.remove_class)("selected")
+
+    def on_key(self, _w, event):
+        ctrl = event.state & Gdk.ModifierType.CONTROL_MASK
+        name = Gdk.keyval_name(event.keyval) or ""
+        clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        if ctrl and name.lower() == "c":
+            clip.set_text(self.entry, -1)
+            return True
+        if ctrl and name.lower() == "v":
+            text = (clip.wait_for_text() or "").strip().replace(",", "")
+            try:
+                Decimal(text)
+                self.entry, self.fresh = text[:MAX_DIGITS + 2], False
+                self.refresh()
+            except InvalidOperation:
+                pass
+            return True
+        ch = event.string
+        mapping = {"+": "+", "-": "−", "*": "×", "x": "×", "/": "÷", "=": "=", "%": "%", ".": ".", ",": "."}
+        if name in ("Return", "KP_Enter"):
+            self.press("=")
+        elif name == "Escape":
+            self.press("AC")
+        elif name == "BackSpace":
+            if not self.fresh and len(self.entry) > 1:
+                self.entry = self.entry[:-1]
+            elif not self.fresh:
+                self.entry, self.fresh = "0", True
+            self.refresh()
+        elif ch and ch.isdigit():
+            self.press(ch)
+        elif ch in mapping:
+            self.press(mapping[ch])
+        else:
+            return False
+        return True
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.Calculator")
+        self.window = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
+        for name, cb in (("about", self.about), ("quit", lambda: self.quit())):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, f=cb: f())
+            self.add_action(a)
+        self.set_accels_for_action("app.quit", ["<Control>q"])
+        menu = Gio.Menu()
+        menu.append("About Calculator", "app.about")
+        q = Gio.Menu()
+        q.append("Quit Calculator", "app.quit")
+        menu.append_section(None, q)
+        self.set_app_menu(menu)
+
+    def do_activate(self):
+        if self.window is None:
+            self.window = Calculator(self)
+        self.window.present()
+
+    def about(self):
+        dlg = Gtk.AboutDialog(transient_for=self.window, modal=True, program_name="Calculator",
+                              logo_icon_name="accessories-calculator", license_type=Gtk.License.GPL_3_0)
+        dlg.run()
+        dlg.destroy()
+
+
+if __name__ == "__main__":
+    sys.exit(hc.main(lambda: App().run(sys.argv), "halcyon-calculator"))

@@ -1,0 +1,91 @@
+#!/usr/bin/python3 -I
+"""Halcyon crash reporter, kernel side.
+
+The kernel runs this (as root) for every program that crashes, see
+/etc/sysctl.d/50-halcyon-crash-reporter.conf. It never keeps the crashed program's memory (the
+core dump the kernel offers on stdin is not read). It only notes what crashed, how and when:
+
+  * one line in the system log, and
+  * for a person's program, a small JSON note in that person's runtime folder
+    (/run/user/UID/halcyon/crashes), which their session turns into the familiar
+    "<App> quit unexpectedly." alert with Ignore / Report… / Reopen.
+
+Usage (from core_pattern): crash-handler %P %u %s %t %e
+"""
+import json
+import os
+import signal
+import sys
+import syslog
+import time
+
+NOTE_LIMIT = 20
+
+
+def read(path, mode="r"):
+    try:
+        with open(path, mode) as f:
+            return f.read()
+    except OSError:
+        return b"" if "b" in mode else ""
+
+
+def main():
+    try:
+        pid, uid, sig, when = (int(a) for a in sys.argv[1:5])
+        comm = sys.argv[5] if len(sys.argv) > 5 else "?"
+    except (ValueError, IndexError):
+        return
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        exe = ""
+    cmdline = [a.decode(errors="replace") for a in read(f"/proc/{pid}/cmdline", "rb").split(b"\0") if a]
+    env = dict(e.decode(errors="replace").partition("=")[::2]
+               for e in read(f"/proc/{pid}/environ", "rb").split(b"\0") if b"=" in e)
+    try:
+        signame = signal.Signals(sig).name
+    except ValueError:
+        signame = f"signal {sig}"
+    syslog.openlog("halcyon-crash", 0, syslog.LOG_USER)
+    syslog.syslog(syslog.LOG_WARNING, f"{comm}[{pid}] (uid {uid}) crashed with {signame}: {exe or '?'}")
+
+    # Only a person's programs get an alert, and only while they're logged in.
+    rundir = f"/run/user/{uid}"
+    if uid < 1000 or not os.path.isdir(rundir):
+        return
+    note = {
+        "pid": pid, "uid": uid, "signal": sig, "signal_name": signame, "time": when,
+        "comm": comm, "exe": exe, "cmdline": cmdline[:16],
+        "desktop_file": env.get("GIO_LAUNCHED_DESKTOP_FILE", ""),
+        "display": env.get("DISPLAY", ""),
+    }
+    # Everything below touches the person's own folder, so do it as them, never as root.
+    try:
+        gid = os.stat(rundir).st_gid
+        os.setgroups([])
+        os.setgid(gid)
+        os.setuid(uid)
+    except OSError:
+        return
+    folder = os.path.join(rundir, "halcyon", "crashes")
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        old = sorted(os.listdir(folder))
+        for name in old[:max(0, len(old) - NOTE_LIMIT)]:
+            os.remove(os.path.join(folder, name))
+        name = f"{when}-{pid}.json"
+        tmp = os.path.join(folder, "." + name)
+        with open(tmp, "w") as f:
+            json.dump(note, f)
+        os.rename(tmp, os.path.join(folder, name))
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:  # a crash reporter must never fail loudly
+        pass
+    sys.exit(0)

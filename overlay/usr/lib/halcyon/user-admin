@@ -1,0 +1,211 @@
+#!/usr/bin/python3 -I
+"""Root helper for Settings > Users & Groups, run through pkexec (which asks for an
+administrator's password; see org.halcyon.user-admin.policy). One explicit change per call:
+
+  user-admin add NAME "Full Name" admin|standard     password on stdin
+  user-admin delete NAME keep-home|delete-home
+  user-admin password NAME                            new password on stdin
+  user-admin admin NAME on|off
+  user-admin fullname NAME "Full Name"
+  user-admin picture NAME                             image bytes on stdin (any common format)
+  user-admin autologin NAME|off
+
+It refuses anything that would leave the computer without an administrator, delete the person
+asking or someone who's logged in, or touch system accounts.
+"""
+import grp
+import os
+import pwd
+import re
+import subprocess
+import sys
+
+ADMIN_GROUP = "sudo"
+NEW_USER_GROUPS = ("cdrom", "floppy", "audio", "dip", "video", "plugdev", "users", "netdev", "bluetooth",
+                   "lpadmin", "scanner")
+ICONS = "/var/lib/AccountsService/icons"
+USERS = "/var/lib/AccountsService/users"
+AUTOLOGIN = "/etc/lightdm/lightdm.conf.d/60-halcyon-autologin.conf"
+NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
+def fail(msg, code=1):
+    sys.stderr.write(msg + "\n")
+    sys.exit(code)
+
+
+def run(*cmd, stdin=None):
+    r = subprocess.run(cmd, input=stdin, capture_output=True)
+    if r.returncode != 0:
+        fail(f"{cmd[0]} failed: {r.stderr.decode(errors='replace').strip()}")
+
+
+def person(name):
+    """A real person's account (not a system one), or fail."""
+    if not NAME_RE.match(name or ""):
+        fail("That isn't a valid account name.")
+    try:
+        pw = pwd.getpwnam(name)
+    except KeyError:
+        fail(f"There's no account called {name}.")
+    if pw.pw_uid < 1000 or pw.pw_uid >= 60000:
+        fail(f"{name} is a system account.")
+    return pw
+
+
+def admins():
+    try:
+        members = set(grp.getgrnam(ADMIN_GROUP).gr_mem)
+    except KeyError:
+        return set()
+    return {m for m in members if m in {p.pw_name for p in pwd.getpwall() if 1000 <= p.pw_uid < 60000}}
+
+
+def caller():
+    try:
+        return pwd.getpwuid(int(os.environ.get("PKEXEC_UID", "-1"))).pw_name
+    except (KeyError, ValueError):
+        return None
+
+
+def clean_full_name(text):
+    text = (text or "").strip()
+    if not text or len(text) > 80 or any(c in text for c in ":,\n\r\t"):
+        fail("The full name can't be empty or contain commas, colons or line breaks.")
+    return text
+
+
+def read_password():
+    pw = sys.stdin.buffer.read().decode("utf-8", errors="strict").rstrip("\n")
+    if not pw or "\n" in pw or len(pw) > 512:
+        fail("The password can't be empty or contain line breaks.")
+    return pw
+
+
+def logged_in(name):
+    return subprocess.run(["pgrep", "-u", name], capture_output=True).returncode == 0
+
+
+def set_picture(name, data):
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf, GLib
+    if not data or len(data) > 20_000_000:
+        fail("That picture is empty or too large.")
+    loader = GdkPixbuf.PixbufLoader()
+    try:
+        loader.write(data)
+        loader.close()
+    except GLib.Error:
+        fail("That file isn't a picture Halcyon can read.")
+    pb = loader.get_pixbuf()
+    side = min(pb.get_width(), pb.get_height())
+    pb = pb.new_subpixbuf((pb.get_width() - side) // 2, (pb.get_height() - side) // 2, side, side)
+    pb = pb.scale_simple(256, 256, GdkPixbuf.InterpType.HYPER)
+    os.makedirs(ICONS, mode=0o755, exist_ok=True)
+    os.makedirs(USERS, mode=0o700, exist_ok=True)
+    target = os.path.join(ICONS, name)
+    pb.savev(target + ".new", "png", [], [])
+    os.chmod(target + ".new", 0o644)
+    os.replace(target + ".new", target)
+    with open(os.path.join(USERS, name), "w") as f:  # what AccountsService-aware apps read
+        f.write(f"[User]\nIcon={target}\nSystemAccount=false\n")
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        fail("user-admin has to run as root (through pkexec).", 2)
+    if len(argv) < 2:
+        fail(__doc__, 2)
+    cmd, name, args = argv[0], argv[1], argv[2:]
+
+    if cmd == "add":
+        if not NAME_RE.match(name):
+            fail("Account names use lowercase letters, digits, - and _, and start with a letter.")
+        try:
+            pwd.getpwnam(name)
+            fail(f"There's already an account called {name}.")
+        except KeyError:
+            pass
+        full = clean_full_name(args[0] if args else "")
+        role = args[1] if len(args) > 1 else "standard"
+        password = read_password()
+        groups = [g for g in NEW_USER_GROUPS if _group_exists(g)]
+        if role == "admin":
+            groups.append(ADMIN_GROUP)
+        run("useradd", "--create-home", "--shell", "/bin/bash", "--comment", full, "--groups", ",".join(groups), name)
+        run("chpasswd", stdin=f"{name}:{password}\n".encode())
+        return
+
+    pw = person(name)
+    if cmd == "delete":
+        if name == caller():
+            fail("You can't delete the account you're using.")
+        if name in admins() and len(admins()) <= 1:
+            fail(f"{name} is the only administrator. Make someone else an administrator first.")
+        if logged_in(name):
+            fail(f"{name} is logged in. They need to log out before their account can be deleted.")
+        run("userdel", *(["--remove"] if args[:1] == ["delete-home"] else []), name)
+        for p in (os.path.join(ICONS, name), os.path.join(USERS, name)):
+            if os.path.exists(p):
+                os.remove(p)
+        _set_autologin_if(name, None)
+    elif cmd == "password":
+        run("chpasswd", stdin=f"{name}:{read_password()}\n".encode())
+    elif cmd == "admin":
+        on = args[:1] == ["on"]
+        if on:
+            run("gpasswd", "--add", name, ADMIN_GROUP)
+        else:
+            if name in admins() and len(admins()) <= 1:
+                fail(f"{name} is the only administrator, so they have to stay one.")
+            run("gpasswd", "--delete", name, ADMIN_GROUP)
+    elif cmd == "fullname":
+        run("usermod", "--comment", clean_full_name(args[0] if args else ""), name)
+    elif cmd == "picture":
+        set_picture(name, sys.stdin.buffer.read())
+    elif cmd == "autologin":
+        _set_autologin_if(None, name if args[:1] != ["off"] else None)
+    else:
+        fail(__doc__, 2)
+    del pw
+
+
+def _group_exists(g):
+    try:
+        grp.getgrnam(g)
+        return True
+    except KeyError:
+        return False
+
+
+def _set_autologin_if(only_if_user, new_user):
+    """Point automatic login at new_user (None: off). With only_if_user, only change it when it
+    currently points at that account (used when an account is deleted)."""
+    current = None
+    try:
+        with open(AUTOLOGIN) as f:
+            m = re.search(r"^autologin-user=(.*)$", f.read(), re.M)
+            current = m.group(1).strip() if m else None
+    except OSError:
+        pass
+    if only_if_user is not None and current != only_if_user:
+        return
+    if new_user is None:
+        if os.path.exists(AUTOLOGIN):
+            os.remove(AUTOLOGIN)
+        return
+    os.makedirs(os.path.dirname(AUTOLOGIN), exist_ok=True)
+    with open(AUTOLOGIN, "w") as f:
+        f.write(f"# Settings > Users & Groups > Login Options\n[Seat:*]\nautologin-user={new_user}\n"
+                "autologin-user-timeout=0\n")
+
+
+if __name__ == "__main__":
+    # "autologin off" has no account to check, so it's handled before person() is called.
+    if sys.argv[1:3] == ["autologin", "off"]:
+        if os.geteuid() != 0:
+            fail("user-admin has to run as root (through pkexec).", 2)
+        _set_autologin_if(None, None)
+        sys.exit(0)
+    main(sys.argv[1:])

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Comment=The desktop belongs to Files, so its name shows in the menu bar when the desktop is active
+Exec=thunar
+Icon=system-file-manager
+NoDisplay=true
+StartupWMClass=Xfdesktop

@@ -1,0 +1,9 @@
+#!/bin/sh
+# halcyon-desktop ships its own versions of two files that belong to other Debian packages.
+# dpkg-divert moves Debian's copy aside (*.debian) so updating those packages can't overwrite ours.
+set -e
+for f in /etc/default/zramswap /etc/plymouth/plymouthd.conf; do
+  if ! dpkg-divert --list "$f" | grep -q halcyon-desktop; then
+    dpkg-divert --package halcyon-desktop --divert "$f.debian" --rename --add "$f" >/dev/null
+  fi
+done

@@ -1,0 +1,9 @@
+{
+  "size": 48,
+  "magnify": false,
+  "magnify_size": 80,
+  "autohide": false,
+  "pinned": ["thunar", "halcyon-apps", "firefox-esr", "org.gnome.Geary", "org.gnome.Contacts",
+             "org.gnome.Calendar", "org.gnome.Shotwell", "halcyon-music", "org.xfce.Parole",
+             "org.xfce.mousepad", "halcyon-calculator", "xfce4-terminal", "halcyon-settings"]
+}

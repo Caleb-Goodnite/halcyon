@@ -1,0 +1,5 @@
+[Desktop Entry]
+Name=Halcyon Login Window
+Comment=Halcyon's login window
+Exec=/usr/lib/halcyon/greeter-session
+Type=Application

@@ -2,7 +2,7 @@
 Type=Application
 Name=Apps
 Exec=halcyon-apps
-Icon=applications-other
+Icon=halcyon-apps
 Comment=See every installed app
 Categories=Utility;
 Terminal=false

@@ -187,7 +187,7 @@ class Window(Gtk.ApplicationWindow):
                     *[kv(g, GROUPS.get(g, "Group membership."), "hc-warn" if g == "input" else "") for g in mine]),
             section("App confinement",
                     kv("AppArmor", "On: system services are limited to only the files and actions they need."
-                       if apparmor else "Off", "hc-good" if apparmor else "hc-alert")),
+                       if apparmor else "Off", "hc-good" if apparmor else "hc-bad")),
         ), "perms", "Permissions")
 
         self.fw_switch = Gtk.Switch(active=firewall_on())
@@ -249,4 +249,4 @@ class App(Gtk.Application):
 
 
 if __name__ == "__main__":
-    App().run(sys.argv)
+    sys.exit(hc.main(lambda: App().run(sys.argv), "halcyon-privacy"))

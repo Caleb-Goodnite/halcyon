@@ -1,0 +1,246 @@
+#!/usr/bin/python3
+"""Apps: every installed app on one full-screen page that fades in over a blurred desktop.
+
+Type to search (Return opens the first match), click an app to open it, and Escape, a click on
+the background or the Apps icon again to go back. It isn't an app of its own: it never shows in
+the dock or the menu bar, and it gets out of the way as soon as you pick something.
+"""
+import os
+import sys
+import time
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+
+ICON = 72
+FADE = 0.16
+HIDDEN = {"halcyon-apps.desktop", "halcyon-desktop-files.desktop"}
+CSS = b"""
+.hc-launcher-search { background-color: rgba(255,255,255,0.18); color: #ffffff; border: 1px solid rgba(255,255,255,0.25);
+  border-radius: 7px; box-shadow: none; padding: 3px 8px; min-height: 26px; caret-color: #ffffff; }
+.hc-launcher-search image { color: rgba(255,255,255,0.8); }
+button.hc-launcher-app { background: none; border: none; box-shadow: none; padding: 8px; border-radius: 14px; }
+button.hc-launcher-app:hover, button.hc-launcher-app:focus { background-color: rgba(255,255,255,0.14); }
+.hc-launcher-name { color: #ffffff; font-size: 0.95em; text-shadow: 0 1px 3px rgba(0,0,0,0.7); }
+.hc-launcher-empty { color: rgba(255,255,255,0.75); font-size: 1.2em; }
+.hc-launcher scrolledwindow, .hc-launcher viewport, .hc-launcher flowbox, .hc-launcher flowboxchild { background: none; }
+"""
+
+
+def wallpaper_path():
+    out = hc.run("xfconf-query", "-c", "xfce4-desktop", "-l")
+    for prop in (p for p in out.splitlines() if p.endswith("/last-image")):
+        path = hc.run("xfconf-query", "-c", "xfce4-desktop", "-p", prop).strip()
+        if path and os.path.exists(path):
+            return path
+    return ("/usr/share/backgrounds/halcyon/half-dome-night.jpg" if hc.appearance() == "dark"
+            else "/usr/share/backgrounds/halcyon/half-dome.jpg")
+
+
+def blurred(path, width, height):
+    try:
+        pb = GdkPixbuf.Pixbuf.new_from_file(path)
+    except GLib.Error:
+        return None
+    scale = max(width / pb.get_width(), height / pb.get_height())
+    w, h = max(1, int(pb.get_width() * scale)), max(1, int(pb.get_height() * scale))
+    pb = pb.scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR).new_subpixbuf(
+        (w - width) // 2, (h - height) // 2, width, height)
+    small = pb
+    for div in (4, 12, 36):
+        small = small.scale_simple(max(1, width // div), max(1, height // div), GdkPixbuf.InterpType.BILINEAR)
+    for div in (12, 4, 1):
+        small = small.scale_simple(max(1, width // div), max(1, height // div), GdkPixbuf.InterpType.BILINEAR)
+    return small
+
+
+class Launcher(Gtk.Window):
+    def __init__(self, app):
+        super().__init__(application=app, title="Apps")
+        self.app = app
+        self.closing = False
+        geo = hc.pointer_monitor_geometry()
+        self.geo = geo
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_keep_above(True)
+        self.set_wmclass("halcyon-launcher", "Halcyon-launcher")
+        self.move(geo.x, geo.y)
+        self.set_default_size(geo.width, geo.height)
+        self.get_style_context().add_class("hc-launcher")
+        self.bg = blurred(wallpaper_path(), geo.width, geo.height)
+        self.set_app_paintable(True)
+        self.connect("draw", self.paint)
+        self.connect("key-press-event", self.on_key)
+        self.connect("button-press-event", lambda *_: self.close_soon())
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=26)
+        box.set_margin_top(int(geo.height * 0.06))
+        box.set_margin_bottom(int(geo.height * 0.07))
+        self.search = Gtk.SearchEntry(placeholder_text="Search", halign=Gtk.Align.CENTER)
+        self.search.set_width_chars(26)
+        self.search.get_style_context().add_class("hc-launcher-search")
+        self.search.connect("search-changed", lambda *_: self.flow.invalidate_filter() or self.update_empty())
+        self.search.connect("activate", lambda *_: self.open_first())
+        box.pack_start(self.search, False, False, 0)
+
+        self.flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                                valign=Gtk.Align.START, halign=Gtk.Align.CENTER)
+        cols = max(4, min(8, (geo.width - 160) // 150))
+        self.flow.set_max_children_per_line(cols)
+        self.flow.set_min_children_per_line(cols)
+        self.flow.set_column_spacing(18)
+        self.flow.set_row_spacing(22)
+        self.flow.set_filter_func(self.matches)
+        self.items = []
+        for info in self.apps():
+            child = self.tile(info)
+            self.flow.add(child)
+            self.items.append((child, info))
+        self.empty = Gtk.Label(label="No apps match.")
+        self.empty.get_style_context().add_class("hc-launcher-empty")
+        self.empty.set_no_show_all(True)
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroller.set_margin_start(60)
+        scroller.set_margin_end(60)
+        scroller.add(self.flow)
+        box.pack_start(scroller, True, True, 0)
+        box.pack_start(self.empty, False, False, 0)
+        self.add(box)
+
+        self.set_opacity(0.0)
+        self.show_all()
+        self.get_window().move_resize(geo.x, geo.y, geo.width, geo.height)
+        self.present()
+        self.search.grab_focus()
+        self.fade(0.0, 1.0)
+
+    # ---- apps
+    @staticmethod
+    def apps():
+        seen, out = set(), []
+        for info in Gio.AppInfo.get_all():
+            if not info.should_show() or info.get_id() in HIDDEN:
+                continue
+            name = info.get_display_name() or info.get_name()
+            if name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            out.append(info)
+        return sorted(out, key=lambda i: (i.get_display_name() or i.get_name()).lower())
+
+    def tile(self, info):
+        b = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+        b.get_style_context().add_class("hc-launcher-app")
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        icon = info.get_icon() or Gio.ThemedIcon.new("application-x-executable")
+        img = Gtk.Image.new_from_gicon(icon, Gtk.IconSize.DIALOG)
+        img.set_pixel_size(ICON)
+        name = Gtk.Label(label=info.get_display_name() or info.get_name())
+        name.get_style_context().add_class("hc-launcher-name")
+        name.set_ellipsize(Pango.EllipsizeMode.END)
+        name.set_max_width_chars(14)
+        name.set_width_chars(14)
+        inner.pack_start(img, False, False, 0)
+        inner.pack_start(name, False, False, 0)
+        b.add(inner)
+        b.set_tooltip_text(info.get_description() or None)
+        b.connect("clicked", lambda *_: self.launch(info))
+        child = Gtk.FlowBoxChild()
+        child.add(b)
+        return child
+
+    def matches(self, child):
+        q = self.search.get_text().strip().lower()
+        if not q:
+            return True
+        info = next(i for c, i in self.items if c is child)
+        hay = " ".join(filter(None, [info.get_display_name(), info.get_name(), info.get_description() or "",
+                                     " ".join(info.get_keywords() if hasattr(info, "get_keywords") else []),
+                                     info.get_executable() or ""])).lower()
+        return all(word in hay for word in q.split())
+
+    def update_empty(self):
+        any_shown = any(self.matches(c) for c, _i in self.items)
+        self.empty.set_visible(not any_shown)
+
+    def open_first(self):
+        for child, info in self.items:
+            if self.matches(child):
+                self.launch(info)
+                return
+
+    def launch(self, info):
+        try:
+            info.launch([], Gdk.Display.get_default().get_app_launch_context())
+        except GLib.Error as e:
+            hc.alert(f"“{info.get_display_name()}” couldn't be opened.", e.message, icon="dialog-warning")
+        self.close_soon()
+
+    # ---- look and feel
+    def paint(self, _w, cr):
+        if self.bg is not None:
+            Gdk.cairo_set_source_pixbuf(cr, self.bg, 0, 0)
+            cr.paint()
+        else:
+            cr.set_source_rgb(0.15, 0.16, 0.2)
+            cr.paint()
+        cr.set_source_rgba(0, 0, 0, 0.28)
+        cr.paint()
+        return False
+
+    def fade(self, a, b, done=None):
+        start = time.monotonic()
+
+        def step():
+            t = min(1.0, (time.monotonic() - start) / FADE)
+            self.set_opacity(a + (b - a) * (1 - (1 - t) ** 2))
+            if t >= 1.0:
+                if done:
+                    done()
+                return False
+            return True
+        GLib.timeout_add(12, step)
+
+    def close_soon(self):
+        if self.closing:
+            return
+        self.closing = True
+        self.fade(self.get_opacity(), 0.0, self.app.quit)
+
+    def on_key(self, _w, event):
+        if event.keyval == Gdk.KEY_Escape:
+            if self.search.get_text():
+                self.search.set_text("")
+            else:
+                self.close_soon()
+            return True
+        if not self.search.has_focus() and event.string and event.string.isprintable():
+            self.search.grab_focus_without_selecting()
+        return False
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.Launcher")
+        self.window = None
+
+    def do_activate(self):
+        if self.window is not None:  # opened again (Apps icon, Super+A): close it, like a toggle
+            self.window.close_soon()
+            return
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        self.window = Launcher(self)
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

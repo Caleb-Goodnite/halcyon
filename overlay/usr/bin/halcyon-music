@@ -1,0 +1,1190 @@
+#!/usr/bin/python3
+"""Halcyon Music: a music library and player for the songs in your Music folder.
+
+Albums show as a grid of covers; click one and its tracks open right underneath, tinted
+from the cover. Artists and Songs views, a "now playing" display in the toolbar, and media
+keys (through MPRIS) round it out. Nothing is uploaded or tracked: the library is a small
+cache in ~/.cache/halcyon."""
+import hashlib
+import json
+import os
+import random
+import sys
+import threading
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import gi  # noqa: E402
+
+gi.require_version("Gst", "1.0")
+import hc  # noqa: E402
+import cairo  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gst, Gtk, Pango  # noqa: E402
+
+try:
+    import mutagen
+except ImportError:
+    mutagen = None
+
+AUDIO = (".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".mp4", ".aac", ".wav", ".wma", ".aiff", ".aif")
+COVER_NAMES = ("cover", "folder", "front", "album", "albumart")
+CACHE = os.path.join(GLib.get_user_cache_dir(), "halcyon")
+LIBRARY_CACHE = os.path.join(CACHE, "music-library.json")
+COVERS = os.path.join(CACHE, "music-covers")
+SETTINGS = os.path.join(hc.CONFIG, "music.json")
+TILE = 150
+
+
+def music_dir():
+    try:
+        with open(SETTINGS) as f:
+            d = json.load(f).get("folder")
+        if d and os.path.isdir(d):
+            return d
+    except (OSError, ValueError):
+        pass
+    return GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_MUSIC) or os.path.expanduser("~/Music")
+
+
+def save_settings(**kw):
+    data = {}
+    try:
+        with open(SETTINGS) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        pass
+    data.update(kw)
+    os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+    with open(SETTINGS, "w") as f:
+        json.dump(data, f)
+
+
+def fmt_time(sec):
+    sec = max(0, int(sec or 0))
+    return f"{sec // 3600}:{sec // 60 % 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+def first_int(v):
+    try:
+        return int(str(v).split("/")[0])
+    except (ValueError, TypeError):
+        return 0
+
+
+# ---------------------------------------------------------------- library
+
+def read_tags(path):
+    t = {"title": os.path.splitext(os.path.basename(path))[0], "artist": "", "albumartist": "", "album": "",
+         "track": 0, "disc": 0, "year": "", "genre": "", "length": 0.0}
+    if mutagen is None:
+        return t
+    try:
+        f = mutagen.File(path, easy=True)
+    except Exception:  # noqa: BLE001 - broken files shouldn't stop the scan
+        f = None
+    if f is None:
+        return t
+    tags = f.tags or {}
+
+    def g(k):
+        v = tags.get(k)
+        return str(v[0]).strip() if v else ""
+    t["title"] = g("title") or t["title"]
+    t["artist"] = g("artist")
+    t["albumartist"] = g("albumartist")
+    t["album"] = g("album")
+    t["track"] = first_int(g("tracknumber"))
+    t["disc"] = first_int(g("discnumber"))
+    t["year"] = g("date")[:4]
+    t["genre"] = g("genre")
+    t["length"] = float(getattr(f.info, "length", 0) or 0)
+    return t
+
+
+def embedded_cover(path):
+    if mutagen is None:
+        return None
+    try:
+        f = mutagen.File(path)
+    except Exception:  # noqa: BLE001
+        return None
+    if f is None:
+        return None
+    pics = getattr(f, "pictures", None)          # FLAC
+    if pics:
+        return pics[0].data
+    tags = f.tags
+    if tags is None:
+        return None
+    if hasattr(tags, "getall"):                  # ID3
+        for frame in tags.getall("APIC"):
+            return frame.data
+    if "covr" in tags:                           # MP4
+        return bytes(tags["covr"][0])
+    if "metadata_block_picture" in tags:         # Ogg / Opus
+        import base64
+        from mutagen.flac import Picture
+        try:
+            return Picture(base64.b64decode(tags["metadata_block_picture"][0])).data
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def folder_cover(folder):
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    images = [n for n in names if n.lower().endswith((".jpg", ".jpeg", ".png"))]
+    for want in COVER_NAMES:
+        for n in images:
+            if os.path.splitext(n)[0].lower() == want:
+                return os.path.join(folder, n)
+    return os.path.join(folder, images[0]) if len(images) == 1 else None
+
+
+class Album:
+    def __init__(self, key, title, artist):
+        self.key, self.title, self.artist = key, title, artist
+        self.tracks, self.year, self.cover, self.tint = [], "", None, None
+
+    def sort(self):
+        self.tracks.sort(key=lambda t: (t["disc"], t["track"], t["title"].lower()))
+        self.year = next((t["year"] for t in self.tracks if t["year"]), "")
+
+
+class Library:
+    """Scans the music folder in a thread; the cache makes later starts instant."""
+
+    def __init__(self):
+        self.tracks, self.albums, self.artists = [], [], {}
+        self.folder = music_dir()
+
+    def load_cache(self):
+        try:
+            with open(LIBRARY_CACHE) as f:
+                data = json.load(f)
+            if data.get("folder") == self.folder:
+                return data.get("files", {})
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def scan(self):
+        cached = self.load_cache()
+        files = {}
+        for root, dirs, names in os.walk(self.folder):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for n in names:
+                if not n.lower().endswith(AUDIO):
+                    continue
+                p = os.path.join(root, n)
+                try:
+                    mtime = os.path.getmtime(p)
+                except OSError:
+                    continue
+                c = cached.get(p)
+                files[p] = c if c and c.get("mtime") == mtime else dict(read_tags(p), mtime=mtime)
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            tmp = LIBRARY_CACHE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"folder": self.folder, "files": files}, f)
+            os.replace(tmp, LIBRARY_CACHE)
+        except OSError:
+            pass
+        self.build(files)
+
+    def build(self, files):
+        albums = {}
+        tracks = []
+        for path, t in files.items():
+            t = dict(t, path=path)
+            artist = t["albumartist"] or t["artist"] or "Unknown Artist"
+            title = t["album"] or "Unknown Album"
+            key = (artist.lower(), title.lower())
+            a = albums.get(key)
+            if a is None:
+                a = albums[key] = Album(key, title, artist)
+            a.tracks.append(t)
+            t["album_obj"] = a
+            tracks.append(t)
+        for a in albums.values():
+            a.sort()
+            a.cover = self.cover_for(a)
+        self.albums = sorted(albums.values(), key=lambda a: (a.artist.lower(), a.year, a.title.lower()))
+        self.tracks = sorted(tracks, key=lambda t: (t["title"].lower()))
+        self.artists = {}
+        for a in self.albums:
+            self.artists.setdefault(a.artist, []).append(a)
+
+    def cover_for(self, album):
+        name = hashlib.sha1(("\0".join(album.key)).encode()).hexdigest() + ".png"
+        out = os.path.join(COVERS, name)
+        if os.path.exists(out):
+            return out
+        data, src = None, None
+        for t in album.tracks[:3]:
+            data = embedded_cover(t["path"])
+            if data:
+                break
+        if not data:
+            src = folder_cover(os.path.dirname(album.tracks[0]["path"]))
+            if not src:
+                return None
+        try:
+            if data:
+                loader = GdkPixbuf.PixbufLoader()
+                loader.write(data)
+                loader.close()
+                pb = loader.get_pixbuf()
+            else:
+                pb = GdkPixbuf.Pixbuf.new_from_file(src)
+            s = 480 / max(pb.get_width(), pb.get_height())
+            if s < 1:
+                pb = pb.scale_simple(int(pb.get_width() * s), int(pb.get_height() * s), GdkPixbuf.InterpType.BILINEAR)
+            os.makedirs(COVERS, exist_ok=True)
+            pb.savev(out, "png", [], [])
+            return out
+        except GLib.Error:
+            return None
+
+
+# ---------------------------------------------------------------- artwork helpers
+
+_pix_cache = {}
+
+
+def placeholder(size, seed):
+    """An original stand-in cover: a soft gradient with a pair of eighth notes."""
+    rnd = random.Random(seed)
+    hue = rnd.random()
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+    cr = cairo.Context(surf)
+    import colorsys
+    c1 = colorsys.hls_to_rgb(hue, 0.86, 0.35)
+    c2 = colorsys.hls_to_rgb((hue + 0.08) % 1, 0.72, 0.30)
+    g = cairo.LinearGradient(0, 0, size, size)
+    g.add_color_stop_rgb(0, *c1)
+    g.add_color_stop_rgb(1, *c2)
+    cr.set_source(g)
+    cr.paint()
+    cr.set_source_rgba(1, 1, 1, 0.85)
+    s = size / 100
+    cr.set_line_width(4 * s)
+    cr.move_to(42 * s, 66 * s)
+    cr.line_to(42 * s, 30 * s)
+    cr.line_to(66 * s, 25 * s)
+    cr.line_to(66 * s, 60 * s)
+    cr.stroke()
+    for x, y in ((36 * s, 67 * s), (60 * s, 61 * s)):
+        cr.save()
+        cr.translate(x, y)
+        cr.scale(1.25, 1)
+        cr.arc(0, 0, 6 * s, 0, 6.2832)
+        cr.restore()
+        cr.fill()
+    return Gdk.pixbuf_get_from_surface(surf, 0, 0, size, size)
+
+
+def cover_pixbuf(album, size):
+    key = (album.key, size)
+    pb = _pix_cache.get(key)
+    if pb is None:
+        pb = None
+        if album.cover:
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(album.cover, size, size, True)
+            except GLib.Error:
+                pb = None
+        if pb is None:
+            pb = placeholder(size, album.title + album.artist)
+        _pix_cache[key] = pb
+    return pb
+
+
+def tint_for(album):
+    """Average colour of the cover, darkened so white text reads on it (like the album panel)."""
+    if album.tint is None:
+        pb = cover_pixbuf(album, 64).scale_simple(1, 1, GdkPixbuf.InterpType.BILINEAR)
+        px = pb.get_pixels()
+        r, g, b = px[0] / 255, px[1] / 255, px[2] / 255
+        lum = 0.3 * r + 0.59 * g + 0.11 * b
+        k = min(1.0, 0.30 / max(lum, 0.01))
+        album.tint = (r * k, g * k, b * k)
+    return album.tint
+
+
+# ---------------------------------------------------------------- player
+
+class Player:
+    def __init__(self, on_change):
+        self.on_change = on_change
+        self.bin = Gst.ElementFactory.make("playbin", "player")
+        fake = Gst.ElementFactory.make("fakesink", None)
+        if fake is not None:
+            self.bin.set_property("video-sink", fake)
+        bus = self.bin.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::eos", lambda *_: self.next(auto=True))
+        bus.connect("message::error", self.on_error)
+        self.queue, self.index, self.playing = [], -1, False
+        self.volume = 0.8
+        self.bin.set_property("volume", self.volume ** 3)
+
+    @property
+    def current(self):
+        return self.queue[self.index] if 0 <= self.index < len(self.queue) else None
+
+    def play_list(self, tracks, start=0, shuffle=False):
+        tracks = list(tracks)
+        if shuffle:
+            random.shuffle(tracks)
+            start = 0
+        self.queue, self.index = tracks, start
+        self.load()
+
+    def load(self):
+        t = self.current
+        self.bin.set_state(Gst.State.NULL)
+        if t is None:
+            self.playing = False
+        else:
+            self.bin.set_property("uri", Gio.File.new_for_path(t["path"]).get_uri())
+            self.bin.set_state(Gst.State.PLAYING)
+            self.playing = True
+        self.on_change()
+
+    def toggle(self):
+        if self.current is None:
+            return False
+        self.playing = not self.playing
+        self.bin.set_state(Gst.State.PLAYING if self.playing else Gst.State.PAUSED)
+        self.on_change()
+        return True
+
+    def pause(self):
+        if self.playing:
+            self.toggle()
+
+    def next(self, auto=False):
+        if self.index + 1 < len(self.queue):
+            self.index += 1
+            self.load()
+        elif auto:
+            self.index = -1
+            self.load()
+
+    def previous(self):
+        if self.position() > 3 or self.index <= 0:
+            self.seek(0)
+        else:
+            self.index -= 1
+            self.load()
+
+    def position(self):
+        ok, pos = self.bin.query_position(Gst.Format.TIME)
+        return pos / Gst.SECOND if ok else 0.0
+
+    def duration(self):
+        ok, dur = self.bin.query_duration(Gst.Format.TIME)
+        if ok and dur > 0:
+            return dur / Gst.SECOND
+        return self.current["length"] if self.current else 0.0
+
+    def seek(self, sec):
+        self.bin.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, int(sec * Gst.SECOND))
+
+    def set_volume(self, v):
+        self.volume = max(0.0, min(1.0, v))
+        self.bin.set_property("volume", self.volume ** 3)   # perceptual curve
+
+    def on_error(self, _bus, msg):
+        err, _dbg = msg.parse_error()
+        print("halcyon-music:", err.message, file=sys.stderr)
+        self.next(auto=True)
+
+
+# ---------------------------------------------------------------- MPRIS (media keys, sound menu)
+
+MPRIS_XML = """<node>
+ <interface name="org.mpris.MediaPlayer2">
+  <method name="Raise"/><method name="Quit"/>
+  <property name="CanQuit" type="b" access="read"/><property name="CanRaise" type="b" access="read"/>
+  <property name="HasTrackList" type="b" access="read"/><property name="Identity" type="s" access="read"/>
+  <property name="DesktopEntry" type="s" access="read"/>
+  <property name="SupportedUriSchemes" type="as" access="read"/>
+  <property name="SupportedMimeTypes" type="as" access="read"/>
+ </interface>
+ <interface name="org.mpris.MediaPlayer2.Player">
+  <method name="Next"/><method name="Previous"/><method name="Pause"/><method name="PlayPause"/>
+  <method name="Stop"/><method name="Play"/>
+  <method name="Seek"><arg direction="in" name="Offset" type="x"/></method>
+  <method name="SetPosition"><arg direction="in" name="TrackId" type="o"/><arg direction="in" name="Position" type="x"/></method>
+  <method name="OpenUri"><arg direction="in" name="Uri" type="s"/></method>
+  <property name="PlaybackStatus" type="s" access="read"/>
+  <property name="Rate" type="d" access="read"/><property name="Metadata" type="a{sv}" access="read"/>
+  <property name="Volume" type="d" access="readwrite"/><property name="Position" type="x" access="read"/>
+  <property name="MinimumRate" type="d" access="read"/><property name="MaximumRate" type="d" access="read"/>
+  <property name="CanGoNext" type="b" access="read"/><property name="CanGoPrevious" type="b" access="read"/>
+  <property name="CanPlay" type="b" access="read"/><property name="CanPause" type="b" access="read"/>
+  <property name="CanSeek" type="b" access="read"/><property name="CanControl" type="b" access="read"/>
+ </interface>
+</node>"""
+
+
+class Mpris:
+    def __init__(self, app):
+        self.app, self.conn = app, None
+        self.node = Gio.DBusNodeInfo.new_for_xml(MPRIS_XML)
+        Gio.bus_own_name(Gio.BusType.SESSION, "org.mpris.MediaPlayer2.halcyon_music",
+                         Gio.BusNameOwnerFlags.NONE, self.on_bus, None, None)
+
+    def on_bus(self, conn, _name):
+        self.conn = conn
+        for iface in self.node.interfaces:
+            conn.register_object("/org/mpris/MediaPlayer2", iface, self.on_call, self.on_get, self.on_set)
+
+    def player_props(self):
+        p = self.app.player
+        t = p.current
+        meta = {"mpris:trackid": GLib.Variant("o", "/org/halcyon/music/track/%d" % max(p.index, 0))}
+        if t:
+            meta.update({
+                "xesam:title": GLib.Variant("s", t["title"]),
+                "xesam:artist": GLib.Variant("as", [t["artist"] or t["album_obj"].artist]),
+                "xesam:album": GLib.Variant("s", t["album_obj"].title),
+                "mpris:length": GLib.Variant("x", int(p.duration() * 1e6)),
+                "xesam:url": GLib.Variant("s", Gio.File.new_for_path(t["path"]).get_uri()),
+            })
+            if t["album_obj"].cover:
+                meta["mpris:artUrl"] = GLib.Variant("s", Gio.File.new_for_path(t["album_obj"].cover).get_uri())
+        status = "Stopped" if t is None else ("Playing" if p.playing else "Paused")
+        return {
+            "PlaybackStatus": GLib.Variant("s", status), "Rate": GLib.Variant("d", 1.0),
+            "Metadata": GLib.Variant("a{sv}", meta), "Volume": GLib.Variant("d", p.volume),
+            "Position": GLib.Variant("x", int(p.position() * 1e6)),
+            "MinimumRate": GLib.Variant("d", 1.0), "MaximumRate": GLib.Variant("d", 1.0),
+            "CanGoNext": GLib.Variant("b", True), "CanGoPrevious": GLib.Variant("b", True),
+            "CanPlay": GLib.Variant("b", True), "CanPause": GLib.Variant("b", True),
+            "CanSeek": GLib.Variant("b", True), "CanControl": GLib.Variant("b", True),
+        }
+
+    def root_props(self):
+        return {
+            "CanQuit": GLib.Variant("b", True), "CanRaise": GLib.Variant("b", True),
+            "HasTrackList": GLib.Variant("b", False), "Identity": GLib.Variant("s", "Music"),
+            "DesktopEntry": GLib.Variant("s", "halcyon-music"),
+            "SupportedUriSchemes": GLib.Variant("as", ["file"]),
+            "SupportedMimeTypes": GLib.Variant("as", ["audio/mpeg", "audio/flac", "audio/ogg", "audio/mp4"]),
+        }
+
+    def on_get(self, _c, _s, _p, iface, prop):
+        props = self.player_props() if iface.endswith("Player") else self.root_props()
+        return props.get(prop)
+
+    def on_set(self, _c, _s, _p, _iface, prop, value):
+        if prop == "Volume":
+            self.app.window.set_volume(value.unpack())
+        return True
+
+    def on_call(self, _c, _s, _p, _iface, method, params, inv):
+        p, w = self.app.player, self.app.window
+        if method == "Raise":
+            w.present()
+        elif method == "Quit":
+            self.app.quit()
+        elif method in ("PlayPause", "Play"):
+            if p.current is None or method == "PlayPause" or not p.playing:
+                w.play_pause()
+        elif method in ("Pause", "Stop"):
+            p.pause()
+        elif method == "Next":
+            p.next()
+        elif method == "Previous":
+            p.previous()
+        elif method == "Seek":
+            p.seek(p.position() + params.unpack()[0] / 1e6)
+        elif method == "SetPosition":
+            p.seek(params.unpack()[1] / 1e6)
+        inv.return_value(None)
+
+    def changed(self):
+        if self.conn is None:
+            return
+        props = self.player_props()
+        changed = {k: props[k] for k in ("PlaybackStatus", "Metadata", "Volume")}
+        self.conn.emit_signal(None, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties",
+                              "PropertiesChanged",
+                              GLib.Variant("(sa{sv}as)", ("org.mpris.MediaPlayer2.Player", changed, [])))
+
+
+# ---------------------------------------------------------------- widgets
+
+class NowPlaying(Gtk.EventBox):
+    """The rounded display in the middle of the toolbar: song, artist, a thin seek bar."""
+
+    def __init__(self, player):
+        super().__init__()
+        self.player = player
+        hc.add_class(self, "hc-lcd")
+        self.set_size_request(400, 42)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=180)
+        idle = Gtk.Image.new_from_icon_name("halcyon-music-note-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        hc.add_class(idle, "hc-lcd-idle")
+        self.stack.add_named(idle, "idle")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.title = hc.label("", "hc-lcd-title", xalign=0.5)
+        self.sub = hc.label("", "hc-lcd-sub", xalign=0.5)
+        for lbl in (self.title, self.sub):
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_max_width_chars(48)
+        row = Gtk.Box(spacing=6)
+        self.elapsed = hc.label("0:00", "hc-lcd-time", xalign=1.0)
+        self.remaining = hc.label("-0:00", "hc-lcd-time", xalign=0.0)
+        self.elapsed.set_width_chars(5)
+        self.remaining.set_width_chars(6)
+        self.bar = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 0.001)
+        self.bar.set_draw_value(False)
+        hc.add_class(self.bar, "hc-lcd-bar")
+        self.bar.connect("change-value", self.on_seek)
+        row.pack_start(self.elapsed, False, False, 0)
+        row.pack_start(self.bar, True, True, 0)
+        row.pack_start(self.remaining, False, False, 0)
+        box.pack_start(self.title, False, False, 0)
+        box.pack_start(self.sub, False, False, 0)
+        box.pack_start(row, False, False, 0)
+        self.stack.add_named(box, "song")
+        self.add(self.stack)
+        self.timer = 0
+
+    def update(self):
+        t = self.player.current
+        if t is None:
+            self.stack.set_visible_child_name("idle")
+            self.set_ticking(False)
+            return
+        self.stack.set_visible_child_name("song")
+        self.title.set_text(t["title"])
+        a = t["album_obj"]
+        self.sub.set_text(" — ".join(x for x in (t["artist"] or a.artist, a.title) if x))
+        self.tick()
+        self.set_ticking(self.player.playing)
+
+    def set_ticking(self, on):
+        if on and not self.timer:
+            self.timer = GLib.timeout_add(500, self.tick)
+        elif not on and self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+
+    def tick(self):
+        if self.player.current is None:
+            self.timer = 0
+            return False
+        pos, dur = self.player.position(), self.player.duration()
+        self.elapsed.set_text(fmt_time(pos))
+        self.remaining.set_text("-" + fmt_time(dur - pos))
+        self.bar.set_value(pos / dur if dur else 0)
+        return True
+
+    def on_seek(self, _s, _scroll, value):
+        dur = self.player.duration()
+        if dur:
+            self.player.seek(max(0.0, min(1.0, value)) * dur)
+        return False
+
+
+class AlbumTile(Gtk.EventBox):
+    def __init__(self, album, on_click):
+        super().__init__()
+        self.album = album
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        img = Gtk.Image.new_from_pixbuf(cover_pixbuf(album, TILE))
+        img.set_size_request(TILE, TILE)
+        img.set_valign(Gtk.Align.END)
+        hc.add_class(img, "hc-album-cover")
+        box.pack_start(img, False, False, 0)
+        for text, css in ((album.title, "hc-album-title"), (album.artist, "hc-album-artist")):
+            lbl = hc.label(text, css, xalign=0.5)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_max_width_chars(1)
+            lbl.set_size_request(TILE, -1)
+            box.pack_start(lbl, False, False, 0)
+        self.add(box)
+        self.set_tooltip_text(f"{album.title}\n{album.artist}")
+        self.connect("button-release-event", lambda *_: on_click(self))
+
+
+class TrackRow(Gtk.EventBox):
+    def __init__(self, number, track, on_play, css="hc-track"):
+        super().__init__()
+        self.track = track
+        hc.add_class(self, css)
+        box = Gtk.Box(spacing=8)
+        self.num = hc.label(str(number) if number else "", "hc-track-num", xalign=1.0)
+        self.num.set_width_chars(3)
+        title = hc.label(track["title"], "hc-track-title")
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        box.pack_start(self.num, False, False, 0)
+        box.pack_start(title, True, True, 0)
+        box.pack_end(hc.label(fmt_time(track["length"]), "hc-track-time", xalign=1.0), False, False, 0)
+        self.add(box)
+        self.connect("button-press-event", self.on_press)
+        self.on_play = on_play
+
+    def on_press(self, _w, ev):
+        if ev.type == Gdk.EventType._2BUTTON_PRESS:
+            self.on_play(self.track)
+        return False
+
+
+class AlbumPanel(Gtk.Box):
+    """The open album: cover-tinted band with the track list in two columns and a big cover."""
+
+    def __init__(self, window, album, arrow_x):
+        super().__init__(spacing=24)
+        self.album, self.arrow_x, self.window = album, arrow_x, window
+        hc.add_class(self, "hc-album-panel")
+        self.set_app_paintable(True)
+        self.connect("draw", self.on_draw)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        head = Gtk.Box(spacing=10)
+        title = hc.label(album.title, "hc-panel-title")
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        head.pack_start(title, False, True, 0)
+        for icon, tip, shuffle in (("media-playback-start-symbolic", "Play", False),
+                                   ("media-playlist-shuffle-symbolic", "Shuffle", True)):
+            b = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.MENU)
+            b.set_relief(Gtk.ReliefStyle.NONE)
+            b.set_tooltip_text(tip)
+            hc.add_class(b, "hc-panel-button")
+            b.connect("clicked", lambda _b, s=shuffle: window.play_tracks(album.tracks, 0, s))
+            head.pack_start(b, False, False, 0)
+        left.pack_start(head, False, False, 0)
+        left.pack_start(hc.label(" • ".join(x for x in (album.artist, album.year) if x), "hc-panel-sub"), False, False, 0)
+        sep = Gtk.Separator()
+        hc.add_class(sep, "hc-panel-sep")
+        left.pack_start(sep, False, False, 8)
+        cols = Gtk.Box(spacing=28, homogeneous=True)
+        n = len(album.tracks)
+        half = (n + 1) // 2 if n > 8 else n
+        for chunk in (album.tracks[:half], album.tracks[half:]):
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            for t in chunk:
+                i = album.tracks.index(t)
+                row = TrackRow(t["track"] or i + 1, t, lambda tr: window.play_tracks(album.tracks, album.tracks.index(tr)),
+                               "hc-panel-track")
+                window.track_rows.append(row)
+                col.pack_start(row, False, False, 0)
+            cols.pack_start(col, True, True, 0)
+        left.pack_start(cols, False, False, 0)
+        self.pack_start(left, True, True, 0)
+        art = Gtk.Image.new_from_pixbuf(cover_pixbuf(album, 220))
+        art.set_valign(Gtk.Align.START)
+        hc.add_class(art, "hc-album-cover")
+        self.pack_end(art, False, False, 0)
+
+    def on_draw(self, w, cr):
+        a = self.get_allocation()
+        r, g, b = tint_for(self.album)
+        grad = cairo.RadialGradient(a.width * 0.45, a.height * 0.3, 10, a.width * 0.45, a.height * 0.3, a.width * 0.7)
+        grad.add_color_stop_rgb(0, min(1, r * 1.35), min(1, g * 1.35), min(1, b * 1.35))
+        grad.add_color_stop_rgb(1, r * 0.55, g * 0.55, b * 0.55)
+        cr.set_source(grad)
+        cr.rectangle(0, 8, a.width, a.height - 8)
+        cr.fill()
+        # the little pointer up to the album that was clicked
+        cr.move_to(self.arrow_x - 9, 8.5)
+        cr.line_to(self.arrow_x, 0)
+        cr.line_to(self.arrow_x + 9, 8.5)
+        cr.close_path()
+        cr.fill()
+        return False
+
+
+class AlbumsView(Gtk.ScrolledWindow):
+    def __init__(self, window):
+        super().__init__(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.window = window
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        hc.add_class(self.box, "hc-albums")
+        self.add(self.box)
+        self.albums, self.cols, self.open = [], 0, None
+        self.connect("size-allocate", self.on_size)
+
+    def set_albums(self, albums):
+        self.albums = albums
+        if self.open not in albums:
+            self.open = None
+        self.cols = 0
+        self.relayout()
+
+    def on_size(self, _w, alloc):
+        cols = max(1, (alloc.width - 24) // (TILE + 26))
+        if cols != self.cols:
+            self.cols = cols
+            GLib.idle_add(self.relayout)
+
+    def relayout(self):
+        if self.cols == 0:
+            self.cols = max(1, (self.get_allocated_width() - 24) // (TILE + 26))
+        for c in self.box.get_children():
+            self.box.remove(c)
+        self.window.track_rows = [r for r in self.window.track_rows if r.get_toplevel() is self.window]
+        for i in range(0, len(self.albums), self.cols):
+            row = Gtk.Box(spacing=26, homogeneous=False)
+            hc.add_class(row, "hc-album-row")
+            chunk = self.albums[i:i + self.cols]
+            for a in chunk:
+                row.pack_start(AlbumTile(a, self.clicked), False, False, 0)
+            self.box.pack_start(row, False, False, 0)
+            if self.open in chunk:
+                x = 18 + chunk.index(self.open) * (TILE + 26) + TILE // 2
+                self.box.pack_start(AlbumPanel(self.window, self.open, x), False, False, 0)
+        self.box.show_all()
+        self.window.mark_playing()
+        return False
+
+    def clicked(self, tile):
+        self.open = None if self.open is tile.album else tile.album
+        self.relayout()
+
+
+class ArtistsView(Gtk.Paned):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL)
+        self.window = window
+        self.list = Gtk.ListBox()
+        hc.add_class(self.list, "hc-artist-list")
+        self.list.connect("row-selected", self.on_select)
+        side = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        side.set_size_request(200, -1)
+        side.add(self.list)
+        hc.add_class(side, "sidebar")
+        self.pack1(side, False, False)
+        self.detail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        hc.add_class(self.detail, "hc-artist-detail")
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.add(self.detail)
+        self.pack2(scroll, True, False)
+        self.artists = {}
+
+    def set_artists(self, artists):
+        keep = self.selected()
+        self.artists = artists
+        for r in self.list.get_children():
+            self.list.remove(r)
+        for name in sorted(artists, key=str.lower):
+            row = Gtk.ListBoxRow()
+            row.name = name
+            lbl = hc.label(name)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            row.add(lbl)
+            self.list.add(row)
+        self.list.show_all()
+        rows = self.list.get_children()
+        pick = next((r for r in rows if r.name == keep), rows[0] if rows else None)
+        if pick:
+            self.list.select_row(pick)
+        else:
+            self.show_artist(None)
+
+    def selected(self):
+        r = self.list.get_selected_row()
+        return r.name if r else None
+
+    def on_select(self, _l, row):
+        self.show_artist(row.name if row else None)
+
+    def show_artist(self, name):
+        for c in self.detail.get_children():
+            self.detail.remove(c)
+        if name is None:
+            return
+        self.detail.pack_start(hc.label(name, "hc-artist-name"), False, False, 0)
+        for a in self.artists.get(name, []):
+            row = Gtk.Box(spacing=18)
+            img = Gtk.Image.new_from_pixbuf(cover_pixbuf(a, 120))
+            img.set_valign(Gtk.Align.START)
+            hc.add_class(img, "hc-album-cover")
+            row.pack_start(img, False, False, 0)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            col.pack_start(hc.label(a.title, "hc-artist-album"), False, False, 0)
+            col.pack_start(hc.label(a.year or " ", "hc-panel-sub-plain"), False, False, 4)
+            for i, t in enumerate(a.tracks):
+                tr = TrackRow(t["track"] or i + 1, t, lambda tr, al=a: self.window.play_tracks(al.tracks, al.tracks.index(tr)))
+                self.window.track_rows.append(tr)
+                col.pack_start(tr, False, False, 0)
+            row.pack_start(col, True, True, 0)
+            self.detail.pack_start(row, False, False, 0)
+        self.detail.show_all()
+        self.window.mark_playing()
+
+
+class SongsView(Gtk.ScrolledWindow):
+    COLS = (("Name", 2, 260), ("Time", 3, 60), ("Artist", 4, 170), ("Album", 5, 190), ("Genre", 6, 110))
+
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        # icon, track index, name, time, artist, album, genre, length (for sorting)
+        self.store = Gtk.ListStore(str, int, str, str, str, str, str, float)
+        self.view = Gtk.TreeView(model=self.store)
+        self.view.set_enable_search(False)
+        hc.add_class(self.view, "hc-songs")
+        icon = Gtk.TreeViewColumn("", Gtk.CellRendererPixbuf(), icon_name=0)
+        icon.set_fixed_width(26)
+        self.view.append_column(icon)
+        for title, col, width in self.COLS:
+            cell = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
+            if title == "Time":
+                cell.set_property("xalign", 1.0)
+            c = Gtk.TreeViewColumn(title, cell, text=col)
+            c.set_resizable(True)
+            c.set_fixed_width(width)
+            c.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
+            c.set_sort_column_id(7 if title == "Time" else col)
+            if title == "Name":
+                c.set_expand(True)
+            self.view.append_column(c)
+        self.view.connect("row-activated", self.on_activate)
+        self.add(self.view)
+        self.tracks = []
+
+    def set_tracks(self, tracks):
+        self.tracks = tracks
+        self.store.clear()
+        for i, t in enumerate(tracks):
+            a = t["album_obj"]
+            self.store.append(["", i, t["title"], fmt_time(t["length"]), t["artist"] or a.artist, a.title,
+                               t["genre"], t["length"]])
+        self.mark_playing()
+
+    def on_activate(self, view, path, _col):
+        model = view.get_model()
+        order = [self.tracks[row[1]] for row in model]
+        self.window.play_tracks(order, path.get_indices()[0])
+
+    def mark_playing(self):
+        cur = self.window.player.current
+        for row in self.store:
+            t = self.tracks[row[1]]
+            row[0] = ("audio-volume-high-symbolic" if self.window.player.playing else "media-playback-pause-symbolic") \
+                if cur is t else ""
+
+
+class MusicWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Music")
+        self.app = app
+        self.set_icon_name("halcyon-music")
+        self.set_default_size(1000, 640)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.player = app.player
+        self.library = Library()
+        self.track_rows = []
+        self.query = ""
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(root)
+        # One bar across the top, like iTunes: traffic lights, transport, volume, the display, search.
+        bar = hc.add_class(hc.titlebar(self), "hc-music-bar")
+        transport = Gtk.Box(spacing=2)
+        for icon, cb, big in (("media-skip-backward-symbolic", lambda *_: self.player.previous(), False),
+                              ("media-playback-start-symbolic", lambda *_: self.play_pause(), True),
+                              ("media-skip-forward-symbolic", lambda *_: self.player.next(), False)):
+            b = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.LARGE_TOOLBAR if big else Gtk.IconSize.MENU)
+            b.set_relief(Gtk.ReliefStyle.NONE)
+            b.set_valign(Gtk.Align.CENTER)
+            hc.add_class(b, "hc-transport")
+            b.connect("clicked", cb)
+            transport.pack_start(b, False, False, 0)
+            if big:
+                self.play_button = b
+        bar.pack_start(transport)
+        self.volume = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 0.01)
+        self.volume.set_draw_value(False)
+        self.volume.set_size_request(90, -1)
+        self.volume.set_valign(Gtk.Align.CENTER)
+        self.volume.set_value(self.player.volume)
+        self.volume.connect("value-changed", lambda s: (self.player.set_volume(s.get_value()), app.mpris.changed()))
+        hc.add_class(self.volume, "hc-volume")
+        bar.pack_start(self.volume)
+        self.now = NowPlaying(self.player)
+        bar.set_custom_title(self.now)
+        self.search = Gtk.SearchEntry(placeholder_text="Search")
+        self.search.set_width_chars(16)
+        self.search.set_valign(Gtk.Align.CENTER)
+        self.search.connect("search-changed", lambda e: self.filter(e.get_text()))
+        bar.pack_end(self.search)
+
+        tabs = hc.add_class(Gtk.Box(), "hc-music-tabs")
+        switch = Gtk.StackSwitcher(homogeneous=False, spacing=2)
+        hc.add_class(switch, "hc-music-switch")
+        tabs.set_center_widget(switch)
+        self.count = hc.label("", "hc-caption", xalign=1.0)
+        tabs.pack_end(self.count, False, False, 10)
+        root.pack_start(tabs, False, False, 0)
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120)
+        self.albums = AlbumsView(self)
+        self.artists = ArtistsView(self)
+        self.songs = SongsView(self)
+        self.stack.add_titled(self.albums, "albums", "Albums")
+        self.stack.add_titled(self.artists, "artists", "Artists")
+        self.stack.add_titled(self.songs, "songs", "Songs")
+        self.empty = self.build_empty()
+        self.stack.add_named(self.empty, "empty")
+        switch.set_stack(self.stack)
+        root.pack_start(self.stack, True, True, 0)
+
+        self.connect("key-press-event", self.on_key)
+        self.show_all()
+        cached = self.library.load_cache()
+        if cached:
+            self.library.build(cached)
+            self.refresh()
+        else:
+            self.stack.set_visible_child_name("empty")
+            self.empty_label.set_text("Looking for music…")
+        threading.Thread(target=self.scan, daemon=True).start()
+
+    def build_empty(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, valign=Gtk.Align.CENTER,
+                      halign=Gtk.Align.CENTER)
+        icon = Gtk.Image.new_from_icon_name("halcyon-music", Gtk.IconSize.DIALOG)
+        icon.set_pixel_size(96)
+        box.pack_start(icon, False, False, 0)
+        self.empty_label = hc.label("Your music library is empty", "hc-empty-title", xalign=0.5)
+        box.pack_start(self.empty_label, False, False, 0)
+        box.pack_start(hc.label(f"Songs in {self.library.folder.replace(os.path.expanduser('~'), '~')} show up here.",
+                                "hc-caption", xalign=0.5), False, False, 0)
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+        for text, cb in (("Open Music Folder", self.open_folder), ("Choose Folder…", self.choose_folder)):
+            b = Gtk.Button(label=text)
+            b.connect("clicked", lambda *_, c=cb: c())
+            buttons.pack_start(b, False, False, 0)
+        box.pack_start(buttons, False, False, 10)
+        return box
+
+    # ---- library
+    def scan(self):
+        self.library.scan()
+        GLib.idle_add(self.refresh)
+
+    def rescan(self):
+        self.library = Library()
+        _pix_cache.clear()
+        threading.Thread(target=self.scan, daemon=True).start()
+
+    def refresh(self):
+        if not self.library.tracks:
+            self.empty_label.set_text("Your music library is empty")
+            self.stack.set_visible_child_name("empty")
+            self.count.set_text("")
+            return False
+        if self.stack.get_visible_child_name() == "empty":
+            self.stack.set_visible_child_name(self.app.view)
+        self.filter(self.query)
+        return False
+
+    def filter(self, query):
+        self.query = q = query.strip().lower()
+        lib = self.library
+        if q:
+            def hit(t):
+                return q in t["title"].lower() or q in (t["artist"] or "").lower() or \
+                    q in t["album_obj"].title.lower() or q in t["album_obj"].artist.lower()
+            tracks = [t for t in lib.tracks if hit(t)]
+            albums = [a for a in lib.albums if any(hit(t) for t in a.tracks)]
+        else:
+            tracks, albums = lib.tracks, lib.albums
+        artists = {}
+        for a in albums:
+            artists.setdefault(a.artist, []).append(a)
+        self.track_rows = []
+        self.albums.set_albums(albums)
+        self.artists.set_artists(artists)
+        self.songs.set_tracks(tracks)
+        n = len(tracks)
+        mins = int(sum(t["length"] for t in tracks) // 60)
+        self.count.set_text(f"{n} song{'s' if n != 1 else ''}, {mins // 60} hr {mins % 60} min" if mins >= 60
+                            else f"{n} song{'s' if n != 1 else ''}, {mins} min")
+
+    def open_folder(self):
+        os.makedirs(self.library.folder, exist_ok=True)
+        hc.spawn("xdg-open", self.library.folder)
+
+    def choose_folder(self):
+        dlg = Gtk.FileChooserDialog(title="Choose Music Folder", transient_for=self,
+                                    action=Gtk.FileChooserAction.SELECT_FOLDER)
+        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Choose", Gtk.ResponseType.OK)
+        dlg.set_current_folder(self.library.folder)
+        if dlg.run() == Gtk.ResponseType.OK:
+            save_settings(folder=dlg.get_filename())
+            self.rescan()
+        dlg.destroy()
+
+    # ---- playback
+    def play_tracks(self, tracks, start=0, shuffle=False):
+        self.player.play_list(tracks, start, shuffle)
+
+    def play_pause(self):
+        if not self.player.toggle():
+            visible = self.songs.tracks or self.library.tracks
+            if visible:
+                self.player.play_list(visible, 0)
+
+    def set_volume(self, v):
+        self.volume.set_value(v)
+
+    def player_changed(self):
+        self.now.update()
+        icon = "media-playback-pause-symbolic" if self.player.playing else "media-playback-start-symbolic"
+        self.play_button.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.LARGE_TOOLBAR))
+        t = self.player.current
+        self.set_title(f"{t['title']} — Music" if t else "Music")
+        self.mark_playing()
+
+    def mark_playing(self):
+        cur = self.player.current
+        for r in self.track_rows:
+            playing = r.track is cur
+            ctx = r.get_style_context()
+            (ctx.add_class if playing else ctx.remove_class)("hc-playing")
+        self.songs.mark_playing()
+
+    def on_key(self, _w, ev):
+        if self.search.has_focus():
+            if ev.keyval == Gdk.KEY_Escape:
+                self.search.set_text("")
+                self.stack.grab_focus()
+                return True
+            return False
+        ctrl = ev.state & Gdk.ModifierType.CONTROL_MASK
+        if ev.keyval == Gdk.KEY_space:
+            self.play_pause()
+            return True
+        if ctrl and ev.keyval == Gdk.KEY_Right:
+            self.player.next()
+            return True
+        if ctrl and ev.keyval == Gdk.KEY_Left:
+            self.player.previous()
+            return True
+        if ctrl and ev.keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.search.grab_focus()
+            return True
+        return False
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.Music", flags=Gio.ApplicationFlags.HANDLES_OPEN)
+        self.window = None
+        self.view = "albums"
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        Gst.init(None)
+        self.player = Player(self.changed)
+        self.mpris = Mpris(self)
+        actions = {
+            "add-folder": lambda *_: self.window.choose_folder(),
+            "show-folder": lambda *_: self.window.open_folder(),
+            "rescan": lambda *_: self.window.rescan(),
+            "play": lambda *_: self.window.play_pause(),
+            "next": lambda *_: self.player.next(),
+            "previous": lambda *_: self.player.previous(),
+            "volume-up": lambda *_: self.window.set_volume(self.player.volume + 0.1),
+            "volume-down": lambda *_: self.window.set_volume(self.player.volume - 0.1),
+            "about": lambda *_: self.about(),
+            "quit": lambda *_: self.quit(),
+        }
+        for name, cb in actions.items():
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", cb)
+            self.add_action(a)
+        view = Gio.SimpleAction.new_stateful("view", GLib.VariantType.new("s"), GLib.Variant("s", "albums"))
+        view.connect("activate", self.on_view)
+        self.add_action(view)
+        for accel, action in (("<Control>q", "app.quit"), ("<Control>o", "app.add-folder"),
+                              ("<Control>Up", "app.volume-up"), ("<Control>Down", "app.volume-down"),
+                              ("<Control>1", "app.view::albums"), ("<Control>2", "app.view::artists"),
+                              ("<Control>3", "app.view::songs")):
+            self.set_accels_for_action(action, [accel])
+        # The app's own menu sits under its bold name in the menu bar; the rest follow it.
+        music = Gio.Menu()
+        music.append("About Music", "app.about")
+        quit_section = Gio.Menu()
+        quit_section.append("Quit Music", "app.quit")
+        music.append_section(None, quit_section)
+        self.set_app_menu(music)
+        menubar = Gio.Menu()
+        file = Gio.Menu()
+        file.append("Choose Music Folder…", "app.add-folder")
+        file.append("Show Music Folder", "app.show-folder")
+        file.append("Update Library", "app.rescan")
+        view_menu = Gio.Menu()
+        for label, target in (("Albums", "albums"), ("Artists", "artists"), ("Songs", "songs")):
+            view_menu.append(label, f"app.view::{target}")
+        controls = Gio.Menu()
+        controls.append("Play / Pause", "app.play")
+        controls.append("Next", "app.next")
+        controls.append("Previous", "app.previous")
+        vol = Gio.Menu()
+        vol.append("Increase Volume", "app.volume-up")
+        vol.append("Decrease Volume", "app.volume-down")
+        controls.append_section(None, vol)
+        for label, sub in (("File", file), ("View", view_menu), ("Controls", controls)):
+            menubar.append_submenu(label, sub)
+        self.set_menubar(menubar)
+
+    def on_view(self, action, value):
+        action.set_state(value)
+        self.view = value.unpack()
+        if self.window and self.window.stack.get_visible_child_name() != "empty":
+            self.window.stack.set_visible_child_name(self.view)
+
+    def changed(self):
+        if self.window:
+            self.window.player_changed()
+        self.mpris.changed()
+
+    def about(self):
+        dlg = Gtk.AboutDialog(transient_for=self.window, modal=True, program_name="Music",
+                              logo_icon_name="halcyon-music", comments="Your music, on your computer.",
+                              license_type=Gtk.License.GPL_3_0, website="https://github.com/Caleb-Goodnite/halcyon")
+        dlg.run()
+        dlg.destroy()
+
+    def do_activate(self):
+        if self.window is None:
+            self.window = MusicWindow(self)
+            self.window.stack.connect("notify::visible-child-name", self.on_stack_switch)
+        self.window.present()
+
+    def on_stack_switch(self, stack, _p):
+        name = stack.get_visible_child_name()
+        if name in ("albums", "artists", "songs"):
+            self.view = name
+
+    def do_open(self, files, _n, _hint):
+        self.do_activate()
+        tracks = []
+        for f in files:
+            p = f.get_path()
+            if p and p.lower().endswith(AUDIO):
+                t = dict(read_tags(p), path=p)
+                folder = os.path.dirname(p)
+                a = Album(("", folder), t["album"] or os.path.basename(folder), t["albumartist"] or t["artist"])
+                a.tracks = [t]
+                t["album_obj"] = a
+                tracks.append(t)
+        if tracks:
+            self.player.play_list(tracks)
+
+
+if __name__ == "__main__":
+    sys.exit(hc.main(lambda: App().run(sys.argv), "halcyon-music"))

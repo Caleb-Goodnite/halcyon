@@ -1,0 +1,16 @@
+[Unit]
+Description=Halcyon: notice an improper shut down
+DefaultDependencies=no
+RequiresMountsFor=/var/lib
+After=local-fs.target
+Before=display-manager.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/halcyon/shutdown-check start
+ExecStop=/usr/lib/halcyon/shutdown-check stop
+
+[Install]
+WantedBy=multi-user.target
