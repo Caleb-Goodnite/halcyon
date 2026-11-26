@@ -1,0 +1,140 @@
+/* Halcyon GTK 3 styling, layered on top of Adwaita.
+ * Colours come from gtk.css (light) or Halcyon-Dark/gtk-3.0/gtk.css (dark).
+ * Look: classic flat-but-detailed desktop — soft gradients, thin borders, 4-5px corners. */
+
+* { -gtk-outline-radius: 4px; outline-color: alpha(@hc_accent, 0.6); }
+
+window, .background, dialog { background-color: @hc_bg; color: @hc_fg; }
+.view, textview text, iconview, treeview.view, list, .content-view { background-color: @hc_view; color: @hc_fg; }
+label.dim-label, .dim-label { color: @hc_dim; }
+
+/* Selection */
+*:selected, selection, .view:selected, treeview.view:selected, iconview:selected,
+flowboxchild:selected, row:selected, entry selection, textview text selection,
+.view:selected:focus, treeview.view:selected:focus {
+  background-color: @hc_accent; color: #ffffff;
+}
+row:selected label, row:selected image { color: #ffffff; }
+
+/* Buttons */
+button {
+  border-radius: 4px; padding: 2px 10px; min-height: 20px;
+  border: 1px solid @hc_border; border-bottom-color: @hc_border_strong;
+  background-image: linear-gradient(to bottom, @hc_button_top, @hc_button_bottom);
+  box-shadow: 0 1px alpha(black, 0.04); color: @hc_fg; text-shadow: none; -gtk-icon-shadow: none;
+}
+button:hover { background-image: linear-gradient(to bottom, shade(@hc_button_top, 1.02), shade(@hc_button_bottom, 1.02)); }
+button:active, button:checked { background-image: none; background-color: @hc_button_pressed; box-shadow: inset 0 1px alpha(black, 0.06); }
+button:disabled { opacity: 0.55; }
+button.suggested-action, button.default, button.text-button.default {
+  background-image: linear-gradient(to bottom, shade(@hc_accent, 1.12), @hc_accent);
+  border-color: @hc_accent_dark; color: #ffffff;
+}
+button.suggested-action label, button.default label { color: #ffffff; }
+button.destructive-action { background-image: linear-gradient(to bottom, #f0706a, #e0453c); border-color: #c4372f; color: #fff; }
+button.flat, button.image-button.flat, .toolbar button.flat {
+  background-image: none; background-color: transparent; border-color: transparent; box-shadow: none;
+}
+button.flat:hover { background-color: alpha(@hc_fg, 0.07); }
+
+/* Entries and search fields */
+entry, spinbutton:not(.vertical) {
+  border-radius: 4px; min-height: 22px; border: 1px solid @hc_border; border-top-color: @hc_border_strong;
+  background-color: @hc_view; box-shadow: inset 0 1px alpha(black, 0.04); color: @hc_fg;
+}
+entry:focus, spinbutton:focus { border-color: @hc_accent; box-shadow: 0 0 0 3px alpha(@hc_accent, 0.30); }
+entry.search { border-radius: 11px; }
+
+/* Checks, radios, switches, sliders, progress */
+check, radio { border: 1px solid @hc_border_strong; background-image: linear-gradient(to bottom, @hc_button_top, @hc_button_bottom); }
+check { border-radius: 3px; }
+check:checked, radio:checked, check:indeterminate {
+  background-image: linear-gradient(to bottom, shade(@hc_accent, 1.12), @hc_accent); border-color: @hc_accent_dark; color: #fff;
+}
+switch { border-radius: 14px; border: 1px solid @hc_border_strong; background-color: @hc_switch_off; }
+switch:checked { background-color: @hc_accent; border-color: @hc_accent_dark; }
+switch slider { border-radius: 50%; background-image: linear-gradient(to bottom, #ffffff, #f0f0f0); border: 1px solid alpha(black, 0.2); }
+scale highlight, progressbar progress, levelbar block.filled { background-image: none; background-color: @hc_accent; border-color: @hc_accent; }
+scale slider { background-image: linear-gradient(to bottom, #ffffff, #ececec); border: 1px solid alpha(black, 0.25); border-radius: 50%; }
+scale trough, progressbar trough { background-color: @hc_trough; border-color: transparent; }
+
+/* Menus and popovers */
+menu, .menu, .context-menu {
+  padding: 4px 0; border-radius: 5px; background-color: @hc_menu_bg;
+  border: 1px solid @hc_border; color: @hc_fg;
+}
+menuitem { padding: 3px 14px; min-height: 18px; }
+menuitem:hover { background-color: @hc_accent; color: #ffffff; }
+menuitem:hover label, menuitem:hover accelerator, menuitem:hover arrow, menuitem:hover check, menuitem:hover radio { color: #ffffff; }
+menuitem accelerator { color: @hc_dim; }
+menu separator, .menu separator { margin: 4px 0; background-color: alpha(@hc_fg, 0.12); min-height: 1px; }
+popover, popover.background { border-radius: 6px; background-color: @hc_menu_bg; border: 1px solid @hc_border; box-shadow: 0 4px 14px alpha(black, 0.18); }
+tooltip, tooltip.background { border-radius: 4px; background-color: @hc_tooltip; color: @hc_tooltip_fg; border: none; }
+tooltip * { color: @hc_tooltip_fg; }
+
+/* Title bars drawn by apps themselves (header bars) */
+headerbar, .titlebar:not(headerbar) {
+  min-height: 34px; padding: 0 8px; border: none; border-bottom: 1px solid @hc_border_strong;
+  background-image: linear-gradient(to bottom, @hc_header_top, @hc_header_bottom);
+  box-shadow: inset 0 1px alpha(white, 0.35); color: @hc_fg;
+}
+headerbar:backdrop, .titlebar:backdrop { background-image: none; background-color: @hc_header_backdrop; }
+headerbar .title { font-weight: normal; color: @hc_title; }
+headerbar:backdrop .title { color: @hc_dim; }
+decoration { border-radius: 5px 5px 0 0; box-shadow: 0 10px 28px alpha(black, 0.30), 0 0 0 1px alpha(black, 0.18); }
+decoration:backdrop { box-shadow: 0 4px 14px alpha(black, 0.18), 0 0 0 1px alpha(black, 0.12); }
+
+/* Traffic-light buttons for apps that draw their own title bar */
+button.titlebutton {
+  min-width: 12px; min-height: 12px; padding: 0; margin: 0 4px;
+  border-radius: 50%; border: 1px solid alpha(black, 0.16); background-image: none; box-shadow: none;
+}
+button.titlebutton image { opacity: 0; }
+button.titlebutton:hover image { opacity: 0.7; color: alpha(black, 0.65); -gtk-icon-transform: scale(0.65); }
+button.titlebutton.close { background-color: #f2665c; }
+button.titlebutton.minimize { background-color: #f5b83d; }
+button.titlebutton.maximize { background-color: #4cc463; }
+headerbar:backdrop button.titlebutton, .titlebar:backdrop button.titlebutton { background-color: @hc_light_inactive; }
+
+/* Sidebars (file manager, settings, file chooser) */
+.sidebar, placessidebar, placessidebar list, stacksidebar, .navigation-sidebar,
+.thunar .sidebar treeview.view, .thunar .shortcuts-pane treeview.view {
+  background-color: @hc_sidebar; border: none;
+}
+placessidebar row, .sidebar row { min-height: 26px; border-radius: 4px; margin: 0 6px; }
+.sidebar .view:selected, placessidebar row:selected { background-color: alpha(@hc_accent, 0.85); color: #fff; }
+
+/* Scrollbars: thin overlay style */
+scrollbar { background: transparent; border: none; }
+scrollbar slider { min-width: 7px; min-height: 7px; border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; background-color: alpha(@hc_fg, 0.38); }
+scrollbar slider:hover { background-color: alpha(@hc_fg, 0.55); }
+
+/* Tabs */
+notebook > header { background-color: @hc_bg; border-color: @hc_border; }
+notebook > header tab:checked { background-color: @hc_view; }
+
+/* Top menu bar (xfce4-panel) */
+.xfce4-panel { font-weight: normal; color: @hc_panel_fg; }
+.xfce4-panel button { border: none; background-image: none; background-color: transparent; box-shadow: none; border-radius: 4px; padding: 0 7px; color: @hc_panel_fg; }
+.xfce4-panel button:hover, .xfce4-panel button:checked { background-color: alpha(@hc_panel_fg, 0.10); }
+.xfce4-panel label { color: @hc_panel_fg; }
+
+/* Notification bubbles */
+#XfceNotifyWindow { border-radius: 10px; background-color: @hc_menu_bg; border: 1px solid @hc_border; color: @hc_fg; }
+#XfceNotifyWindow label#summary { font-weight: 600; }
+
+/* Halcyon's own apps */
+.hc-tile { border-radius: 10px; padding: 10px; background-color: @hc_tile; border: 1px solid @hc_border; }
+.hc-round { border-radius: 50%; min-width: 30px; min-height: 30px; padding: 0; }
+.hc-round.on { background-image: none; background-color: @hc_accent; border-color: @hc_accent_dark; color: #fff; }
+.hc-heading { font-weight: 600; }
+.hc-caption { font-size: 0.85em; color: @hc_dim; }
+.hc-popup { background-color: @hc_menu_bg; border-radius: 10px; }
+.hc-overview { background-color: transparent; }
+.hc-overview .hc-card { border-radius: 6px; padding: 6px; }
+.hc-overview .hc-card:hover, .hc-overview flowboxchild:selected .hc-card { background-color: alpha(white, 0.18); }
+.hc-overview flowboxchild:selected { background-color: transparent; }
+.hc-overview label { color: #ffffff; text-shadow: 0 1px 2px alpha(black, 0.6); }
+.hc-good { color: #2f9e48; }
+.hc-warn { color: #d9822b; }
+.hc-alert { color: #e0453c; }

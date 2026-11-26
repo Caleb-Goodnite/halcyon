@@ -1,0 +1,11 @@
+# amd64-only packages: kernel flavour, CPU microcode, PC bootloaders.
+linux-image-amd64
+intel-microcode
+amd64-microcode
+grub-pc-bin
+grub-efi-amd64-bin
+grub-efi-amd64-signed
+shim-signed
+# Hardware video decoding on Intel GPUs (old and new) saves battery during video.
+i965-va-driver
+intel-media-va-driver

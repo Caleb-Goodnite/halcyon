@@ -1,0 +1,4 @@
+#!/bin/sh
+# Full-screen grid of every installed app (Super+A, or the Apps icon in the dock).
+pkill -x rofi && exit 0
+exec /usr/lib/halcyon/rofi-launch apps

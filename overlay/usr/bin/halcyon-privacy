@@ -1,0 +1,252 @@
+#!/usr/bin/python3
+"""Privacy & Security: what is using your devices and network right now, what each
+permission means, and exactly what Halcyon itself sends to the internet."""
+import grp
+import os
+import pwd
+import sys
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+from gi.repository import GLib, Gtk  # noqa: E402
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+GROUPS = {
+    "sudo": "Administrator. Can install software and change any system setting after entering your password.",
+    "video": "Graphics and camera devices; lets you adjust screen brightness.",
+    "audio": "Direct access to sound devices.",
+    "plugdev": "Mount USB drives and other removable storage.",
+    "netdev": "Change network connections.",
+    "bluetooth": "Pair and use Bluetooth devices.",
+    "cdrom": "Read and burn optical discs.",
+    "lpadmin": "Manage printers.",
+    "input": "Read every keyboard and mouse event, including passwords typed in other apps. Rarely needed.",
+    "users": "Standard user group.",
+    "dip": "Dial-up and modem connections.",
+    "floppy": "Floppy and similar legacy drives.",
+}
+
+INTERNET_USE = [
+    ("Software updates", "deb.debian.org, security.debian.org",
+     "Checks for and installs security updates once a day, only while plugged in. Toggle below."),
+    ("Clock", "Debian's NTP time servers",
+     "Keeps the clock accurate. Sends nothing about you beyond a standard time request."),
+    ("Weather in the menu bar", "api.met.no (Norwegian Meteorological Institute)",
+     "Sends a location to get the forecast. Remove the weather item from the menu bar to stop it."),
+    ("Installer", "geoip.kde.org",
+     "Guesses your time zone during installation only. Never used after that."),
+    ("Firefox", "Mozilla services",
+     "Halcyon turns off Firefox telemetry, studies and sponsored content. Firefox still downloads "
+     "its safe-browsing lists and updates add-ons."),
+    ("Search", "Nothing",
+     "Halcyon Search only looks at apps on this computer. Your typing never leaves the machine."),
+]
+
+
+def section(title, *rows):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    box.pack_start(hc.label(title, "hc-heading"), False, False, 0)
+    for r in rows:
+        box.pack_start(r, False, False, 0)
+    return box
+
+
+def page(*sections):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+    box.set_border_width(20)
+    for s in sections:
+        box.pack_start(s, False, False, 0)
+    sw = Gtk.ScrolledWindow()
+    sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    sw.add(box)
+    return sw
+
+
+def kv(key, value, css=""):
+    row = Gtk.Box(spacing=12)
+    k = hc.label(key)
+    k.set_size_request(180, -1)
+    row.pack_start(k, False, False, 0)
+    row.pack_start(hc.label(value, css + " hc-caption" if css else "hc-caption", wrap=True), True, True, 0)
+    return row
+
+
+class Live(Gtk.Box):
+    """Rows that refresh every few seconds."""
+
+    def __init__(self, fill):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.fill = fill
+        self.update()
+
+    def update(self):
+        for child in self.get_children():
+            self.remove(child)
+        for row in self.fill():
+            self.pack_start(row, False, False, 0)
+        self.show_all()
+        return True
+
+
+def device_rows():
+    mic, cam = hc.microphone_users(), hc.camera_users()
+    return [
+        kv("Microphone", ", ".join(mic) if mic else "Not in use", "hc-warn" if mic else "hc-good"),
+        kv("Camera", ", ".join(cam) if cam else "Not in use", "hc-warn" if cam else "hc-good"),
+        kv("Screen", "Desktop apps on X11 can see the screen and other windows. Only run apps you trust; "
+                     "Halcyon says this plainly instead of pretending otherwise."),
+        kv("Location", "No location service is installed. Apps cannot look up where you are, "
+                       "except by your internet address like any website."),
+    ]
+
+
+def network_rows():
+    if psutil is None:
+        return [hc.label("psutil is not installed.", "hc-caption")]
+    me = os.getuid()
+    apps = {}
+    try:
+        conns = psutil.net_connections(kind="inet")
+    except psutil.AccessDenied:
+        conns = []
+    for c in conns:
+        if not c.raddr or not c.pid:
+            continue
+        try:
+            p = psutil.Process(c.pid)
+            if p.uids().real != me:
+                continue
+            name = p.name()
+        except psutil.Error:
+            continue
+        apps.setdefault(name, set()).add(c.raddr.ip)
+    if not apps:
+        return [hc.label("None of your apps are connected to the internet right now.", "hc-caption")]
+    return [kv(name, f"{len(ips)} connection{'s' if len(ips) != 1 else ''}: " + ", ".join(sorted(ips)[:4])
+               + (" …" if len(ips) > 4 else "")) for name, ips in sorted(apps.items())]
+
+
+def listening_rows():
+    if psutil is None:
+        return []
+    rows = []
+    try:
+        for c in psutil.net_connections(kind="inet"):
+            if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.ip not in ("127.0.0.1", "::1"):
+                rows.append(kv(f"Port {c.laddr.port}", "Open to the network" + (f" (process {c.pid})" if c.pid else "")))
+    except psutil.Error:
+        pass
+    return rows or [hc.label("No services are accepting connections from the network.", "hc-caption hc-good")]
+
+
+def firewall_on():
+    return "ENABLED=yes" in hc.read("/etc/ufw/ufw.conf")
+
+
+def auto_updates_on():
+    return 'Unattended-Upgrade "1"' in hc.read("/etc/apt/apt.conf.d/20auto-upgrades")
+
+
+def time_sync_on():
+    return hc.run("timedatectl", "show", "-p", "NTP", "--value") == "yes"
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Privacy & Security")
+        self.set_default_size(820, 560)
+        self.set_icon_name("security-high")
+
+        stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        sidebar = hc.add_class(Gtk.StackSidebar(stack=stack), "sidebar")
+        sidebar.set_size_request(190, -1)
+
+        self.devices = Live(device_rows)
+        self.network = Live(network_rows)
+        stack.add_titled(page(
+            hc.label("Halcyon shows you what is happening on your computer instead of hiding it. "
+                     "Nothing here is sent anywhere.", "hc-caption", wrap=True),
+            section("Devices in use", self.devices),
+            section("Apps using the internet", self.network),
+        ), "now", "Right Now")
+
+        user = pwd.getpwuid(os.getuid()).pw_name
+        mine = sorted({g.gr_name for g in grp.getgrall() if user in g.gr_mem} |
+                      {grp.getgrgid(os.getgid()).gr_name})
+        apparmor = hc.read("/sys/module/apparmor/parameters/enabled") == "Y"
+        stack.add_titled(page(
+            hc.label("Apps installed from Halcyon's software sources are reviewed open-source packages. "
+                     "They run with your account's permissions, which are listed below. "
+                     "Anything that changes the whole system asks for your password first.",
+                     "hc-caption", wrap=True),
+            section("What your account is allowed to do",
+                    *[kv(g, GROUPS.get(g, "Group membership."), "hc-warn" if g == "input" else "") for g in mine]),
+            section("App confinement",
+                    kv("AppArmor", "On: system services are limited to only the files and actions they need."
+                       if apparmor else "Off", "hc-good" if apparmor else "hc-alert")),
+        ), "perms", "Permissions")
+
+        self.fw_switch = Gtk.Switch(active=firewall_on())
+        self.up_switch = Gtk.Switch(active=auto_updates_on())
+        self.ntp_switch = Gtk.Switch(active=time_sync_on())
+        stack.add_titled(page(
+            section("Firewall", self.switch_row(
+                "Block incoming connections",
+                "On by default. Apps can still reach the internet; others can't connect in.",
+                self.fw_switch, "firewall")),
+            section("Open ports", *listening_rows()),
+            section("Updates", self.switch_row(
+                "Install security updates automatically",
+                "Checks daily while plugged in. You're notified about what changed.",
+                self.up_switch, "auto-updates")),
+            section("Clock", self.switch_row(
+                "Set time automatically", "Uses internet time servers.", self.ntp_switch, "time-sync")),
+        ), "security", "Security")
+
+        stack.add_titled(page(
+            hc.label("Halcyon itself collects nothing: no account, no analytics, no crash reports sent anywhere. "
+                     "These are the only parts of the system that contact the internet on their own:",
+                     "hc-caption", wrap=True),
+            *[section(name, kv("Talks to", host), kv("Why", why)) for name, host, why in INTERNET_USE],
+        ), "internet", "Internet Use")
+
+        paned = Gtk.Box()
+        paned.pack_start(sidebar, False, False, 0)
+        paned.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
+        paned.pack_start(stack, True, True, 0)
+        self.add(paned)
+        GLib.timeout_add_seconds(3, lambda: (self.devices.update(), self.network.update()) and True)
+        self.show_all()
+
+    def switch_row(self, title, caption, switch, setting):
+        row = Gtk.Box(spacing=12)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        texts.pack_start(hc.label(title), False, False, 0)
+        texts.pack_start(hc.label(caption, "hc-caption", wrap=True), False, False, 0)
+        row.pack_start(texts, True, True, 0)
+        switch.set_valign(Gtk.Align.CENTER)
+        switch.connect("state-set", self.on_switch, setting)
+        row.pack_end(switch, False, False, 0)
+        return row
+
+    def on_switch(self, switch, state, setting):
+        if not hc.ok("pkexec", "/usr/lib/halcyon/system-setting", setting, "on" if state else "off", timeout=120):
+            GLib.idle_add(switch.set_active, not state)  # cancelled or failed: show the real state
+        return False
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.Privacy")
+
+    def do_activate(self):
+        win = self.get_active_window() or Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    App().run(sys.argv)

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Halcyon session
+Exec=/usr/lib/halcyon/session
+OnlyShowIn=XFCE;
+NoDisplay=true
+X-XFCE-Autostart-Override=true

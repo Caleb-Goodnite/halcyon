@@ -1,0 +1,38 @@
+---
+componentName: halcyon
+welcomeStyleCalamares: false
+welcomeExpandingLogo: true
+windowExpanding: normal
+windowSize: 880px,580px
+windowPlacement: center
+sidebar: widget
+navigation: widget
+
+strings:
+    productName: Halcyon OS
+    shortProductName: Halcyon
+    version: 1.0
+    shortVersion: 1.0
+    versionedName: Halcyon OS 1.0
+    shortVersionedName: Halcyon 1.0
+    bootloaderEntryName: Halcyon
+    productUrl: ""
+    supportUrl: ""
+    knownIssuesUrl: ""
+    releaseNotesUrl: ""
+
+images:
+    productLogo: "logo.png"
+    productIcon: "logo.png"
+    productWelcome: "welcome.png"
+
+slideshow:
+    - "slide1.png"
+    - "slide2.png"
+    - "slide3.png"
+
+style:
+    SidebarBackground: "#e9e9ec"
+    SidebarText: "#262626"
+    SidebarTextCurrent: "#ffffff"
+    SidebarBackgroundCurrent: "#3d8ef7"

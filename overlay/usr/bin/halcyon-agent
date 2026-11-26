@@ -1,0 +1,115 @@
+#!/usr/bin/python3
+"""Halcyon background agent (one per login session).
+
+* Privacy indicator: an orange dot in the menu bar while any app records from the
+  microphone, a green dot while any app uses the camera. The first time an app starts
+  using either in a session you also get a notification naming the app.
+* Battery care: at 20% on battery, Low Power Mode turns on by itself and tells you so;
+  it turns off again when you plug in (only if it was turned on automatically).
+"""
+import os
+import sys
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import cairo  # noqa: E402
+from gi.repository import GdkPixbuf, GLib, Gtk  # noqa: E402
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+POLL_SECONDS = 5
+LOW_BATTERY = 20
+MIC = (0.96, 0.58, 0.15)
+CAM = (0.24, 0.75, 0.36)
+
+
+def dots_pixbuf(colors, size=22):
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+    cr = cairo.Context(surface)
+    r = 3.6
+    total = len(colors) * (2 * r) + (len(colors) - 1) * 3
+    x = (size - total) / 2 + r
+    for c in colors:
+        cr.set_source_rgb(*c)
+        cr.arc(x, size / 2, r, 0, 6.2832)
+        cr.fill()
+        x += 2 * r + 3
+    data = bytes(surface.get_data())
+    # cairo is BGRA premultiplied; convert to RGBA for GdkPixbuf.
+    rgba = bytearray(len(data))
+    rgba[0::4], rgba[1::4], rgba[2::4], rgba[3::4] = data[2::4], data[1::4], data[0::4], data[3::4]
+    return GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(rgba)), GdkPixbuf.Colorspace.RGB, True, 8, size, size, size * 4)
+
+
+class Agent:
+    def __init__(self):
+        self.icon = Gtk.StatusIcon()
+        self.icon.set_title("Privacy indicator")
+        self.icon.set_visible(False)
+        self.icon.connect("activate", lambda *_: hc.spawn("halcyon-privacy"))
+        self.seen = set()
+        self.last = None
+        self.warned_low = False
+        self.tick()
+        GLib.timeout_add_seconds(POLL_SECONDS, self.tick)
+
+    def notify(self, title, body, icon="dialog-information"):
+        hc.spawn("notify-send", "-a", "Halcyon", "-i", icon, title, body)
+
+    def tick(self):
+        self.check_privacy()
+        self.check_battery()
+        return True
+
+    def check_privacy(self):
+        mic, cam = hc.microphone_users(), hc.camera_users()
+        state = (tuple(mic), tuple(cam))
+        if state == self.last:
+            return
+        self.last = state
+        for kind, apps in (("microphone", mic), ("camera", cam)):
+            for app in apps:
+                if (kind, app) not in self.seen:
+                    self.seen.add((kind, app))
+                    self.notify(f"{app} is using your {kind}",
+                                "The dot in the menu bar stays on while it does. Click it for details.",
+                                "audio-input-microphone" if kind == "microphone" else "camera-web")
+        colors = ([MIC] if mic else []) + ([CAM] if cam else [])
+        if not colors:
+            self.icon.set_visible(False)
+            return
+        parts = []
+        if mic:
+            parts.append("Microphone: " + ", ".join(mic))
+        if cam:
+            parts.append("Camera: " + ", ".join(cam))
+        self.icon.set_from_pixbuf(dots_pixbuf(colors))
+        self.icon.set_tooltip_text("\n".join(parts))
+        self.icon.set_visible(True)
+
+    def check_battery(self):
+        bat = psutil.sensors_battery() if psutil else None
+        if not bat:
+            return
+        auto_marker = os.path.join(hc.CONFIG, "low-power-auto")
+        if bat.power_plugged:
+            self.warned_low = False
+            if os.path.exists(auto_marker) and hc.low_power_on():
+                hc.set_low_power(False)
+                self.notify("Low Power Mode turned off", "Your computer is charging.", "battery-good-charging")
+            return
+        if bat.percent <= LOW_BATTERY and not self.warned_low:
+            self.warned_low = True
+            if not hc.low_power_on():
+                hc.set_low_power(True, reason="auto")
+                self.notify(f"Battery at {round(bat.percent)}%: Low Power Mode is on",
+                            "Effects are reduced and the processor slows down to last longer. "
+                            "Turn it off any time in Control Center.", "battery-caution")
+
+
+if __name__ == "__main__":
+    Agent()
+    Gtk.main()

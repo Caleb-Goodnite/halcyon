@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Search
+Exec=halcyon-search
+Icon=halcyon-search-symbolic
+Comment=Find and open apps
+Categories=Utility;
+Terminal=false
+StartupNotify=false

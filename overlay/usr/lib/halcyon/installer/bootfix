@@ -1,0 +1,13 @@
+#!/bin/sh
+# Runs inside the installed system after Calamares installs GRUB.
+# On UEFI, reinstall with Debian's signed shim so Secure Boot laptops start without changes,
+# and keep a copy at the fallback path for firmware that forgets boot entries.
+case "$(dpkg --print-architecture)" in arm64) target=arm64-efi ;; *) target=x86_64-efi ;; esac
+if [ -d /sys/firmware/efi ]; then
+    grub-install --target=$target --efi-directory=/boot/efi --bootloader-id=halcyon --uefi-secure-boot --recheck >/dev/null 2>&1
+    grub-install --target=$target --efi-directory=/boot/efi --uefi-secure-boot --removable --no-nvram >/dev/null 2>&1
+    mkdir -p /boot/efi/EFI/debian
+    [ -f /boot/efi/EFI/halcyon/grub.cfg ] && cp /boot/efi/EFI/halcyon/grub.cfg /boot/efi/EFI/debian/grub.cfg
+fi
+update-grub >/dev/null 2>&1
+exit 0

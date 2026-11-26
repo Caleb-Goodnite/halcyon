@@ -1,0 +1,39 @@
+[Plymouth Theme]
+Name=Halcyon
+Description=Logo with a progress bar
+ModuleName=two-step
+
+[two-step]
+Font=Inter 12
+TitleFont=Inter 14
+ImageDir=/usr/share/plymouth/themes/halcyon
+DialogHorizontalAlignment=.5
+DialogVerticalAlignment=.70
+TitleHorizontalAlignment=.5
+TitleVerticalAlignment=.382
+HorizontalAlignment=.5
+VerticalAlignment=.62
+WatermarkHorizontalAlignment=.5
+WatermarkVerticalAlignment=.45
+Transition=none
+TransitionDuration=0.0
+BackgroundStartColor=0x000000
+BackgroundEndColor=0x000000
+ProgressBarBackgroundColor=0x3a3a3a
+ProgressBarForegroundColor=0xe8e8e8
+ProgressBarWidth=180
+ProgressBarHeight=5
+MessageBelowAnimation=true
+
+[boot-up]
+UseProgressBar=true
+UseEndAnimation=false
+UseFirmwareBackground=false
+
+[shutdown]
+UseProgressBar=false
+UseEndAnimation=false
+
+[reboot]
+UseProgressBar=false
+UseEndAnimation=false

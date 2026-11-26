@@ -1,0 +1,12 @@
+#!/bin/sh
+# Root helper used by Privacy & Security. Each change is explicit and asks for your password.
+set -e
+case "$1 $2" in
+    "firewall on")      ufw --force enable ;;
+    "firewall off")     ufw disable ;;
+    "auto-updates on")  printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' > /etc/apt/apt.conf.d/20auto-upgrades ;;
+    "auto-updates off") printf 'APT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Unattended-Upgrade "0";\n' > /etc/apt/apt.conf.d/20auto-upgrades ;;
+    "time-sync on")     timedatectl set-ntp true ;;
+    "time-sync off")    timedatectl set-ntp false ;;
+    *) echo "usage: $0 firewall|auto-updates|time-sync on|off" >&2; exit 2 ;;
+esac

@@ -1,0 +1,5 @@
+# arm64 packages (not built yet; kept so the build stays architecture-neutral).
+linux-image-arm64
+grub-efi-arm64-bin
+grub-efi-arm64-signed
+shim-signed

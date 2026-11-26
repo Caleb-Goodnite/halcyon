@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Install Halcyon OS
+Exec=halcyon-install
+Icon=system-software-install
+Comment=Install Halcyon OS on this computer
+Categories=System;
+Terminal=false
+StartupNotify=false

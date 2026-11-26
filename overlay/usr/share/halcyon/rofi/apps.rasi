@@ -1,0 +1,11 @@
+/* Halcyon Apps: full-screen grid of installed apps. */
+* { font: "Inter 11"; background-color: transparent; text-color: @hc-grid-fg; }
+window { fullscreen: true; background-color: @hc-grid-bg; padding: 8% 12%; }
+mainbox { children: [ inputbar, listview ]; spacing: 36px; }
+inputbar { children: [ entry ]; margin: 0 32%; padding: 6px 14px; border-radius: 8px; background-color: rgba(255,255,255,16%); }
+entry { placeholder: "Search"; placeholder-color: rgba(255,255,255,60%); horizontal-align: 0.5; }
+listview { columns: 7; lines: 4; spacing: 18px; flow: horizontal; fixed-columns: true; scrollbar: false; }
+element { orientation: vertical; padding: 12px 4px; spacing: 8px; border-radius: 12px; }
+element selected { background-color: @hc-grid-sel; }
+element-icon { size: 72px; horizontal-align: 0.5; }
+element-text { horizontal-align: 0.5; text-color: inherit; }

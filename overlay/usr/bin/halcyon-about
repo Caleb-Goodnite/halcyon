@@ -1,0 +1,85 @@
+#!/usr/bin/python3
+"""About This Computer."""
+import os
+import platform
+import sys
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+from gi.repository import Gtk  # noqa: E402
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+
+def osrel(key):
+    for line in hc.read("/etc/os-release").splitlines():
+        if line.startswith(key + "="):
+            return line.split("=", 1)[1].strip('"')
+    return ""
+
+
+def cpu():
+    for line in hc.read("/proc/cpuinfo").splitlines():
+        if line.lower().startswith(("model name", "hardware", "model\t")):
+            name = " ".join(line.split(":", 1)[1].split())
+            return f"{name} ({os.cpu_count()} cores)"
+    return f"{platform.machine()} ({os.cpu_count()} cores)"
+
+
+def graphics():
+    for line in hc.run("lspci").splitlines():
+        if " VGA " in line or "3D controller" in line or "Display controller" in line:
+            return line.split(": ", 1)[-1]
+    return "Unknown"
+
+
+def gib(n):
+    return f"{n / 1024 ** 3:.1f} GB"
+
+
+def computer():
+    vendor = hc.read("/sys/class/dmi/id/sys_vendor")
+    product = hc.read("/sys/class/dmi/id/product_version") if vendor.upper() == "LENOVO" else ""
+    product = product or hc.read("/sys/class/dmi/id/product_name") or hc.read("/proc/device-tree/model").strip("\0")
+    return " ".join(x for x in (vendor, product) if x and x not in ("To be filled by O.E.M.",)) or "This computer"
+
+
+win = Gtk.Window(title="About This Computer")
+win.set_resizable(False)
+win.set_icon_name("halcyon-logo")
+box = Gtk.Box(spacing=28)
+box.set_border_width(28)
+logo = Gtk.Image.new_from_icon_name("halcyon-logo", Gtk.IconSize.DIALOG)
+logo.set_pixel_size(128)
+logo.set_valign(Gtk.Align.START)
+box.pack_start(logo, False, False, 0)
+
+info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+info.pack_start(hc.label('<span size="xx-large">Halcyon OS</span>', markup=True), False, False, 0)
+info.pack_start(hc.label(f"Version {osrel('VERSION') or osrel('VERSION_ID')}", "hc-caption"), False, False, 8)
+rows = [("Computer", computer()), ("Processor", cpu()), ("Graphics", graphics())]
+if psutil:
+    rows.append(("Memory", gib(psutil.virtual_memory().total)))
+    d = psutil.disk_usage("/")
+    rows.append(("Storage", f"{gib(d.free)} available of {gib(d.total)}"))
+rows.append(("Kernel", f"Linux {platform.release()} ({platform.machine()})"))
+grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+for i, (k, v) in enumerate(rows):
+    grid.attach(hc.label(k, "hc-heading", xalign=1.0), 0, i, 1, 1)
+    grid.attach(hc.label(v), 1, i, 1, 1)
+info.pack_start(grid, False, False, 0)
+buttons = Gtk.Box(spacing=8)
+for text, cmd in (("Privacy & Security…", "halcyon-privacy"), ("Settings…", "xfce4-settings-manager")):
+    b = Gtk.Button(label=text)
+    b.connect("clicked", lambda _b, c=cmd: hc.spawn(c))
+    buttons.pack_start(b, False, False, 0)
+info.pack_start(buttons, False, False, 14)
+info.pack_start(hc.label("Free and open-source software built on Debian and Linux.", "hc-caption"), False, False, 0)
+box.pack_start(info, True, True, 0)
+win.add(box)
+win.connect("destroy", Gtk.main_quit)
+win.show_all()
+Gtk.main()

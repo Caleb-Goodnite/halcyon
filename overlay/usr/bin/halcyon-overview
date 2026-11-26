@@ -1,0 +1,121 @@
+#!/usr/bin/python3
+"""Overview: every open window laid out at once. Click one (or use arrows + Return) to go
+to it; Escape or a click on empty space goes back. Run it again to close."""
+import math
+import sys
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Wnck", "3.0")
+gi.require_version("GdkX11", "3.0")
+from gi.repository import Gdk, GdkPixbuf, GdkX11, Gtk, Wnck  # noqa: E402
+
+THUMB_W, THUMB_H = 340, 220
+
+
+def thumbnail(win):
+    """Capture the window's current contents (works while covered thanks to the compositor)."""
+    if not win.is_minimized():
+        try:
+            display = GdkX11.X11Display.get_default()
+            gw = GdkX11.X11Window.foreign_new_for_display(display, win.get_xid())
+            w, h = gw.get_width(), gw.get_height()
+            pb = Gdk.pixbuf_get_from_window(gw, 0, 0, w, h) if w > 1 and h > 1 else None
+            if pb is not None:
+                scale = min(THUMB_W / w, THUMB_H / h, 1.0)
+                return pb.scale_simple(max(1, int(w * scale)), max(1, int(h * scale)), GdkPixbuf.InterpType.BILINEAR)
+        except Exception:  # window vanished or can't be read: fall back to its icon
+            pass
+    icon = win.get_icon()
+    return icon.scale_simple(96, 96, GdkPixbuf.InterpType.BILINEAR) if icon else None
+
+
+class Overview(Gtk.ApplicationWindow):
+    def __init__(self, app, windows):
+        super().__init__(application=app, title="Halcyon Overview")
+        self.set_wmclass("halcyon-overview", "Halcyon-overview")
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_keep_above(True)
+        hc.add_class(self, "hc-overview")
+        geo = hc.pointer_monitor_geometry()
+        self.move(geo.x, geo.y)
+        self.set_default_size(geo.width, geo.height)
+        # Backdrop: a blurred, dimmed copy of the screen. Looks the same with or without a compositor.
+        self.backdrop = None
+        shot = Gdk.pixbuf_get_from_window(Gdk.get_default_root_window(), geo.x, geo.y, geo.width, geo.height)
+        if shot is not None:
+            small = shot.scale_simple(max(1, geo.width // 24), max(1, geo.height // 24), GdkPixbuf.InterpType.BILINEAR)
+            self.backdrop = small.scale_simple(geo.width, geo.height, GdkPixbuf.InterpType.BILINEAR)
+        self.set_app_paintable(True)
+        self.connect("draw", self.on_draw)
+
+        events = Gtk.EventBox()
+        events.set_visible_window(False)
+        events.connect("button-press-event", lambda *_: self.close())
+        self.add(events)
+
+        if not windows:
+            events.add(hc.label("No open windows", xalign=0.5))
+        else:
+            cols = max(1, min(len(windows), math.ceil(math.sqrt(len(windows) * geo.width / geo.height))))
+            flow = Gtk.FlowBox(homogeneous=True, max_children_per_line=cols, min_children_per_line=cols,
+                               selection_mode=Gtk.SelectionMode.SINGLE, activate_on_single_click=True,
+                               column_spacing=24, row_spacing=24)
+            flow.set_valign(Gtk.Align.CENTER)
+            flow.set_halign(Gtk.Align.CENTER)
+            flow.set_border_width(48)
+            for win, pixbuf in windows:
+                card = hc.add_class(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8), "hc-card")
+                img = Gtk.Image.new_from_pixbuf(pixbuf) if pixbuf else Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.DIALOG)
+                img.set_size_request(THUMB_W, THUMB_H)
+                title = hc.label(win.get_name() or "", xalign=0.5)
+                title.set_ellipsize(3)
+                title.set_max_width_chars(36)
+                card.pack_start(img, False, False, 0)
+                card.pack_start(title, False, False, 0)
+                child = Gtk.FlowBoxChild()
+                child.add(card)
+                child.win = win
+                flow.add(child)
+            flow.connect("child-activated", self.on_pick)
+            events.add(flow)
+        self.connect("key-press-event", lambda _w, e: e.keyval == Gdk.KEY_Escape and self.close())
+        self.show_all()
+        self.present()
+
+    def on_draw(self, _widget, cr):
+        if self.backdrop is not None:
+            Gdk.cairo_set_source_pixbuf(cr, self.backdrop, 0, 0)
+            cr.paint()
+        cr.set_source_rgba(0, 0, 0, 0.38)
+        cr.paint()
+        return False
+
+    def on_pick(self, _flow, child):
+        child.win.activate(Gtk.get_current_event_time())
+        self.close()
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.Overview")
+        self.window = None
+
+    def do_activate(self):
+        if self.window is not None:
+            self.window.close()
+            return
+        screen = Wnck.Screen.get_default()
+        screen.force_update()
+        wins = [w for w in screen.get_windows_stacked()
+                if w.get_window_type() in (Wnck.WindowType.NORMAL, Wnck.WindowType.DIALOG) and not w.is_skip_tasklist()]
+        wins.reverse()  # most recently used first
+        self.window = Overview(self, [(w, thumbnail(w)) for w in wins])
+        self.window.connect("destroy", lambda *_: self.quit())
+
+
+if __name__ == "__main__":
+    App().run(sys.argv)

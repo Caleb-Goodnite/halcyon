@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name=Halcyon
+Comment=Halcyon OS appearance
+Encoding=UTF-8
+
+[X-GNOME-Metatheme]
+GtkTheme=Halcyon
+MetacityTheme=Halcyon
+IconTheme=Halcyon

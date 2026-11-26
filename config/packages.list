@@ -1,0 +1,186 @@
+# Halcyon OS package set shared by every architecture (Debian 13 "trixie").
+# Architecture-specific packages go in packages-<arch>.list.
+# Installed with Recommends off, so everything the system needs is listed here.
+# Changing this file triggers a full rootfs rebuild.
+
+# --- Core system ---
+systemd-sysv
+systemd-timesyncd
+udev
+dbus
+dbus-user-session
+sudo
+locales
+tzdata
+console-setup
+keyboard-configuration
+kbd
+initramfs-tools
+zstd
+xz-utils
+unzip
+file
+less
+nano
+bash-completion
+procps
+psmisc
+iproute2
+iputils-ping
+wget
+pciutils
+usbutils
+rsync
+user-setup
+polkitd
+pkexec
+upower
+udisks2
+
+# --- Filesystems and disks ---
+e2fsprogs
+dosfstools
+exfatprogs
+ntfs-3g
+btrfs-progs
+xfsprogs
+cryptsetup
+cryptsetup-initramfs
+parted
+
+# --- Firmware and microcode (Wi-Fi, graphics, sound on real laptops) ---
+firmware-linux-free
+firmware-intel-graphics
+firmware-amd-graphics
+firmware-iwlwifi
+firmware-realtek
+firmware-atheros
+firmware-brcm80211
+firmware-sof-signed
+firmware-intel-sound
+
+# --- Bootloader (arch-specific GRUB parts live in packages-<arch>.list) ---
+grub2-common
+efibootmgr
+os-prober
+
+# --- Live session ---
+live-boot
+live-config
+
+# --- Boot splash ---
+plymouth
+plymouth-themes
+
+# --- Networking, Bluetooth, sound ---
+network-manager
+network-manager-applet
+wpasupplicant
+iw
+wireless-regdb
+bluez
+blueman
+pipewire
+pipewire-pulse
+pipewire-alsa
+wireplumber
+alsa-utils
+pavucontrol
+
+# --- Graphics stack (X11: works on very old GPUs) ---
+xserver-xorg-core
+xserver-xorg-input-libinput
+xserver-xorg-video-all
+xserver-xorg-legacy
+x11-xserver-utils
+x11-utils
+xinit
+libgl1-mesa-dri
+libglx-mesa0
+xdg-utils
+xdg-user-dirs
+xdg-user-dirs-gtk
+at-spi2-core
+
+# --- Desktop shell ---
+lightdm
+slick-greeter
+xfwm4
+xfce4-panel
+xfce4-session
+xfce4-settings
+xfdesktop4
+xfconf
+xfce4-appmenu-plugin
+appmenu-gtk3-module
+appmenu-registrar
+xfce4-pulseaudio-plugin
+xfce4-power-manager
+xfce4-power-manager-plugins
+xfce4-notifyd
+light-locker
+lxpolkit
+plank
+rofi
+dconf-cli
+dconf-gsettings-backend
+gsettings-desktop-schemas
+libnotify-bin
+
+# --- Look and feel ---
+fonts-inter
+fonts-dejavu-core
+fonts-noto-color-emoji
+fonts-liberation2
+elementary-xfce-icon-theme
+adwaita-icon-theme
+
+# --- Apps ---
+thunar
+thunar-volman
+thunar-archive-plugin
+xarchiver
+gvfs
+gvfs-backends
+gvfs-fuse
+tumbler
+firefox-esr
+xfce4-terminal
+mousepad
+ristretto
+galculator
+parole
+gstreamer1.0-plugins-good
+xfce4-screenshooter
+xfce4-taskmanager
+
+# --- Smoothness: animations, rounded corners, blur ---
+picom
+
+# --- Battery life, brightness, weather ---
+# TLP: PCIe/SATA/USB/Wi-Fi/audio power saving, CPU energy hints, power profiles.
+tlp
+tlp-rdw
+zram-tools
+mesa-va-drivers
+brightnessctl
+xfce4-weather-plugin
+
+# --- Security and transparency ---
+ufw
+apparmor
+unattended-upgrades
+
+# --- Halcyon's own apps (Python + GTK; architecture independent) ---
+python3-gi
+python3-gi-cairo
+python3-dbus
+python3-psutil
+gir1.2-gtk-3.0
+gir1.2-wnck-3.0
+gir1.2-nm-1.0
+wmctrl
+xdotool
+
+# --- Installer ---
+calamares

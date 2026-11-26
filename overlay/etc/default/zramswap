@@ -1,0 +1,4 @@
+# Compressed swap in RAM: helps low-memory machines and spares SD cards and old disks.
+ALGO=zstd
+PERCENT=50
+PRIORITY=100

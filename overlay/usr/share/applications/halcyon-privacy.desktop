@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Privacy & Security
+Exec=halcyon-privacy
+Icon=security-high
+Comment=See what's using your camera, microphone and network
+Categories=Settings;Security;
+Terminal=false
+StartupNotify=false

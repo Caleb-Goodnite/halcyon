@@ -1,0 +1,60 @@
+#!/usr/bin/python3
+"""Force Quit Applications: pick an app that stopped responding and end it."""
+import os
+import signal
+import sys
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Wnck", "3.0")
+from gi.repository import GdkPixbuf, GLib, Gtk, Wnck  # noqa: E402
+
+screen = Wnck.Screen.get_default()
+screen.force_update()
+apps = {}
+for w in screen.get_windows():
+    if w.get_window_type() == Wnck.WindowType.NORMAL and w.get_pid() > 0 and w.get_pid() != os.getpid():
+        a = w.get_application()
+        apps.setdefault(w.get_pid(), (a.get_name() if a else w.get_name(), w.get_mini_icon()))
+
+win = Gtk.Window(title="Force Quit Applications")
+win.set_default_size(360, 380)
+win.set_keep_above(True)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+box.set_border_width(14)
+box.pack_start(hc.label("If an app doesn't respond for a while, select it and click Force Quit. "
+                        "Unsaved changes in that app will be lost.", "hc-caption", wrap=True), False, False, 0)
+store = Gtk.ListStore(int, GdkPixbuf.Pixbuf, str)
+for pid, (name, icon) in sorted(apps.items(), key=lambda kv: kv[1][0].lower()):
+    store.append([pid, icon, name])
+view = Gtk.TreeView(model=store, headers_visible=False)
+view.append_column(Gtk.TreeViewColumn("", Gtk.CellRendererPixbuf(), pixbuf=1))
+view.append_column(Gtk.TreeViewColumn("", Gtk.CellRendererText(), text=2))
+sw = Gtk.ScrolledWindow()
+sw.add(view)
+box.pack_start(sw, True, True, 0)
+quit_btn = hc.add_class(Gtk.Button(label="Force Quit"), "destructive-action")
+quit_btn.set_halign(Gtk.Align.END)
+
+
+def force_quit(*_):
+    model, it = view.get_selection().get_selected()
+    if not it:
+        return
+    pid = model[it][0]
+    try:
+        os.kill(pid, signal.SIGTERM)
+        GLib.timeout_add_seconds(2, lambda: (os.path.exists(f"/proc/{pid}") and os.kill(pid, signal.SIGKILL)) and False)
+    except ProcessLookupError:
+        pass
+    model.remove(it)
+
+
+quit_btn.connect("clicked", force_quit)
+box.pack_start(quit_btn, False, False, 0)
+win.add(box)
+win.connect("destroy", Gtk.main_quit)
+win.show_all()
+Gtk.main()

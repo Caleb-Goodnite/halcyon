@@ -1,0 +1,29 @@
+#!/bin/sh
+# Smooth effects (animations, blur, rounded corners) with picom when the hardware can
+# handle it; otherwise, or in Low Power Mode, xfwm4's light built-in compositor.
+#   ~/.config/halcyon/effects: "full" (default) or "reduced"
+[ "$1" = "--restart" ] && { pkill -x picom; sleep 0.3; }
+effects=$(cat "$HOME/.config/halcyon/effects" 2>/dev/null || echo full)
+basic() { pkill -x picom; xfconf-query -c xfwm4 -p /general/use_compositing -s true; exit 0; }
+[ "$effects" = reduced ] && basic
+[ "$(cat /run/halcyon/power-mode 2>/dev/null)" = power-saver ] && basic
+pgrep -x picom >/dev/null && exit 0
+
+backends=xrender
+ls /dev/dri/renderD* >/dev/null 2>&1 && backends="glx xrender"
+xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s false
+log="${XDG_RUNTIME_DIR:-/tmp}/halcyon-picom.log"
+for b in $backends; do
+    extra=""
+    [ "$b" = xrender ] && extra="--blur-method none"
+    # xfwm4 may need a moment to release the screen; retry before giving up on this backend.
+    for attempt in 1 2 3 4; do
+        picom --config /usr/share/halcyon/picom.conf --backend "$b" $extra >"$log" 2>&1 &
+        pid=$!
+        sleep 2
+        kill -0 "$pid" 2>/dev/null && exit 0
+        grep -q "Another composite manager" "$log" || break
+        sleep 1
+    done
+done
+basic

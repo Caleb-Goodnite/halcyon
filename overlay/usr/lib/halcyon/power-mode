@@ -1,0 +1,10 @@
+#!/bin/sh
+# Root helper for Low Power Mode. Only accepts the two modes below.
+set -e
+mkdir -p /run/halcyon
+case "$1" in
+    power-saver) tlp power-saver >/dev/null; echo power-saver > /run/halcyon/power-mode ;;
+    auto)        tlp start >/dev/null; echo auto > /run/halcyon/power-mode ;;
+    *) echo "usage: $0 power-saver|auto" >&2; exit 2 ;;
+esac
+chmod 644 /run/halcyon/power-mode

@@ -1,0 +1,261 @@
+#!/usr/bin/python3
+"""Halcyon Control Center: quick toggles under the menu bar. Click the icon again to close."""
+import os
+import sys
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+from gi.repository import GLib, Gtk  # noqa: E402
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+WIDTH = 330
+
+
+def wifi_state():
+    on = hc.run("nmcli", "radio", "wifi") == "enabled"
+    ssid = ""
+    for line in hc.run("nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active").splitlines():
+        name, _, kind = line.rpartition(":")
+        if kind == "802-11-wireless":
+            ssid = name.replace("\\:", ":")
+    return on, ssid
+
+
+def bluetooth_state():
+    try:
+        if not os.listdir("/sys/class/bluetooth"):
+            return None
+    except OSError:
+        return None
+    return "Powered: yes" in hc.run("bluetoothctl", "show")
+
+
+def backlight():
+    out = hc.run("brightnessctl", "-m", "-c", "backlight", "info")
+    if not out:
+        return None
+    try:
+        return int(out.split(",")[3].rstrip("%"))
+    except (IndexError, ValueError):
+        return None
+
+
+def volume():
+    out = hc.run("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@")
+    try:
+        return min(1.0, float(out.split()[1])), "MUTED" in out
+    except (IndexError, ValueError):
+        return None, False
+
+
+class Toggle(Gtk.Box):
+    """Round button + title + caption, the basic Control Center row."""
+
+    def __init__(self, icon, title, on_click, detail=None):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.button = hc.add_class(Gtk.Button(), "hc-round")
+        self.button.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU))
+        self.button.set_valign(Gtk.Align.CENTER)
+        self.button.connect("clicked", lambda *_: on_click())
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        texts.set_valign(Gtk.Align.CENTER)
+        self.title = hc.label(title, "hc-heading")
+        self.caption = hc.label("", "hc-caption")
+        texts.pack_start(self.title, False, False, 0)
+        texts.pack_start(self.caption, False, False, 0)
+        self.pack_start(self.button, False, False, 0)
+        self.pack_start(texts, True, True, 0)
+        if detail:
+            more = hc.add_class(Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.MENU), "flat")
+            more.set_tooltip_text("Settings")
+            more.set_valign(Gtk.Align.CENTER)
+            more.connect("clicked", lambda *_: detail())
+            self.pack_end(more, False, False, 0)
+
+    def set(self, on, caption=""):
+        ctx = self.button.get_style_context()
+        (ctx.add_class if on else ctx.remove_class)("on")
+        self.caption.set_text(caption)
+
+
+def tile(*children, spacing=8):
+    box = hc.add_class(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing), "hc-tile")
+    for c in children:
+        box.pack_start(c, False, False, 0)
+    return box
+
+
+class ControlCenter(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Control Center")
+        self.set_wmclass("halcyon-control-center", "Halcyon-control-center")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_keep_above(True)
+        self.set_type_hint(hc.Gdk.WindowTypeHint.UTILITY)
+        hc.make_translucent(self)
+        hc.add_class(self, "hc-popup")
+        self.busy = False
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_border_width(12)
+        root.set_size_request(WIDTH, -1)
+        self.add(root)
+
+        self.wifi = Toggle("network-wireless-symbolic", "Wi-Fi", self.toggle_wifi, lambda: hc.spawn("nm-connection-editor"))
+        self.bt = Toggle("bluetooth-active-symbolic", "Bluetooth", self.toggle_bt, lambda: hc.spawn("blueman-manager"))
+        root.pack_start(tile(self.wifi, self.bt), False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
+        self.dark = Toggle("weather-clear-night-symbolic", "Dark Mode", self.toggle_dark)
+        self.lowpower = Toggle("battery-caution-symbolic", "Low Power", self.toggle_lowpower)
+        self.dnd = Toggle("notifications-disabled-symbolic", "Do Not Disturb", self.toggle_dnd)
+        grid.attach(tile(self.dark), 0, 0, 1, 1)
+        grid.attach(tile(self.lowpower), 1, 0, 1, 1)
+        grid.attach(tile(self.dnd), 0, 1, 2, 1)
+        root.pack_start(grid, False, False, 0)
+
+        self.brightness = None
+        if backlight() is not None:
+            self.brightness = self.slider(self.set_brightness)
+            root.pack_start(tile(hc.label("Display", "hc-heading"), self.row("display-brightness-symbolic", self.brightness)), False, False, 0)
+
+        self.volume = self.slider(self.set_volume)
+        self.mute = hc.add_class(Gtk.Button.new_from_icon_name("audio-volume-high-symbolic", Gtk.IconSize.MENU), "flat")
+        self.mute.connect("clicked", lambda *_: (hc.ok("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"), self.refresh()))
+        sound = Gtk.Box(spacing=6)
+        sound.pack_start(self.mute, False, False, 0)
+        sound.pack_start(self.volume, True, True, 0)
+        root.pack_start(tile(hc.label("Sound", "hc-heading"), sound), False, False, 0)
+
+        footer = Gtk.Box(spacing=6)
+        self.battery = hc.label("", "hc-caption")
+        footer.pack_start(self.battery, True, True, 0)
+        for text, cmd in (("Privacy", "halcyon-privacy"), ("Settings", "xfce4-settings-manager")):
+            b = Gtk.Button(label=text)
+            b.connect("clicked", lambda _b, c=cmd: (hc.spawn(c), self.close()))
+            footer.pack_end(b, False, False, 0)
+        root.pack_start(footer, False, False, 0)
+
+        self.connect("focus-out-event", lambda *_: self.close())
+        self.connect("key-press-event", lambda _w, e: e.keyval == hc.Gdk.KEY_Escape and self.close())
+        self.refresh()
+        GLib.timeout_add_seconds(2, self.refresh)
+        self.show_all()
+        self.place()
+
+    def slider(self, callback):
+        s = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        s.set_draw_value(False)
+        s.set_hexpand(True)
+        s._timer = None
+
+        def changed(scale):
+            if self.busy:
+                return
+            if scale._timer:
+                GLib.source_remove(scale._timer)
+            scale._timer = GLib.timeout_add(60, lambda: (callback(int(scale.get_value())), setattr(scale, "_timer", None)) and False)
+
+        s.connect("value-changed", changed)
+        return s
+
+    def row(self, icon, widget):
+        box = Gtk.Box(spacing=8)
+        box.pack_start(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU), False, False, 0)
+        box.pack_start(widget, True, True, 0)
+        return box
+
+    def place(self):
+        geo = hc.pointer_monitor_geometry()
+        w, _ = self.get_size()
+        self.move(geo.x + geo.width - w - 8, geo.y + 30)
+
+    # ---- actions
+    def toggle_wifi(self):
+        on, _ = wifi_state()
+        hc.ok("nmcli", "radio", "wifi", "off" if on else "on")
+        self.refresh()
+
+    def toggle_bt(self):
+        state = bluetooth_state()
+        if state is None:
+            return
+        if not state:
+            hc.ok("rfkill", "unblock", "bluetooth")
+        hc.ok("bluetoothctl", "power", "off" if state else "on")
+        self.refresh()
+
+    def toggle_dark(self):
+        hc.ok("halcyon-appearance", "toggle")
+        self.refresh()
+
+    def toggle_lowpower(self):
+        hc.set_low_power(not hc.low_power_on())
+        self.refresh()
+
+    def toggle_dnd(self):
+        on = hc.run("xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb") == "true"
+        hc.ok("xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb", "-n", "-t", "bool", "-s", "false" if on else "true")
+        self.refresh()
+
+    def set_brightness(self, value):
+        hc.ok("brightnessctl", "-q", "-c", "backlight", "set", f"{max(value, 3)}%")
+
+    def set_volume(self, value):
+        hc.ok("wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", f"{value / 100:.2f}")
+
+    # ---- state
+    def refresh(self):
+        self.busy = True
+        on, ssid = wifi_state()
+        self.wifi.set(on, (ssid or "Not connected") if on else "Off")
+        bt = bluetooth_state()
+        self.bt.set(bool(bt), "Not available" if bt is None else ("On" if bt else "Off"))
+        self.bt.button.set_sensitive(bt is not None)
+        self.dark.set(hc.appearance() == "dark", "On" if hc.appearance() == "dark" else "Off")
+        lp = hc.low_power_on()
+        self.lowpower.set(lp, "Saving battery" if lp else "Off")
+        dnd = hc.run("xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb") == "true"
+        self.dnd.set(dnd, "Notifications silenced" if dnd else "Off")
+        if self.brightness is not None:
+            b = backlight()
+            if b is not None and not self.brightness._timer:
+                self.brightness.set_value(b)
+        vol, muted = volume()
+        self.volume.set_sensitive(vol is not None)
+        if vol is not None and not self.volume._timer:
+            self.volume.set_value(round(vol * 100))
+        icon = "audio-volume-muted-symbolic" if muted else "audio-volume-high-symbolic"
+        self.mute.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU))
+        bat = psutil.sensors_battery() if psutil else None
+        if bat:
+            state = "charging" if bat.power_plugged else "on battery"
+            self.battery.set_text(f"Battery {round(bat.percent)}% · {state}")
+        else:
+            self.battery.set_text("")
+        self.busy = False
+        return True
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.ControlCenter")
+        self.window = None
+
+    def do_activate(self):
+        if self.window is not None:  # second click on the menu bar icon closes it
+            self.window.close()
+            return
+        self.window = ControlCenter(self)
+        self.window.connect("destroy", lambda *_: self.quit())
+
+
+if __name__ == "__main__":
+    App().run(sys.argv)

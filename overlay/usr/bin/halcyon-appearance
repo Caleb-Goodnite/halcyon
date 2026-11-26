@@ -1,0 +1,39 @@
+#!/bin/sh
+# halcyon-appearance light|dark|toggle|get|apply : switch the whole desktop's look.
+state="$HOME/.config/halcyon/appearance"
+mkdir -p "$(dirname "$state")"
+current=$(cat "$state" 2>/dev/null || echo light)
+case "$1" in
+    get) echo "$current"; exit 0 ;;
+    toggle) [ "$current" = dark ] && mode=light || mode=dark ;;
+    light|dark) mode=$1 ;;
+    apply|"") mode=$current ;;
+    *) echo "usage: halcyon-appearance light|dark|toggle|get" >&2; exit 2 ;;
+esac
+echo "$mode" > "$state"
+
+if [ "$mode" = dark ]; then
+    gtk=Halcyon-Dark icons=Halcyon-Dark wp=ridge-night panel="0.17 0.17 0.18 0.82" scheme=prefer-dark
+else
+    gtk=Halcyon icons=Halcyon wp=ridge-day panel="0.965 0.965 0.965 0.80" scheme=default
+fi
+q() { xfconf-query "$@" 2>/dev/null; }
+q -c xsettings -p /Net/ThemeName -n -t string -s "$gtk"
+q -c xsettings -p /Net/IconThemeName -n -t string -s "$icons"
+q -c xfwm4 -p /general/theme -n -t string -s "$gtk"
+set -- $panel
+q -c xfce4-panel -p /panels/panel-1/background-rgba -n -t double -t double -t double -t double -s "$1" -s "$2" -s "$3" -s "$4"
+gsettings set net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/dock1/ theme "$gtk" 2>/dev/null
+gsettings set org.gnome.desktop.interface color-scheme "$scheme" 2>/dev/null
+gsettings set org.gnome.desktop.interface gtk-theme "$gtk" 2>/dev/null
+
+# Swap the wallpaper only if it's still one of Halcyon's (don't override the user's own picture).
+for mon in $(xrandr --listmonitors 2>/dev/null | awk 'NR>1 {print $NF}'); do
+    p="/backdrop/screen0/monitor$mon/workspace0/last-image"
+    cur=$(q -c xfce4-desktop -p "$p")
+    case "$cur" in ""|/usr/share/backgrounds/halcyon/*|/usr/share/backgrounds/xfce/*)
+        q -c xfce4-desktop -p "$p" -n -t string -s "/usr/share/backgrounds/halcyon/$wp.jpg"
+        q -c xfce4-desktop -p "/backdrop/screen0/monitor$mon/workspace0/image-style" -n -t int -s 5 ;;
+    esac
+done
+exit 0

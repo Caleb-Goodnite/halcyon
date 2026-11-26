@@ -1,0 +1,4 @@
+#!/bin/sh
+# Halcyon Search (Super+Space). Local only: it searches the apps on this computer.
+pkill -x rofi && exit 0
+exec /usr/lib/halcyon/rofi-launch search

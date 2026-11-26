@@ -1,0 +1,5 @@
+out/
+*.iso
+*.part
+__pycache__/
+.DS_Store

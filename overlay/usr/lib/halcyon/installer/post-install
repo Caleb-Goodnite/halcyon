@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs inside the newly installed system: remove everything that only belongs on the USB drive.
+export DEBIAN_FRONTEND=noninteractive
+rm -f /etc/polkit-1/rules.d/49-halcyon-live.rules
+rm -f /usr/share/applications/halcyon-install.desktop
+rm -rf /etc/live
+apt-get -y purge live-boot live-boot-initramfs-tools live-config live-tools calamares >/dev/null 2>&1 || true
+apt-get -y autoremove --purge >/dev/null 2>&1 || true
+rm -rf /etc/calamares
+exit 0

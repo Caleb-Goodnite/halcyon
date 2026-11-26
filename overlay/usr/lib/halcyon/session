@@ -1,0 +1,13 @@
+#!/bin/sh
+# Runs at every login (autostart).
+/usr/lib/halcyon/first-login
+halcyon-appearance apply
+halcyon-compositor &
+plank >/dev/null 2>&1 &
+halcyon-agent >/dev/null 2>&1 &
+lxpolkit >/dev/null 2>&1 &
+if [ -d /run/live/medium ] && [ ! -e "$HOME/.config/halcyon/welcomed" ]; then
+    touch "$HOME/.config/halcyon/welcomed"
+    (sleep 4; halcyon-welcome) &
+fi
+wait

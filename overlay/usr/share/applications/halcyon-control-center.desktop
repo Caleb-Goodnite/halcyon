@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Control Center
+Exec=halcyon-control-center
+Icon=halcyon-control-center-symbolic
+Comment=Wi-Fi, Bluetooth, sound, brightness, dark mode, Low Power
+Categories=Settings;
+Terminal=false
+StartupNotify=false

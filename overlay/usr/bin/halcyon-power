@@ -1,0 +1,42 @@
+#!/usr/bin/python3
+"""Sleep / Restart / Shut Down / Log Out with a confirmation that acts on its own after 60s."""
+import sys
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+from gi.repository import GLib, Gtk  # noqa: E402
+
+ACTIONS = {
+    "restart": ("restart your computer", "Restart", ["xfce4-session-logout", "--reboot", "--fast"]),
+    "shutdown": ("shut down your computer", "Shut Down", ["xfce4-session-logout", "--halt", "--fast"]),
+    "logout": ("log out", "Log Out", ["xfce4-session-logout", "--logout", "--fast"]),
+}
+action = sys.argv[1] if len(sys.argv) > 1 else "shutdown"
+if action == "sleep":
+    hc.spawn("xfce4-session-logout", "--suspend")
+    sys.exit(0)
+phrase, verb, cmd = ACTIONS[action]
+
+dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION, text=f"Are you sure you want to {phrase} now?")
+dialog.set_icon_name("system-shutdown")
+dialog.set_keep_above(True)
+dialog.set_position(Gtk.WindowPosition.CENTER)
+dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+dialog.add_button(verb, Gtk.ResponseType.OK).get_style_context().add_class("suggested-action")
+dialog.set_default_response(Gtk.ResponseType.OK)
+remaining = [60]
+
+
+def tick():
+    remaining[0] -= 1
+    dialog.format_secondary_text(f"If you do nothing, this will happen automatically in {remaining[0]} seconds.")
+    if remaining[0] <= 0:
+        dialog.response(Gtk.ResponseType.OK)
+        return False
+    return True
+
+
+tick()
+GLib.timeout_add_seconds(1, tick)
+if dialog.run() == Gtk.ResponseType.OK:
+    hc.spawn(*cmd)

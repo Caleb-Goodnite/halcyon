@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Sleep
+Exec=halcyon-power sleep
+Icon=system-suspend

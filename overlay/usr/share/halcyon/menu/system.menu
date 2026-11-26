@@ -1,0 +1,24 @@
+<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN"
+ "http://www.freedesktop.org/standards/menu-spec/menu-1.0.dtd">
+<!-- The logo menu at the left end of the menu bar. -->
+<Menu>
+  <Name>Halcyon</Name>
+  <AppDir>/usr/share/halcyon/menu</AppDir>
+  <Include><All/></Include>
+  <Layout>
+    <Filename>about.desktop</Filename>
+    <Separator/>
+    <Filename>settings.desktop</Filename>
+    <Filename>privacy.desktop</Filename>
+    <Filename>apps.desktop</Filename>
+    <Separator/>
+    <Filename>forcequit.desktop</Filename>
+    <Separator/>
+    <Filename>sleep.desktop</Filename>
+    <Filename>restart.desktop</Filename>
+    <Filename>shutdown.desktop</Filename>
+    <Separator/>
+    <Filename>lock.desktop</Filename>
+    <Filename>logout.desktop</Filename>
+  </Layout>
+</Menu>

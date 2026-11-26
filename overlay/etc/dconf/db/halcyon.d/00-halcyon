@@ -1,0 +1,27 @@
+# Dock
+[net/launchpad/plank/docks/dock1]
+theme='Halcyon'
+icon-size=48
+zoom-enabled=true
+zoom-percent=150
+hide-mode='none'
+position='bottom'
+alignment='center'
+items-alignment='center'
+show-dock-item=false
+lock-items=false
+pressure-reveal=false
+dock-items=['01-files.dockitem', '02-apps.dockitem', '03-firefox.dockitem', '04-mousepad.dockitem', '05-terminal.dockitem', '06-settings.dockitem', '07-overview.dockitem', '99-trash.dockitem']
+
+# GTK apps that read GNOME settings
+[org/gnome/desktop/interface]
+gtk-theme='Halcyon'
+icon-theme='Halcyon'
+font-name='Inter 10'
+color-scheme='default'
+cursor-theme='Adwaita'
+
+[org/gnome/desktop/privacy]
+remember-recent-files=true
+report-technical-problems=false
+send-software-usage-stats=false

@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Restart…
+Exec=halcyon-power restart
+Icon=system-reboot

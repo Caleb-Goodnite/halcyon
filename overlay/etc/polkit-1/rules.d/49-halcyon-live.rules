@@ -1,0 +1,6 @@
+// Live USB session only (deleted by the installer): no password prompts for the live user.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "halcyon" && subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Combine the colour set for the current appearance with the requested layout.
+style=$1
+mode=$(cat "$HOME/.config/halcyon/appearance" 2>/dev/null || echo light)
+[ "$mode" = dark ] || mode=light
+icons=Halcyon; [ "$mode" = dark ] && icons=Halcyon-Dark
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/halcyon"
+mkdir -p "$cache"
+cat /usr/share/halcyon/rofi/colors-$mode.rasi /usr/share/halcyon/rofi/$style.rasi > "$cache/$style.rasi"
+exec rofi -show drun -modi drun -show-icons -icon-theme "$icons" -drun-display-format "{name}" \
+    -disable-history -no-lazy-grab -theme "$cache/$style.rasi"

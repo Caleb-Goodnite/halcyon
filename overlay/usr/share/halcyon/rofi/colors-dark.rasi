@@ -1,0 +1,2 @@
+* { hc-bg: rgba(44,44,46,92%); hc-fg: #ededed; hc-dim: #9a9a9e; hc-sel: #3d8ef7; hc-border: rgba(0,0,0,50%);
+    hc-grid-bg: rgba(10,10,14,55%); hc-grid-fg: #ffffff; hc-grid-sel: rgba(255,255,255,18%); }

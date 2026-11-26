@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Force Quit
+Exec=halcyon-forcequit
+Icon=process-stop
+Comment=End an app that stopped responding
+Categories=System;
+Terminal=false
+StartupNotify=false

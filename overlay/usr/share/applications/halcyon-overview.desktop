@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Overview
+Exec=halcyon-overview
+Icon=preferences-system-windows
+Comment=See all open windows
+Categories=Utility;
+Terminal=false
+StartupNotify=false
