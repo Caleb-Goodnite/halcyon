@@ -1,0 +1,10 @@
+#!/bin/sh
+# The X session for Halcyon Recovery (runs as root, started by halcyon-recovery.service).
+export XDG_CONFIG_DIRS=/etc/xdg/halcyon:/etc/xdg GTK_THEME=Halcyon XCURSOR_THEME=Adwaita XCURSOR_SIZE=24
+export NO_AT_BRIDGE=1
+export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1  # WebKit's sandbox can't run as root
+xsetroot -cursor_name left_ptr -solid '#1d2430' 2>/dev/null
+setxkbmap -option '' 2>/dev/null
+xfsettingsd --no-daemon --disable-wm-check >/dev/null 2>&1 &
+xfwm4 --compositor=off >/dev/null 2>&1 &
+exec /usr/lib/halcyon/recovery

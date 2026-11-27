@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Horizon
+GenericName=Web Browser
+Comment=Browse the web, watch videos, and keep bookmarks
+Exec=halcyon-horizon %U
+Icon=halcyon-horizon
+Categories=Network;WebBrowser;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+Keywords=web;internet;browser;www;youtube;private;bookmarks;
+Terminal=false
+StartupNotify=true
+StartupWMClass=halcyon-horizon

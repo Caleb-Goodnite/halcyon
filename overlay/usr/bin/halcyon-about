@@ -72,12 +72,13 @@ for i, (k, v) in enumerate(rows):
     grid.attach(hc.label(v), 1, i, 1, 1)
 info.pack_start(grid, False, False, 0)
 buttons = Gtk.Box(spacing=8)
-for text, cmd in (("Privacy & Security…", "halcyon-privacy"), ("Settings…", "halcyon-settings")):
+for text, cmd in (("System Report…", "halcyon-sysinfo"), ("Privacy & Security…", "halcyon-privacy"),
+                  ("Settings…", "halcyon-settings")):
     b = Gtk.Button(label=text)
     b.connect("clicked", lambda _b, c=cmd: hc.spawn(c))
     buttons.pack_start(b, False, False, 0)
 info.pack_start(buttons, False, False, 14)
-info.pack_start(hc.label("Free and open-source software built on Debian and Linux.", "hc-caption"), False, False, 0)
+info.pack_start(hc.label("Built on Debian and Linux.", "hc-caption"), False, False, 0)
 info.pack_start(hc.label("Half Dome wallpaper based on a photo by MichaelDPhotos (CC BY-SA 4.0).", "hc-caption"),
                 False, False, 0)
 box.pack_start(info, True, True, 0)

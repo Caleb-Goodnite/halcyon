@@ -1,0 +1,188 @@
+#!/usr/bin/python3
+"""The volume and brightness overlay: a frosted square near the bottom of the screen with a big
+icon and a row of 16 steps, shown when you press the volume or brightness keys.
+
+  halcyon-hud volume up|down|mute
+  halcyon-hud brightness up|down
+
+Each key press changes the setting by one step (1/16) and shows the new level. Pressing again
+while it's showing reuses the same overlay, which fades away a moment after the last press.
+"""
+import math
+import sys
+
+import cairo
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+SIZE = 200
+STEPS = 16
+SHOW_SECONDS = 1.4
+FADE_SECONDS = 0.35
+
+
+def change(kind, how):
+    """Apply one key press; returns (level 0..1, icon name, muted/off)."""
+    if kind == "brightness":
+        now = hc.backlight()
+        if now is None:
+            return None
+        target = now + 100 / STEPS if how == "up" else now - 100 / STEPS
+        target = max(1, min(100, round(target)))
+        hc.ok("brightnessctl", "-q", "-c", "backlight", "set", f"{target}%")
+        level = (hc.backlight() or target) / 100
+        return level, "display-brightness-symbolic", False
+    vol, muted = hc.volume()
+    if vol is None:
+        return None
+    if how == "mute":
+        hc.ok("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle")
+    else:
+        if muted:
+            hc.ok("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0")
+        step = 1 / STEPS
+        target = max(0.0, min(1.0, round((vol + (step if how == "up" else -step)) * STEPS) / STEPS))
+        hc.ok("wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", f"{target:.4f}")
+        if how == "up" or target > 0:
+            hc.play_sound("audio-volume-change")
+    vol, muted = hc.volume()
+    vol = vol or 0.0
+    icon = ("audio-volume-muted-symbolic" if muted or vol == 0 else
+            "audio-volume-low-symbolic" if vol < 0.34 else
+            "audio-volume-medium-symbolic" if vol < 0.67 else "audio-volume-high-symbolic")
+    return vol, icon, muted
+
+
+class Hud(Gtk.Window):
+    def __init__(self, app):
+        super().__init__(type=Gtk.WindowType.POPUP)
+        self.app = app
+        self.set_wmclass("halcyon-hud", "Halcyon-hud")
+        self.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+        self.set_accept_focus(False)
+        self.set_keep_above(True)
+        self.set_app_paintable(True)
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        self.rounded = visual is not None and screen.is_composited()
+        if self.rounded:
+            self.set_visual(visual)
+        self.set_size_request(SIZE, SIZE)
+        self.connect("draw", self.paint)
+        self.level, self.icon, self.off = 0.0, "audio-volume-high-symbolic", False
+        self.hide_timer = None
+        self.fade_timer = None
+
+    def update(self, level, icon, off):
+        self.level, self.icon, self.off = level, icon, off
+        geo = hc.pointer_monitor_geometry()
+        self.move(geo.x + (geo.width - SIZE) // 2, geo.y + geo.height - SIZE - int(geo.height * 0.12))
+        if self.fade_timer:
+            GLib.source_remove(self.fade_timer)
+            self.fade_timer = None
+        self.set_opacity(1.0)
+        self.show()
+        self.queue_draw()
+        if self.hide_timer:
+            GLib.source_remove(self.hide_timer)
+        self.hide_timer = GLib.timeout_add(int(SHOW_SECONDS * 1000), self.fade)
+
+    def fade(self):
+        self.hide_timer = None
+        start = GLib.get_monotonic_time()
+
+        def step():
+            t = (GLib.get_monotonic_time() - start) / (FADE_SECONDS * 1e6)
+            if t >= 1:
+                self.fade_timer = None
+                self.hide()
+                self.app.release_soon()
+                return False
+            self.set_opacity(1 - t)
+            return True
+        self.fade_timer = GLib.timeout_add(16, step)
+        return False
+
+    def paint(self, _w, cr):
+        dark = hc.appearance() == "dark"
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        r = 18 if self.rounded else 0
+        cr.new_sub_path()
+        cr.arc(SIZE - r, r, r, -math.pi / 2, 0)
+        cr.arc(SIZE - r, SIZE - r, r, 0, math.pi / 2)
+        cr.arc(r, SIZE - r, r, math.pi / 2, math.pi)
+        cr.arc(r, r, r, math.pi, 1.5 * math.pi)
+        cr.close_path()
+        cr.set_source_rgba(*((0.16, 0.16, 0.17, 0.78) if dark else (0.90, 0.90, 0.91, 0.80)))
+        cr.fill()
+        ink = Gdk.RGBA()
+        ink.parse("#d6d6d8" if dark else "#4a4a4c")
+        info = Gtk.IconTheme.get_default().lookup_icon(self.icon, 96, Gtk.IconLookupFlags.FORCE_SIZE)
+        if info is not None:
+            try:
+                pix, _ = info.load_symbolic(ink, None, None, None)
+                Gdk.cairo_set_source_pixbuf(cr, pix, (SIZE - pix.get_width()) / 2, 34)
+                cr.paint()
+            except GLib.Error:
+                pass
+        # the 16 steps
+        cell, gap = 9, 1
+        total = STEPS * cell + (STEPS - 1) * gap
+        x0, y0 = (SIZE - total) / 2, SIZE - 36
+        lit = 0 if self.off else round(self.level * STEPS)
+        for i in range(STEPS):
+            x = x0 + i * (cell + gap)
+            if i < lit:
+                cr.set_source_rgba(*((0.88, 0.88, 0.9, 1) if dark else (0.22, 0.22, 0.23, 1)))
+            else:
+                cr.set_source_rgba(*((1, 1, 1, 0.16) if dark else (0, 0, 0, 0.14)))
+            cr.rectangle(x, y0, cell, 7)
+            cr.fill()
+        return False
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.HUD", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.hud = None
+        self.quit_timer = None
+
+    def do_command_line(self, line):
+        args = line.get_arguments()[1:]
+        if len(args) != 2 or args[0] not in ("volume", "brightness") or args[1] not in ("up", "down", "mute"):
+            line.printerr_literal("usage: halcyon-hud volume up|down|mute | brightness up|down\n")
+            return 2
+        self.hold()
+        if self.quit_timer:
+            GLib.source_remove(self.quit_timer)
+            self.quit_timer = None
+        result = change(*args)
+        if result is None:
+            self.release_soon()
+            return 0
+        if self.hud is None:
+            self.hud = Hud(self)
+        self.hud.update(*result)
+        return 0
+
+    def release_soon(self):
+        """Stay around a few seconds in case another key press comes, then quit."""
+        if self.quit_timer is None:
+            self.quit_timer = GLib.timeout_add_seconds(4, self.done)
+
+    def done(self):
+        self.quit_timer = None
+        if self.hud is None or not self.hud.get_visible():
+            self.quit()
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(hc.main(lambda: App().run(sys.argv), "halcyon-hud"))

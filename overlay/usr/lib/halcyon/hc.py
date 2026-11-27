@@ -1,4 +1,5 @@
 """Shared helpers for Halcyon's small desktop apps (GTK 3, architecture independent)."""
+import glob
 import json
 import os
 import shutil
@@ -217,6 +218,23 @@ def make_translucent(window):
         window.set_app_paintable(True)
 
 
+def blurred_pixbuf(path, width, height):
+    """A picture scaled to cover width x height and softly blurred (by scaling it down and back
+    up a few times: fast, and good enough for a backdrop). None if it can't be read."""
+    from gi.repository import GdkPixbuf
+    try:
+        pb = GdkPixbuf.Pixbuf.new_from_file(path)
+    except GLib.Error:
+        return None
+    scale = max(width / pb.get_width(), height / pb.get_height())
+    w, h = max(1, int(pb.get_width() * scale)), max(1, int(pb.get_height() * scale))
+    pb = pb.scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR).new_subpixbuf(
+        (w - width) // 2, (h - height) // 2, width, height)
+    for div in (4, 12, 36, 12, 4, 1):
+        pb = pb.scale_simple(max(1, width // div), max(1, height // div), GdkPixbuf.InterpType.BILINEAR)
+    return pb
+
+
 def pointer_monitor_geometry():
     display = Gdk.Display.get_default()
     seat = display.get_default_seat()
@@ -276,10 +294,24 @@ def _pw_nodes():
 IGNORED_AUDIO_APPS = {"org.PulseAudio.pavucontrol", "pavucontrol", "xfce4-pulseaudio-plugin"}
 
 
-def microphone_users():
+def devices_maybe_in_use():
+    """A cheap test (a few small files, no programs run) for whether a microphone or camera could
+    be in use. False means certainly not, so a poller can skip the full scan and save battery.
+    Bluetooth microphones don't show up here, so pollers still do a full scan now and then."""
+    for path in glob.glob("/proc/asound/card*/pcm*c/sub*/status"):
+        if "RUNNING" in read(path):
+            return True
+    for dev in glob.glob("/sys/class/video4linux/video*/device"):
+        usb = os.path.dirname(os.path.realpath(dev))
+        if read(os.path.join(usb, "power", "runtime_status"), "active") != "suspended":
+            return True
+    return False
+
+
+def microphone_users(nodes=None):
     """Apps currently recording audio from an input device."""
     users = set()
-    for node in _pw_nodes():
+    for node in _pw_nodes() if nodes is None else nodes:
         info = node.get("info", {})
         props = info.get("props", {})
         if props.get("media.class") != "Stream/Input/Audio" or info.get("state") != "running":
@@ -293,7 +325,7 @@ def microphone_users():
     return sorted(users)
 
 
-def camera_users():
+def camera_users(nodes=None):
     """Processes (owned by you) that have a camera device open."""
     users = set()
     for pid in filter(str.isdigit, os.listdir("/proc")):
@@ -309,7 +341,7 @@ def camera_users():
                     break
             except OSError:
                 continue
-    for node in _pw_nodes():
+    for node in _pw_nodes() if nodes is None else nodes:
         info = node.get("info", {})
         props = info.get("props", {})
         if props.get("media.class") == "Stream/Input/Video" and info.get("state") == "running":

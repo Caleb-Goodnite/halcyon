@@ -9,3 +9,5 @@ shim-signed
 # Hardware video decoding on Intel GPUs (old and new) saves battery during video.
 i965-va-driver
 intel-media-va-driver
+# Keeps Intel laptops cool without spinning the fans up (and saves battery).
+thermald

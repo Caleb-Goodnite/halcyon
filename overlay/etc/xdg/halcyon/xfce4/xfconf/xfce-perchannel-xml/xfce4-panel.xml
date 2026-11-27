@@ -22,8 +22,8 @@
       <property name="plugin-ids" type="array">
         <value type="int" value="1"/><value type="int" value="2"/><value type="int" value="3"/>
         <value type="int" value="4"/><value type="int" value="5"/><value type="int" value="6"/>
-        <value type="int" value="7"/><value type="int" value="10"/><value type="int" value="8"/>
-        <value type="int" value="9"/><value type="int" value="11"/>
+        <value type="int" value="7"/><value type="int" value="8"/><value type="int" value="9"/>
+        <value type="int" value="11"/><value type="int" value="10"/>
       </property>
     </property>
   </property>
@@ -37,9 +37,18 @@
       <property name="custom-menu-file" type="string" value="/usr/share/halcyon/menu/system.menu"/>
     </property>
     <property name="plugin-2" type="string" value="appmenu">
-      <property name="bold-application-name" type="bool" value="true"/>
+      <property name="bold-application-name" type="bool" value="false"/>
       <property name="compact-mode" type="bool" value="false"/>
       <property name="expand" type="bool" value="false"/>
+      <!-- The plugin reads its options from this nested path. Its own "bold" option bolds the
+           wrong item, so the theme bolds the app name instead (halcyon-base.css). -->
+      <property name="plugins" type="empty">
+        <property name="plugin-2" type="empty">
+          <property name="bold-application-name" type="bool" value="false"/>
+          <property name="compact-mode" type="bool" value="false"/>
+          <property name="expand" type="bool" value="false"/>
+        </property>
+      </property>
     </property>
     <property name="plugin-3" type="string" value="separator">
       <property name="expand" type="bool" value="true"/>
@@ -57,7 +66,7 @@
       <property name="hide-new-items" type="bool" value="false"/>
     </property>
     <property name="plugin-6" type="string" value="pulseaudio">
-      <property name="enable-keyboard-shortcuts" type="bool" value="true"/>
+      <property name="enable-keyboard-shortcuts" type="bool" value="false"/>
       <property name="play-sound" type="bool" value="true"/>
       <property name="show-notifications" type="uint" value="1"/>
     </property>
@@ -73,7 +82,7 @@
     <property name="plugin-10" type="string" value="clock">
       <property name="mode" type="uint" value="2"/>
       <property name="digital-layout" type="uint" value="3"/>
-      <property name="digital-time-format" type="string" value="%a %-I:%M %p"/>
+      <property name="digital-time-format" type="string" value="%a %b %-d  %-I:%M %p"/>
       <property name="digital-time-font" type="string" value="Inter 10"/>
       <property name="tooltip-format" type="string" value="%A, %B %-d, %Y"/>
     </property>

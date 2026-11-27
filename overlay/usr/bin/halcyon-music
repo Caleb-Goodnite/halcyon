@@ -1155,7 +1155,7 @@ class App(Gtk.Application):
     def about(self):
         dlg = Gtk.AboutDialog(transient_for=self.window, modal=True, program_name="Music",
                               logo_icon_name="halcyon-music", comments="Your music, on your computer.",
-                              license_type=Gtk.License.GPL_3_0, website="https://github.com/Caleb-Goodnite/halcyon")
+                              website="https://github.com/Caleb-Goodnite/halcyon-releases")
         dlg.run()
         dlg.destroy()
 

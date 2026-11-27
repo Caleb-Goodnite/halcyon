@@ -1,0 +1,405 @@
+#!/usr/bin/python3
+"""Halcyon Recovery: the tools you reach by holding Control-H while the computer starts.
+
+Repair the system, reset a password, check or erase disks, get help on the web, or open a
+Terminal. It runs as the administrator (root) in its own small session, with no login window,
+so it also works when your account or the desktop doesn't. It asks for no password of its own:
+an encrypted disk already asked for its password before Recovery could start, and anyone who can
+start an unencrypted computer from a USB drive could reach these tools anyway.
+
+  --window   run as an ordinary window inside a desktop session (for trying it out)
+"""
+import os
+import pwd
+import re
+import subprocess
+import sys
+import threading
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+WINDOWED = "--window" in sys.argv
+LIVE = os.path.isdir("/run/live")
+WALLPAPER = "/usr/share/backgrounds/halcyon/half-dome-night.jpg"
+ENV = dict(os.environ, DEBIAN_FRONTEND="noninteractive", LC_ALL="C.UTF-8",
+           APT_LISTCHANGES_FRONTEND="none", NEEDRESTART_MODE="a")
+CSS = b"""
+.hc-recovery-row { padding: 8px 10px; }
+.hc-recovery-row label.hc-heading { font-size: 1.05em; }
+.hc-recovery-log { font-family: monospace; font-size: 0.85em; }
+.hc-recovery-list { border: 1px solid @hc_border; border-radius: 6px; }
+"""
+
+TOOLS = [
+    ("repair", "applications-system", "Repair Halcyon",
+     "Finish interrupted updates and replace damaged system files."),
+    ("password", "dialog-password", "Reset Password",
+     "Choose a new password for an account on this computer."),
+    ("dms", "halcyon-dms", "DMS",
+     "Check, repair, partition, or erase a disk."),
+    ("web", "halcyon-horizon", "Get Help Online",
+     "Browse the web with Horizon to find answers."),
+    ("terminal", "utilities-terminal", "Terminal",
+     "Type commands as the administrator (root)."),
+    ("reinstall", "system-software-install", "Reinstall Halcyon",
+     "Put a fresh copy of Halcyon OS on this computer."),
+]
+
+
+def people():
+    """Accounts that log in on this computer: (login, full name)."""
+    out = []
+    for p in pwd.getpwall():
+        if 1000 <= p.pw_uid < 60000 and not p.pw_shell.endswith(("nologin", "false")):
+            out.append((p.pw_name, p.pw_gecos.split(",")[0] or p.pw_name))
+    return sorted(out, key=lambda u: u[1].lower())
+
+
+def online():
+    return hc.run("nmcli", "-t", "networking", "connectivity", timeout=5) == "full"
+
+
+class Backdrop(Gtk.Window):
+    """The dark wallpaper behind everything (kept below every window, like a desktop)."""
+
+    def __init__(self):
+        super().__init__(title="Halcyon Recovery")
+        self.set_type_hint(Gdk.WindowTypeHint.DESKTOP)
+        self.set_decorated(False)
+        screen = Gdk.Screen.get_default()
+        self.width, self.height = screen.get_width(), screen.get_height()
+        self.move(0, 0)
+        self.set_default_size(self.width, self.height)
+        self.bg = hc.blurred_pixbuf(WALLPAPER, self.width, self.height)
+        self.set_app_paintable(True)
+        self.connect("draw", self.paint)
+        self.show_all()
+
+    def paint(self, _w, cr):
+        if self.bg is not None:
+            Gdk.cairo_set_source_pixbuf(cr, self.bg, 0, 0)
+            cr.paint()
+            cr.set_source_rgba(0, 0, 0, 0.35)
+        else:
+            cr.set_source_rgb(0.11, 0.14, 0.19)
+        cr.paint()
+        return False
+
+
+class Recovery(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Halcyon Recovery")
+        self.set_icon_name("halcyon-logo")
+        self.set_deletable(WINDOWED)
+        self.set_resizable(False)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.connect("delete-event", lambda *_: not WINDOWED)
+        if WINDOWED:
+            self.connect("destroy", Gtk.main_quit)
+        bar = hc.titlebar(self, "Halcyon Recovery")
+        bar.set_decoration_layout("close:" if WINDOWED else ":")
+        self.back = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.MENU)
+        self.back.set_tooltip_text("Back to the list")
+        self.back.connect("clicked", lambda *_: self.show_page("tools"))
+        self.back.set_no_show_all(True)
+        bar.pack_start(self.back)
+        power = Gtk.MenuButton(image=Gtk.Image.new_from_icon_name("system-shutdown-symbolic", Gtk.IconSize.MENU))
+        power.set_tooltip_text("Restart or shut down")
+        menu = Gtk.Menu()
+        for text, verb in (("Restart", "reboot"), ("Shut Down", "poweroff")):
+            item = Gtk.MenuItem(label=text)
+            item.connect("activate", lambda _i, v=verb: self.power(v))
+            menu.append(item)
+        menu.show_all()
+        power.set_popup(menu)
+        bar.pack_end(power)
+        wifi = Gtk.Button.new_from_icon_name("network-wireless-symbolic", Gtk.IconSize.MENU)
+        wifi.set_tooltip_text("Wi-Fi")
+        wifi.connect("clicked", lambda *_: hc.spawn("halcyon-wifi"))
+        bar.pack_end(wifi)
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=150)
+        self.stack.add_named(self.tools_page(), "tools")
+        self.stack.add_named(self.password_page(), "password")
+        self.stack.add_named(self.repair_page(), "repair")
+        self.add(self.stack)
+        self.show_all()
+        self.show_page("tools")
+
+    # ---- pages
+    def tools_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_border_width(20)
+        head = Gtk.Box(spacing=14)
+        logo = Gtk.Image.new_from_icon_name("halcyon-logo", Gtk.IconSize.DIALOG)
+        logo.set_pixel_size(56)
+        head.pack_start(logo, False, False, 0)
+        words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        words.pack_start(hc.label("<b><big>Halcyon Recovery</big></b>", markup=True), False, False, 0)
+        words.pack_start(hc.label("Choose what you'd like to do, then click Continue.", "hc-caption"), False, False, 0)
+        head.pack_start(words, True, True, 0)
+        box.pack_start(head, False, False, 0)
+
+        # One click selects (Continue opens it); a double-click or Return opens it straight away.
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.BROWSE, activate_on_single_click=False)
+        hc.add_class(self.list, "hc-recovery-list")
+        self.rows = {}
+        for key, icon, title, text in TOOLS:
+            if LIVE and key in ("repair", "password"):
+                continue  # those act on an installed system, not the USB drive
+            row = Gtk.ListBoxRow()
+            row.key = key
+            line = hc.add_class(Gtk.Box(spacing=12), "hc-recovery-row")
+            img = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.DND)
+            img.set_pixel_size(36)
+            line.pack_start(img, False, False, 0)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, valign=Gtk.Align.CENTER)
+            col.pack_start(hc.label(title, "hc-heading"), False, False, 0)
+            col.pack_start(hc.label(text, "hc-caption"), False, False, 0)
+            line.pack_start(col, True, True, 0)
+            row.add(line)
+            self.list.add(row)
+            self.rows[key] = row
+        self.list.connect("row-activated", lambda _l, r: self.open(r.key))
+        self.list.select_row(self.list.get_row_at_index(0))
+        box.pack_start(self.list, False, False, 0)
+
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        go = hc.add_class(Gtk.Button(label="Continue"), "suggested-action")
+        go.set_can_default(True)
+        go.connect("clicked", lambda *_: self.list.get_selected_row() and self.open(self.list.get_selected_row().key))
+        buttons.pack_end(go, False, False, 0)
+        box.pack_start(buttons, False, False, 0)
+        self.continue_button = go
+        box.set_size_request(520, -1)
+        return box
+
+    def password_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_border_width(20)
+        box.pack_start(hc.label("<b><big>Reset Password</big></b>", markup=True), False, False, 0)
+        box.pack_start(hc.label("Choose the account, then type its new password twice.", "hc-caption"), False, False, 0)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, margin_top=8)
+        self.who = Gtk.ComboBoxText(hexpand=True)
+        for login, name in people():
+            self.who.append(login, f"{name} ({login})" if name != login else login)
+        self.who.set_active(0)
+        self.new1 = Gtk.Entry(visibility=False, activates_default=True, hexpand=True)
+        self.new2 = Gtk.Entry(visibility=False, activates_default=True)
+        for r, (text, w) in enumerate((("Account:", self.who), ("New password:", self.new1), ("Verify:", self.new2))):
+            grid.attach(hc.label(text, xalign=1.0), 0, r, 1, 1)
+            grid.attach(w, 1, r, 1, 1)
+        box.pack_start(grid, False, False, 0)
+        self.pw_message = hc.label("", "hc-caption", wrap=True)
+        box.pack_start(self.pw_message, False, False, 0)
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        reset = hc.add_class(Gtk.Button(label="Reset Password"), "suggested-action")
+        reset.set_can_default(True)
+        reset.connect("clicked", lambda *_: self.reset_password())
+        self.reset_button = reset
+        buttons.pack_end(reset, False, False, 0)
+        box.pack_start(buttons, False, False, 0)
+        return box
+
+    def repair_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_border_width(20)
+        top = Gtk.Box(spacing=10)
+        self.spinner = Gtk.Spinner()
+        top.pack_start(self.spinner, False, False, 0)
+        self.repair_status = hc.label("<b>Repairing Halcyon…</b>", markup=True)
+        top.pack_start(self.repair_status, True, True, 0)
+        box.pack_start(top, False, False, 0)
+        self.repair_detail = hc.label("This can take a few minutes. Keep the computer plugged in.", "hc-caption", wrap=True)
+        box.pack_start(self.repair_detail, False, False, 0)
+        self.log = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.CHAR)
+        hc.add_class(self.log, "hc-recovery-log")
+        scroll = Gtk.ScrolledWindow(min_content_height=220, min_content_width=480)
+        scroll.add(self.log)
+        expander = Gtk.Expander(label="Details")
+        expander.add(scroll)
+        box.pack_start(expander, True, True, 0)
+        self.repair_done = hc.add_class(Gtk.Button(label="Done"), "suggested-action")
+        self.repair_done.set_halign(Gtk.Align.END)
+        self.repair_done.connect("clicked", lambda *_: self.show_page("tools"))
+        box.pack_start(self.repair_done, False, False, 0)
+        return box
+
+    def show_page(self, name):
+        self.stack.set_visible_child_name(name)
+        self.back.set_visible(name == "password")
+        if name == "tools":
+            self.continue_button.grab_default()
+            self.list.grab_focus()
+        elif name == "password":
+            self.reset_button.grab_default()
+            self.new1.grab_focus()
+
+    # ---- tools
+    def open(self, key):
+        if key == "password":
+            self.new1.set_text("")
+            self.new2.set_text("")
+            self.pw_message.set_text("")
+            self.show_page("password")
+        elif key == "repair":
+            self.start_repair()
+        elif key == "dms":
+            hc.spawn("halcyon-dms")
+        elif key == "web":
+            hc.spawn(next((b for b in ("halcyon-horizon", "firefox-esr") if hc.have(b)), "halcyon-horizon"))
+        elif key == "terminal":
+            hc.spawn("xfce4-terminal", "--working-directory=/root")
+        elif key == "reinstall":
+            hc.alert("Reinstall Halcyon from your Halcyon USB drive.",
+                     "Plug in the USB drive, choose Restart, and start up from the drive (often by "
+                     "pressing F12, F9, or Esc as the computer starts). Then open Install Halcyon OS. "
+                     "To keep your files, back them up to another drive first; DMS and Files can help.",
+                     icon="system-software-install", parent=self)
+
+    def power(self, verb):
+        if WINDOWED:
+            hc.alert(f"Recovery would {'restart' if verb == 'reboot' else 'shut down'} the computer now.",
+                     "It's running as a window, so nothing happens.", parent=self)
+            return
+        subprocess.Popen(["systemctl", verb])
+
+    def reset_password(self):
+        login = self.who.get_active_id()
+        a, b = self.new1.get_text(), self.new2.get_text()
+        if not login:
+            self.pw_message.set_text("There are no accounts on this computer to reset.")
+        elif not a:
+            self.pw_message.set_text("Type a new password.")
+        elif a != b:
+            self.pw_message.set_text("The passwords don't match. Type them again.")
+            self.new2.set_text("")
+            self.new2.grab_focus()
+        elif ":" in login or "\n" in a:
+            self.pw_message.set_text("That password can't be used. Try another one.")
+        else:
+            done = subprocess.run(["chpasswd"], input=f"{login}:{a}\n", text=True, capture_output=True)
+            if done.returncode != 0:
+                self.pw_message.set_text("The password couldn't be changed: " + (done.stderr.strip() or "unknown error"))
+                return
+            name = dict(people()).get(login, login)
+            hc.alert(f"The password for “{name}” was reset.",
+                     "Choose Restart from the power menu, then log in with the new password. Passwords "
+                     "saved in the old keychain stay locked with the old password.",
+                     icon="dialog-password", parent=self)
+            self.show_page("tools")
+
+    # ---- Repair Halcyon
+    def start_repair(self):
+        self.log.get_buffer().set_text("")
+        self.spinner.start()
+        self.repair_done.set_sensitive(False)
+        self.repair_status.set_markup("<b>Repairing Halcyon…</b>")
+        self.repair_detail.set_text("This can take a few minutes. Keep the computer plugged in.")
+        self.show_page("repair")
+        threading.Thread(target=self.repair, daemon=True).start()
+
+    def say(self, text):
+        def add():
+            buf = self.log.get_buffer()
+            buf.insert(buf.get_end_iter(), text)
+            self.log.scroll_to_iter(buf.get_end_iter(), 0, False, 0, 0)
+        GLib.idle_add(add)
+
+    def step(self, title):
+        GLib.idle_add(self.repair_detail.set_text, title)
+        self.say(f"\n== {title}\n")
+
+    def sh(self, *cmd):
+        self.say("$ " + " ".join(cmd) + "\n")
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=ENV)
+        except OSError as e:
+            self.say(f"{e}\n")
+            return 127
+        for line in p.stdout:
+            self.say(line)
+        return p.wait()
+
+    def damaged_packages(self):
+        """Packages with files that are missing or changed since they were installed (settings
+        files don't count: changing those is normal)."""
+        out = subprocess.run(["dpkg", "--verify"], capture_output=True, text=True, env=ENV).stdout
+        files = []
+        for line in out.splitlines():
+            m = re.match(r"^(\S+)\s+(c\s+)?(/.*)$", line)
+            if m and not m.group(2) and (m.group(1) == "missing" or (len(m.group(1)) == 9 and m.group(1)[2] == "5")):
+                files.append(m.group(3))
+        packages = set()
+        for i in range(0, min(len(files), 2000), 200):
+            owners = subprocess.run(["dpkg", "-S", *files[i:i + 200]], capture_output=True, text=True).stdout
+            for entry in owners.splitlines():
+                if entry.startswith("diversion"):
+                    continue
+                names = entry.rsplit(": /", 1)[0]
+                packages.update(n.strip().split(":")[0] for n in names.split(","))
+        return sorted(p for p in packages if p)
+
+    def repair(self):
+        problems = []
+        self.step("Finishing interrupted installs and updates")
+        if self.sh("dpkg", "--configure", "-a") != 0:
+            problems.append("Some software couldn't finish installing.")
+        self.step("Fixing missing software")
+        if self.sh("apt-get", "-y", "-f", "install") != 0:
+            problems.append("Some missing software couldn't be put back.")
+        self.step("Checking system files")
+        damaged = self.damaged_packages()
+        self.say(f"{len(damaged)} package(s) with damaged files{': ' + ', '.join(damaged) if damaged else ''}\n")
+        net = online()
+        if net:
+            self.step("Downloading fresh copies of Halcyon")
+            self.sh("apt-get", "update")
+            if self.sh("apt-get", "-y", "install", "--reinstall", "halcyon-desktop", *damaged) != 0:
+                problems.append("Some files couldn't be replaced.")
+        elif damaged:
+            problems.append(f"{len(damaged)} package(s) have damaged files. Connect to Wi-Fi (the button "
+                            "at the top of this window) and run Repair again to replace them.")
+        else:
+            self.say("Not connected to the internet, so Halcyon wasn't downloaded again.\n")
+        self.step("Rebuilding start-up files")
+        if self.sh("update-initramfs", "-u", "-k", "all") != 0:
+            problems.append("The start-up files couldn't be rebuilt.")
+        if os.path.exists("/boot/grub/grub.cfg"):
+            self.sh("update-grub")
+        GLib.idle_add(self.repair_finished, problems)
+
+    def repair_finished(self, problems):
+        self.spinner.stop()
+        self.repair_done.set_sensitive(True)
+        self.repair_done.grab_focus()
+        if problems:
+            self.repair_status.set_markup("<b>Repair finished, but some problems remain.</b>")
+            self.repair_detail.set_text(" ".join(problems) + " The details show what happened.")
+        else:
+            self.repair_status.set_markup("<b>Halcyon was repaired.</b>")
+            self.repair_detail.set_text("Choose Restart from the power menu to start up normally.")
+        return False
+
+
+def main():
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
+                                             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+    if not WINDOWED:
+        Backdrop()
+    Recovery()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        sys.exit("Halcyon Recovery runs as the administrator: sudo /usr/lib/halcyon/recovery --window")
+    sys.exit(hc.main(main, "halcyon-recovery"))

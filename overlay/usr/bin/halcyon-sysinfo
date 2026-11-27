@@ -1,0 +1,1139 @@
+#!/usr/bin/python3
+"""System Information: everything about this computer, its hardware, network and software, in
+one place. Pick a section on the left; tables show details for the row you select. Nothing
+here changes anything, and it all comes from the computer itself (nothing is sent anywhere).
+
+File > Save Report… writes every section to a text file, for a support request.
+"""
+import glob
+import json
+import os
+import platform
+import pwd
+import re
+import shutil
+import socket
+import sys
+import threading
+import time
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+CSS = b"""
+.hc-si-key { color: @hc_dim; }
+.hc-si-head { font-weight: bold; margin-top: 10px; }
+.hc-si-path { padding: 3px 10px; border-top: 1px solid @hc_border; font-size: 0.88em; color: @hc_dim; }
+.hc-si-sidebar { background-color: @hc_sidebar; }
+.hc-si-sidebar:selected { background-color: @hc_accent; color: #ffffff; }
+.hc-si-log { font-family: monospace; font-size: 0.85em; }
+"""
+
+
+# ---------------------------------------------------------------- small helpers
+
+def sh(*cmd, timeout=6):
+    return hc.run(*cmd, timeout=timeout)
+
+
+def rd(path, default=""):
+    return hc.read(path, default)
+
+
+def size(n):
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return ""
+    return GLib.format_size_full(n, GLib.FormatSizeFlags.DEFAULT) if n else "0 bytes"
+
+
+def head(text):
+    return ("##", text)
+
+
+def yes(b):
+    return "Yes" if b else "No"
+
+
+def info(*pairs):
+    return {"kind": "info", "rows": [p for p in pairs if p and (p[0] == "##" or p[1] not in (None, ""))]}
+
+
+def table(columns, rows, details=None, empty="Nothing found."):
+    return {"kind": "table", "columns": columns, "rows": rows, "details": details or [], "empty": empty}
+
+
+def text(body):
+    return {"kind": "text", "text": body}
+
+
+def lspci():
+    """lspci -vmmk as a list of dicts (Slot, Class, Vendor, Device, Driver, ...)."""
+    out, cur = [], {}
+    for line in (sh("lspci", "-vmm", "-k", "-nn") + "\n").splitlines():
+        if not line.strip():
+            if cur:
+                out.append(cur)
+            cur = {}
+            continue
+        k, _, v = line.partition(":")
+        cur[k.strip()] = v.strip()
+    return out
+
+
+def strip_ids(s):
+    return re.sub(r"\s*\[[0-9a-f]{4}\]$", "", s or "")
+
+
+def pci_class(dev):
+    m = re.search(r"\[([0-9a-f]{4})\]$", dev.get("Class", ""))
+    return m.group(1) if m else ""
+
+
+def pci_rows(devs):
+    rows, details = [], []
+    for d in devs:
+        rows.append([strip_ids(d.get("Device")), strip_ids(d.get("Vendor")), strip_ids(d.get("Class")),
+                     d.get("Driver", "")])
+        details.append([head(strip_ids(d.get("Device"))), ("Vendor", strip_ids(d.get("Vendor"))),
+                        ("Type", strip_ids(d.get("Class"))), ("Slot", d.get("Slot")),
+                        ("Subsystem", strip_ids(d.get("SDevice"))), ("Subsystem Vendor", strip_ids(d.get("SVendor"))),
+                        ("Revision", d.get("Rev")), ("Driver", d.get("Driver") or "None"),
+                        ("Kernel Modules", d.get("Module")),
+                        ("Vendor:Device ID", ":".join(re.findall(r"\[([0-9a-f]{4})\]$", d.get(k, ""))[0]
+                                                      for k in ("Vendor", "Device")
+                                                      if re.search(r"\[([0-9a-f]{4})\]$", d.get(k, ""))))])
+    return rows, details
+
+
+def lsblk():
+    try:
+        data = json.loads(sh("lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,FSVER,MOUNTPOINT,MODEL,TRAN,"
+                             "ROTA,RM,LABEL,FSAVAIL,FSUSED,UUID,PARTLABEL,SERIAL,REV,VENDOR,PTTYPE,HOTPLUG") or "{}")
+    except ValueError:
+        return []
+    return data.get("blockdevices", [])
+
+
+def udev_props(path):
+    props = {}
+    for line in sh("udevadm", "info", "-q", "property", "-p", path).splitlines():
+        k, _, v = line.partition("=")
+        props[k] = v
+    return props
+
+
+def pw_nodes():
+    return hc._pw_nodes()
+
+
+def first_line(cmd):
+    out = sh(*cmd)
+    return out.splitlines()[0].strip() if out else ""
+
+
+def pkg_version(name):
+    return sh("dpkg-query", "-W", "-f", "${Version}", name)
+
+
+# ---------------------------------------------------------------- Hardware
+
+def hw_overview():
+    dmi = "/sys/class/dmi/id/"
+    cpu = rd("/proc/cpuinfo")
+    model = re.search(r"model name\s*:\s*(.+)", cpu)
+    threads = os.cpu_count() or 0
+    cores = len(set(re.findall(r"physical id\s*:\s*(\d+).*?core id\s*:\s*(\d+)", cpu, re.S))) or threads
+    sockets = len(set(re.findall(r"physical id\s*:\s*(\d+)", cpu))) or 1
+    maxf = rd("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+    caches = {}
+    for d in glob.glob("/sys/devices/system/cpu/cpu0/cache/index*"):
+        level, kind, sz = rd(d + "/level"), rd(d + "/type"), rd(d + "/size")
+        if kind != "Instruction" and level:
+            caches[f"L{level} Cache{' (per core)' if level in ('1', '2') else ''}"] = sz.replace("K", " KB")
+    mem = re.search(r"MemTotal:\s*(\d+)", rd("/proc/meminfo"))
+    vendor = rd(dmi + "sys_vendor")
+    product = rd(dmi + "product_name")
+    version = rd(dmi + "product_version")
+    name = " ".join(x for x in (vendor, product) if x and x.lower() not in ("to be filled by o.e.m.", "system manufacturer"))
+    rows = [head("Hardware Overview"),
+            ("Model Name", name or "Unknown"),
+            ("Model Version", version if version and "o.e.m" not in version.lower() else ""),
+            ("Chassis", {"3": "Desktop", "8": "Portable", "9": "Laptop", "10": "Notebook", "13": "All-in-One",
+                         "14": "Sub Notebook", "30": "Tablet", "31": "Convertible", "32": "Detachable",
+                         "35": "Mini PC", "1": "Other"}.get(rd(dmi + "chassis_type"), "")),
+            ("Processor Name", model.group(1).strip() if model else platform.processor() or platform.machine()),
+            ("Processor Speed", f"{int(maxf) / 1e6:.2f} GHz" if maxf.isdigit() else ""),
+            ("Number of Processors", str(sockets)),
+            ("Total Number of Cores", str(cores)),
+            ("Threads", str(threads))]
+    rows += sorted(caches.items())
+    rows += [("Memory", size(int(mem.group(1)) * 1024) if mem else ""),
+             ("Architecture", platform.machine()),
+             ("Firmware Type", "UEFI" if os.path.isdir("/sys/firmware/efi") else "BIOS (legacy)"),
+             ("Firmware Vendor", rd(dmi + "bios_vendor")),
+             ("Firmware Version", rd(dmi + "bios_version")),
+             ("Firmware Date", rd(dmi + "bios_date")),
+             ("Board", " ".join(x for x in (rd(dmi + "board_vendor"), rd(dmi + "board_name")) if x)),
+             ("Serial Number", "Shown to administrators only (sudo dmidecode -s system-serial-number)")]
+    virt = sh("systemd-detect-virt")
+    if virt and virt != "none":
+        rows.append(("Virtual Machine", virt))
+    return info(*rows)
+
+
+def hw_audio():
+    rows, details = [], []
+    for n in pw_nodes():
+        p = n.get("info", {}).get("props", {})
+        cls = p.get("media.class", "")
+        if cls not in ("Audio/Sink", "Audio/Source"):
+            continue
+        rows.append([p.get("node.description") or p.get("node.name"), "Output" if cls == "Audio/Sink" else "Input",
+                     p.get("api.alsa.pcm.card") and f"Card {p.get('api.alsa.pcm.card')}" or p.get("device.api", ""),
+                     p.get("node.name", "")])
+        details.append([head(p.get("node.description") or p.get("node.name")),
+                        ("Type", "Output" if cls == "Audio/Sink" else "Input"),
+                        ("Device", p.get("alsa.card_name") or p.get("api.bluez5.address") and "Bluetooth" or ""),
+                        ("Profile", p.get("device.profile.description")),
+                        ("Sample Rate", f"{p['audio.rate']} Hz" if p.get("audio.rate") else ""),
+                        ("Channels", str(p.get("audio.channels") or "")),
+                        ("Channel Layout", p.get("audio.position")),
+                        ("Driver", p.get("alsa.driver_name") or p.get("device.api")),
+                        ("Name", p.get("node.name"))])
+    cards = rd("/proc/asound/cards").strip()
+    if not rows and cards:
+        rows = [[c.strip(), "", "", ""] for c in cards.splitlines()[1::2]]
+    return table(["Device", "Type", "Card", "Name"], rows, details, "No sound devices found.")
+
+
+def hw_bluetooth():
+    ctrls = glob.glob("/sys/class/bluetooth/hci*")
+    if not ctrls:
+        return info(head("Bluetooth"), ("State", "No Bluetooth hardware found."))
+    show = sh("bluetoothctl", "show", timeout=4)
+    get = lambda k: (re.search(rf"^\s*{k}:\s*(.+)$", show, re.M) or [None, ""])[1]  # noqa: E731
+    addr = re.search(r"^Controller ([0-9A-Fa-f:]{17})", show, re.M)
+    rows = [head("Bluetooth Controller"), ("Address", addr.group(1) if addr else ""),
+            ("Name", get("Name")), ("State", "On" if get("Powered") == "yes" else "Off"),
+            ("Discoverable", "Yes" if get("Discoverable") == "yes" else "No"),
+            ("Chipset / Driver", os.path.basename(os.path.realpath(ctrls[0] + "/device/driver")) if os.path.exists(ctrls[0] + "/device/driver") else "")]
+    paired = sh("bluetoothctl", "devices", "Paired", timeout=4).splitlines()
+    rows.append(head("Paired Devices"))
+    if paired:
+        for line in paired:
+            parts = line.split(" ", 2)
+            if len(parts) == 3:
+                connected = "Connected: yes" in sh("bluetoothctl", "info", parts[1], timeout=3)
+                rows.append((parts[2], f"{parts[1]} · {'Connected' if connected else 'Not connected'}"))
+    else:
+        rows.append(("None", "No devices are paired."))
+    return info(*rows)
+
+
+def hw_camera():
+    rows, details, seen = [], [], set()
+    for d in sorted(glob.glob("/sys/class/video4linux/video*")):
+        name = rd(d + "/name")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        dev = os.path.realpath(d + "/device")
+        usb = os.path.dirname(dev)
+        model = f"{rd(usb + '/idVendor')}:{rd(usb + '/idProduct')}".strip(":")
+        rows.append([name, rd(usb + "/manufacturer"), model])
+        details.append([head(name), ("Manufacturer", rd(usb + "/manufacturer")), ("Model ID", model),
+                        ("Device", "/dev/" + os.path.basename(d)),
+                        ("Driver", os.path.basename(os.path.realpath(dev + "/driver")) if os.path.exists(dev + "/driver") else "")])
+    return table(["Camera", "Manufacturer", "Model ID"], rows, details, "No cameras found.")
+
+
+def hw_card_reader():
+    devs = [d for d in lspci() if pci_class(d) in ("0805",) or "card reader" in d.get("Device", "").lower()]
+    rows, details = pci_rows(devs)
+    for u in usb_devices():
+        if "card reader" in (u["product"] + u["manufacturer"]).lower():
+            rows.append([u["product"], u["manufacturer"], "USB", u["driver"]])
+            details.append(u["details"])
+    return table(["Card Reader", "Vendor", "Type", "Driver"], rows, details, "No card readers found.")
+
+
+def hw_controller():
+    devs = [d for d in lspci() if pci_class(d)[:2] in ("06", "0c") or pci_class(d) in ("0880", "0c05")]
+    rows, details = pci_rows(devs)
+    return table(["Controller", "Vendor", "Type", "Driver"], rows, details)
+
+
+def hw_diagnostics():
+    boot = time.time() - float(rd("/proc/uptime", "0").split()[0] or 0)
+    failed = [line.split()[0] for line in sh("systemctl", "--failed", "--plain", "--no-legend").splitlines() if line.split()]
+    user_failed = [line.split()[0] for line in sh("systemctl", "--user", "--failed", "--plain", "--no-legend").splitlines() if line.split()]
+    crashes = glob.glob(os.path.join(hc.crash_folder(), "*"))
+    temps = []
+    for z in glob.glob("/sys/class/thermal/thermal_zone*"):
+        t = rd(z + "/temp")
+        if t.lstrip("-").isdigit() and int(t) > 0:
+            temps.append((rd(z + "/type") or os.path.basename(z), f"{int(t) / 1000:.0f} °C"))
+    rows = [head("Start-up Check"),
+            ("Last Started", time.strftime("%A, %B %-d, %Y at %-I:%M %p", time.localtime(boot))),
+            ("Result", "Passed" if not failed else f"{len(failed)} system service(s) failed"),
+            ("Failed System Services", ", ".join(failed) or "None"),
+            ("Failed Services in Your Session", ", ".join(user_failed) or "None"),
+            ("App Crashes Since Start-up", str(len(crashes)))]
+    if os.path.exists("/run/halcyon/unclean-shutdown"):
+        rows.append(("Previous Shutdown", "Not shut down properly"))
+    if temps:
+        rows.append(head("Temperatures"))
+        rows += sorted(temps)
+    return info(*rows)
+
+
+def hw_disc():
+    drives = rd("/proc/sys/dev/cdrom/info")
+    names = re.search(r"drive name:\s*(.+)", drives)
+    if not names:
+        return info(head("Disc Burning"), ("Drives", "No optical drive found."))
+    rows = [head("Optical Drives")]
+    for name in names.group(1).split():
+        model = rd(f"/sys/block/{name}/device/model")
+        vendor = rd(f"/sys/block/{name}/device/vendor")
+        rows.append((f"/dev/{name}", f"{vendor} {model}".strip() or "Optical drive"))
+    for cap in ("Can write CD-R", "Can write DVD-R", "Can read DVD"):
+        m = re.search(rf"{cap}:\s*(.+)", drives)
+        if m:
+            rows.append((cap.replace("Can ", "").capitalize(), "Yes" if "1" in m.group(1) else "No"))
+    return info(*rows)
+
+
+def net_interfaces(wireless):
+    out = []
+    for path in sorted(glob.glob("/sys/class/net/*")):
+        name = os.path.basename(path)
+        if not os.path.exists(path + "/device"):
+            continue
+        is_wifi = os.path.exists(path + "/wireless") or os.path.exists(path + "/phy80211")
+        if is_wifi == wireless:
+            out.append((name, path))
+    return out
+
+
+def hw_ethernet():
+    pci = {d.get("Slot"): d for d in lspci()}
+    rows, details = [], []
+    for name, path in net_interfaces(False):
+        dev = os.path.realpath(path + "/device")
+        slot = os.path.basename(dev)
+        d = pci.get(slot.split(":", 1)[1] if slot.count(":") == 2 else slot, {})
+        speed = rd(path + "/speed")
+        up = rd(path + "/operstate") == "up"
+        model = strip_ids(d.get("Device")) or rd(os.path.dirname(dev) + "/product") or name
+        rows.append([model, name, "Connected" if up else "Not connected", f"{speed} Mb/s" if up and speed.isdigit() and int(speed) > 0 else ""])
+        details.append([head(model), ("Interface", name), ("Vendor", strip_ids(d.get("Vendor"))),
+                        ("MAC Address", rd(path + "/address")), ("Status", "Connected" if up else "Not connected"),
+                        ("Link Speed", f"{speed} Mb/s" if up and speed.isdigit() else ""),
+                        ("Driver", os.path.basename(os.path.realpath(dev + "/driver")) if os.path.exists(dev + "/driver") else "")])
+    return table(["Ethernet", "Interface", "Status", "Speed"], rows, details, "No Ethernet hardware found.")
+
+
+def edid_name(hexdata):
+    try:
+        data = bytes.fromhex(hexdata)
+    except ValueError:
+        return ""
+    for i in range(54, 126, 18):
+        block = data[i:i + 18]
+        if len(block) == 18 and block[:3] == b"\0\0\0" and block[3] == 0xFC:
+            return block[5:].split(b"\n")[0].decode("ascii", "ignore").strip()
+    return ""
+
+
+def hw_graphics():
+    gpus = [d for d in lspci() if pci_class(d)[:2] == "03"]
+    rows = []
+    for d in gpus:
+        rows += [head(strip_ids(d.get("Device"))), ("Vendor", strip_ids(d.get("Vendor"))),
+                 ("Type", strip_ids(d.get("Class"))), ("Driver", d.get("Driver") or "None"), ("Slot", d.get("Slot"))]
+    va = sh("vainfo", timeout=4)
+    if va:
+        m = re.search(r"Driver version:\s*(.+)", va)
+        rows.append(("Video Decoding", f"Hardware ({m.group(1).strip()})" if m else "Hardware"))
+    renderer = ""
+    for line in rd(os.path.expanduser("~/.local/share/xorg/Xorg.0.log")).splitlines()[:4000]:
+        if "glamor" in line and "GL_RENDERER" in line:
+            renderer = line.split("GL_RENDERER:")[-1].strip()
+    if renderer:
+        rows.append(("Renderer", renderer))
+    verbose = sh("xrandr", "--verbose", timeout=5)
+    for block in re.split(r"\n(?=\S)", verbose):
+        m = re.match(r"(\S+) connected(?: primary)? ?(\d+x\d+\+\d+\+\d+)?.*?(\d+mm x \d+mm)?$", block.splitlines()[0])
+        if not m:
+            continue
+        edid = "".join(re.findall(r"^\s+([0-9a-f]{32})$", block.split("EDID:")[1] if "EDID:" in block else "", re.M))
+        mode = re.search(r"^\s+(\d+x\d+)\s.*\*current.*$\n\s+h:.*\n\s+v:.*clock\s+([\d.]+)Hz", block, re.M)
+        rows += [head(edid_name(edid) or m.group(1)), ("Connection", m.group(1)),
+                 ("Resolution", (m.group(2) or "").split("+")[0]),
+                 ("Refresh Rate", f"{float(mode.group(2)):.0f} Hz" if mode else ""),
+                 ("Size", m.group(3) or ""), ("Main Display", yes(" primary " in block.splitlines()[0]))]
+    return info(*rows) if rows else info(head("Graphics"), ("Graphics", "No graphics hardware found."))
+
+
+def hw_memory():
+    mi = dict(re.findall(r"^(\w+):\s+(\d+)", rd("/proc/meminfo"), re.M))
+    kb = lambda k: size(int(mi.get(k, 0)) * 1024)  # noqa: E731
+    rows = [head("Memory"), ("Total", kb("MemTotal")), ("Available", kb("MemAvailable")),
+            ("Used by Apps", size((int(mi.get("MemTotal", 0)) - int(mi.get("MemAvailable", 0))) * 1024)),
+            ("Cached Files", kb("Cached")), ("Swap", f"{kb('SwapTotal')} ({kb('SwapFree')} free)")]
+    zram = rd("/sys/block/zram0/disksize")
+    if zram.isdigit() and int(zram):
+        rows.append(("Compressed Memory (zram)", f"{size(zram)} using {rd('/sys/block/zram0/comp_algorithm').split('[')[-1].split(']')[0]}"))
+    props = udev_props("/devices/virtual/dmi/id")
+    n = int(props.get("MEMORY_ARRAY_NUM_DEVICES", "0") or 0)
+    if props.get("MEMORY_ARRAY_MAX_CAPACITY"):
+        rows.append(("Maximum Supported", size(props["MEMORY_ARRAY_MAX_CAPACITY"])))
+    if n:
+        rows.append(("Memory Slots", str(n)))
+    for i in range(n):
+        p = lambda k: props.get(f"MEMORY_DEVICE_{i}_{k}", "")  # noqa: E731
+        present = p("PRESENT") != "0" and p("SIZE")
+        rows += [head(p("LOCATOR") or f"Slot {i + 1}"), ("Size", size(p("SIZE")) if present else "Empty")]
+        if present:
+            speed = p("CONFIGURED_SPEED_MTS") or p("SPEED_MTS")
+            rows += [("Type", p("TYPE")), ("Speed", f"{speed} MT/s" if speed else ""),
+                     ("Form Factor", p("FORM_FACTOR")), ("Manufacturer", p("MANUFACTURER")),
+                     ("Part Number", p("PART_NUMBER").strip()), ("Rank", p("RANK"))]
+    return info(*rows)
+
+
+def hw_nvme():
+    rows, details = [], []
+    for c in sorted(glob.glob("/sys/class/nvme/nvme*")):
+        name = os.path.basename(c)
+        model = rd(c + "/model")
+        total = sum(int(rd(ns + "/size", "0") or 0) * 512 for ns in glob.glob(f"/sys/block/{name}n*"))
+        rows.append([model, size(total), rd(c + "/firmware_rev"), rd(c + "/transport")])
+        details.append([head(model), ("Capacity", size(total)), ("Firmware", rd(c + "/firmware_rev")),
+                        ("Transport", rd(c + "/transport")), ("Device", f"/dev/{name}"),
+                        ("Link", f"{rd(c + '/device/current_link_speed')} x{rd(c + '/device/current_link_width')}"
+                         if os.path.exists(c + "/device/current_link_speed") else "")])
+    return table(["NVMe Drive", "Capacity", "Firmware", "Transport"], rows, details, "No NVMe drives found.")
+
+
+def hw_pci():
+    rows, details = pci_rows(lspci())
+    return table(["Device", "Vendor", "Type", "Driver"], rows, details)
+
+
+def hw_power():
+    rows = []
+    for b in sorted(glob.glob("/sys/class/power_supply/*")):
+        kind = rd(b + "/type")
+        name = os.path.basename(b)
+        if kind == "Battery" and rd(b + "/scope") != "Device":
+            full = rd(b + "/energy_full") or rd(b + "/charge_full")
+            design = rd(b + "/energy_full_design") or rd(b + "/charge_full_design")
+            unit = "Wh" if rd(b + "/energy_full") else "Ah"
+            health = int(full) * 100 // int(design) if full.isdigit() and design.isdigit() and int(design) else None
+            rows += [head(f"Battery ({name})"), ("Manufacturer", rd(b + "/manufacturer")),
+                     ("Model", rd(b + "/model_name")), ("Chemistry", rd(b + "/technology")),
+                     ("Charge", f"{rd(b + '/capacity')}%"), ("Status", rd(b + "/status")),
+                     ("Cycle Count", rd(b + "/cycle_count") if rd(b + "/cycle_count") not in ("", "0") else ""),
+                     ("Full Charge Capacity", f"{int(full) / 1e6:.1f} {unit}" if full.isdigit() else ""),
+                     ("Design Capacity", f"{int(design) / 1e6:.1f} {unit}" if design.isdigit() else ""),
+                     ("Condition", "" if health is None else f"{'Normal' if health >= 80 else 'Service Recommended'} ({health}% of new)")]
+        elif kind == "Mains":
+            rows += [head("Power Adapter"), ("Connected", yes(rd(b + "/online") == "1"))]
+    rows += [head("Power Settings"), ("Low Power Mode", "On" if hc.low_power_on() else "Off"),
+             ("Power Profile", rd("/run/halcyon/power-mode") or "automatic"),
+             ("Sleep Mode", rd("/sys/power/mem_sleep").replace("[", "").replace("]", "*") or "")]
+    return info(*rows)
+
+
+def hw_printers():
+    if not shutil.which("lpstat"):
+        return info(head("Printers"), ("Printers", "Printing isn't installed."))
+    default = sh("lpstat", "-d")
+    rows, details = [], []
+    for line in sh("lpstat", "-p").splitlines():
+        m = re.match(r"printer (\S+) (.*)", line)
+        if m:
+            name = m.group(1)
+            uri = sh("lpstat", "-v", name).split(": ", 1)[-1]
+            rows.append([name, "Yes" if default.endswith(" " + name) else "", m.group(2).split(".")[0]])
+            details.append([head(name), ("Status", m.group(2)), ("Connection", uri), ("Default", yes(default.endswith(" " + name)))])
+    return table(["Printer", "Default", "Status"], rows, details, "No printers are set up. Open Printers to add one.")
+
+
+def hw_sata():
+    ctrls = [d for d in lspci() if pci_class(d) in ("0106", "0101", "0104")]
+    rows, details = pci_rows(ctrls)
+    for d in lsblk():
+        if d.get("tran") in ("sata", "ata"):
+            rows.append([d.get("model") or d["name"], size(d.get("size")), "SSD" if d.get("rota") in (False, "0") else "Hard disk", d.get("tran", "").upper()])
+            details.append([head(d.get("model") or d["name"]), ("Capacity", size(d.get("size"))), ("Device", d.get("path")),
+                            ("Medium", "Solid state" if d.get("rota") in (False, "0") else "Rotational"),
+                            ("Firmware", d.get("rev")), ("Partition Map", (d.get("pttype") or "").upper())])
+    return table(["Device", "Vendor / Size", "Type", "Driver / Protocol"], rows, details)
+
+
+def hw_storage():
+    rows, details = [], []
+
+    def walk(devs, disk=None):
+        for d in devs:
+            if d.get("type") == "disk":
+                disk = d
+            if d.get("mountpoint") and d.get("fstype") not in ("swap", "squashfs"):
+                used, avail = int(d.get("fsused") or 0), int(d.get("fsavail") or 0)
+                name = d.get("label") or d.get("partlabel") or os.path.basename(d["mountpoint"]) or "System"
+                rows.append([name if d["mountpoint"] != "/" else "Halcyon (system)", size(used + avail), size(avail),
+                             (d.get("fstype") or "").upper(), d["mountpoint"]])
+                details.append([head(name), ("Capacity", size(used + avail)), ("Free", size(avail)),
+                                ("Used", size(used)), ("File System", f"{d.get('fstype')} {d.get('fsver') or ''}".strip()),
+                                ("Mounted At", d["mountpoint"]), ("Device", d.get("path")),
+                                ("Physical Drive", (disk or {}).get("model") or ""),
+                                ("Connection", ((disk or {}).get("tran") or "").upper()),
+                                ("Solid State", yes((disk or {}).get("rota") in (False, "0"))),
+                                ("Removable", yes((disk or {}).get("rm") in (True, "1") or (disk or {}).get("hotplug") in (True, "1")))])
+            walk(d.get("children", []), disk)
+    walk(lsblk())
+    return table(["Volume", "Capacity", "Available", "File System", "Mounted At"], rows, details)
+
+
+def hw_thunderbolt():
+    doms = glob.glob("/sys/bus/thunderbolt/devices/domain*")
+    if not doms:
+        return info(head("Thunderbolt/USB4"), ("Thunderbolt/USB4", "No Thunderbolt or USB4 ports found."))
+    rows = []
+    for dev in sorted(glob.glob("/sys/bus/thunderbolt/devices/*")):
+        name = os.path.basename(dev)
+        rows += [head(rd(dev + "/device_name") or name), ("Vendor", rd(dev + "/vendor_name")),
+                 ("Security Level", rd(dev + "/security")), ("Authorized", rd(dev + "/authorized")),
+                 ("Link Speed", rd(dev + "/rx_speed"))]
+    return info(*rows)
+
+
+def usb_devices():
+    speeds = {"1.5": "Up to 1.5 Mb/s", "12": "Up to 12 Mb/s", "480": "Up to 480 Mb/s", "5000": "Up to 5 Gb/s",
+              "10000": "Up to 10 Gb/s", "20000": "Up to 20 Gb/s", "40000": "Up to 40 Gb/s"}
+    out = []
+    for d in sorted(glob.glob("/sys/bus/usb/devices/*")):
+        if ":" in os.path.basename(d) or not os.path.exists(d + "/idVendor"):
+            continue
+        vid, pid = rd(d + "/idVendor"), rd(d + "/idProduct")
+        product = rd(d + "/product") or f"USB device {vid}:{pid}"
+        manu = rd(d + "/manufacturer")
+        hub = rd(d + "/bDeviceClass") == "09"
+        drivers = sorted({os.path.basename(os.path.realpath(i + "/driver")) for i in glob.glob(d + "/*:*")
+                          if os.path.exists(i + "/driver")})
+        speed = speeds.get(rd(d + "/speed"), rd(d + "/speed") + " Mb/s")
+        out.append({"product": product, "manufacturer": manu, "hub": hub, "driver": ", ".join(drivers),
+                    "row": [product, manu, f"{vid}:{pid}", speed],
+                    "details": [head(product), ("Manufacturer", manu), ("Vendor ID", vid), ("Product ID", pid),
+                                ("Version", rd(d + "/bcdDevice")), ("USB Version", rd(d + "/version")), ("Speed", speed),
+                                ("Location", f"Bus {rd(d + '/busnum')}, port {os.path.basename(d)}"),
+                                ("Serial Number", rd(d + "/serial")), ("Power Needed", rd(d + "/bMaxPower")),
+                                ("Driver", ", ".join(drivers) or "None"), ("Hub", yes(hub))]})
+    return out
+
+
+def hw_usb():
+    devs = usb_devices()
+    devs.sort(key=lambda u: (u["hub"], u["product"].lower()))
+    return table(["Device", "Manufacturer", "ID", "Speed"], [u["row"] for u in devs], [u["details"] for u in devs])
+
+
+# ---------------------------------------------------------------- Network
+
+def net_firewall():
+    conf = rd("/etc/ufw/ufw.conf")
+    default = rd("/etc/default/ufw")
+    pol = lambda k: (re.search(rf'^{k}="?(\w+)', default, re.M) or [None, ""])[1].lower()  # noqa: E731
+    return info(head("Firewall"), ("Firewall", "On" if re.search(r"^ENABLED=yes", conf, re.M) else "Off"),
+                ("Incoming Connections", {"drop": "Blocked", "reject": "Blocked", "accept": "Allowed"}.get(pol("DEFAULT_INPUT_POLICY"), "")),
+                ("Outgoing Connections", {"drop": "Blocked", "reject": "Blocked", "accept": "Allowed"}.get(pol("DEFAULT_OUTPUT_POLICY"), "")),
+                ("Rules", "Settings > Privacy & Security (rules can only be listed by an administrator)"))
+
+
+def net_locations():
+    rows, details = [], []
+    active = set(sh("nmcli", "-t", "-f", "UUID", "connection", "show", "--active").splitlines())
+    for line in sh("nmcli", "-t", "-f", "NAME,UUID,TYPE,AUTOCONNECT,TIMESTAMP,DEVICE", "connection", "show").splitlines():
+        parts = re.split(r"(?<!\\):", line)
+        if len(parts) < 6:
+            continue
+        name, uuid, kind, auto, stamp, dev = [p.replace("\\:", ":") for p in parts[:6]]
+        kind = {"802-11-wireless": "Wi-Fi", "802-3-ethernet": "Ethernet", "bluetooth": "Bluetooth", "vpn": "VPN",
+                "wireguard": "WireGuard", "loopback": "Loopback", "bridge": "Bridge"}.get(kind, kind)
+        last = time.strftime("%b %-d, %Y", time.localtime(int(stamp))) if stamp.isdigit() and int(stamp) else "Never"
+        rows.append([name, kind, "Connected" if uuid in active else "", last])
+        details.append([head(name), ("Type", kind), ("Connect Automatically", yes(auto == "yes")),
+                        ("Last Used", last), ("Device", dev or "")])
+    return table(["Connection", "Type", "Status", "Last Used"], rows, details, "No saved network connections.")
+
+
+def net_volumes():
+    rows = []
+    for line in rd("/proc/mounts").splitlines():
+        dev, mnt, fs = line.split()[:3]
+        if fs in ("cifs", "smb3", "nfs", "nfs4", "fuse.sshfs", "fuse.gvfsd-fuse", "davfs", "fuse.rclone"):
+            rows.append([dev, mnt.replace("\\040", " "), fs])
+    gio = sh("gio", "mount", "-l")
+    for m in re.findall(r"Mount\(\d+\): (.+?) -> ((?:smb|sftp|ftp|dav|davs|afp|nfs)://\S+)", gio):
+        rows.append([m[0], m[1], m[1].split(":")[0]])
+    return table(["Volume", "Location", "Type"], rows, empty="No network volumes are connected.")
+
+
+def net_wifi():
+    ifaces = net_interfaces(True)
+    if not ifaces:
+        return info(head("Wi-Fi"), ("Wi-Fi", "No Wi-Fi hardware found."))
+    rows = []
+    pci = {d.get("Slot"): d for d in lspci()}
+    for name, path in ifaces:
+        dev = os.path.realpath(path + "/device")
+        slot = os.path.basename(dev)
+        d = pci.get(slot.split(":", 1)[1] if slot.count(":") == 2 else slot, {})
+        show = sh("nmcli", "-t", "-f", "GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS,WIFI-PROPERTIES", "device", "show", name)
+        g = dict(line.split(":", 1) for line in show.splitlines() if ":" in line)
+        bands = [b for b, k in (("2.4 GHz", "WIFI-PROPERTIES.2GHZ"), ("5 GHz", "WIFI-PROPERTIES.5GHZ"),
+                                ("6 GHz", "WIFI-PROPERTIES.6GHZ")) if g.get(k) == "yes"]
+        rows += [head(f"Interface {name}"), ("Card", strip_ids(d.get("Device")) or rd(os.path.dirname(dev) + "/product")),
+                 ("Vendor", strip_ids(d.get("Vendor"))), ("MAC Address", rd(path + "/address")),
+                 ("Bands", ", ".join(bands)),
+                 ("Driver", os.path.basename(os.path.realpath(dev + "/driver")) if os.path.exists(dev + "/driver") else ""),
+                 ("Status", g.get("GENERAL.STATE", "").split("(")[-1].rstrip(")").capitalize()),
+                 ("Network", g.get("GENERAL.CONNECTION", "") if g.get("GENERAL.CONNECTION", "--") != "--" else ""),
+                 ("IP Address", g.get("IP4.ADDRESS[1]", ""))]
+    nets = sh("nmcli", "-t", "-f", "IN-USE,SSID,CHAN,FREQ,RATE,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", "no")
+    cur, others = [], []
+    for line in nets.splitlines():
+        p = re.split(r"(?<!\\):", line)
+        if len(p) < 7 or not p[1]:
+            continue
+        entry = (p[1].replace("\\:", ":"), f"Channel {p[2]} ({p[3]}) · {p[4]} · signal {p[5]}% · {p[6] or 'Open'}")
+        (cur if p[0] == "*" else others).append(entry)
+    if cur:
+        rows += [head("Current Network")] + cur
+    if others:
+        rows += [head("Other Local Wi-Fi Networks")] + others[:20]
+    return info(*rows)
+
+
+# ---------------------------------------------------------------- Software
+
+def sw_overview():
+    osr = dict(re.findall(r'^(\w+)="?([^"\n]*)"?', rd("/etc/os-release"), re.M))
+    build = dict(re.findall(r"^(\w+)=(.*)$", rd("/usr/share/halcyon/build-info"), re.M))
+    up = float(rd("/proc/uptime", "0 0").split()[0] or 0)
+    d, rem = divmod(int(up), 86400)
+    h, m = divmod(rem // 60, 60)
+    secure = ""
+    for f in glob.glob("/sys/firmware/efi/efivars/SecureBoot-*"):
+        try:
+            with open(f, "rb") as fh:
+                secure = "On" if fh.read()[-1:] == b"\x01" else "Off"
+        except OSError:
+            pass
+    me = pwd.getpwuid(os.getuid())
+    root = next((line.split()[0] for line in rd("/proc/mounts").splitlines() if line.split()[1] == "/"), "")
+    return info(head("System Software Overview"),
+                ("System Version", f"{osr.get('PRETTY_NAME', 'Halcyon OS')} ({osr.get('VERSION', '').split('(')[-1].rstrip(')')})"),
+                ("Build", build.get("HALCYON_VERSION", "")),
+                ("Based On", f"Debian {rd('/etc/debian_version')}"),
+                ("Kernel Version", f"Linux {platform.release()}"),
+                ("Desktop", f"Xfce {first_line(['xfce4-session', '--version']).split()[-1].strip('()') if shutil.which('xfce4-session') else ''}"),
+                ("Boot Volume", root),
+                ("Boot Mode", ("UEFI" if os.path.isdir("/sys/firmware/efi") else "BIOS") + (" (live USB)" if os.path.isdir("/run/live") else "")),
+                ("Secure Boot", secure),
+                ("Computer Name", socket.gethostname()),
+                ("User Name", f"{me.pw_gecos.split(',')[0] or me.pw_name} ({me.pw_name})"),
+                ("Time Since Boot", (f"{d} day{'s' if d != 1 else ''}, " if d else "") + f"{h}:{m:02d}"))
+
+
+def xconf(channel, prop):
+    return sh("xfconf-query", "-c", channel, "-p", prop)
+
+
+def sw_accessibility():
+    dpi = xconf("xsettings", "/Xft/DPI")
+    return info(head("Accessibility"),
+                ("Text Size", f"{round(int(dpi) / 96 * 100)}%" if dpi.lstrip("-").isdigit() and int(dpi) > 0 else "100%"),
+                ("Pointer Size", xconf("xsettings", "/Gtk/CursorThemeSize") or "24"),
+                ("Screen Reader", "Installed" if shutil.which("orca") else "Not installed"),
+                ("On-Screen Keyboard", "Installed" if shutil.which("onboard") else "Not installed"),
+                ("Reduce Motion", "On" if hc.read(os.path.join(hc.CONFIG, "reduce-motion")) else "Off"),
+                ("Appearance", hc.appearance().capitalize()))
+
+
+def sw_applications():
+    apps = [a for a in Gio.AppInfo.get_all() if a.should_show()]
+    paths = {a.get_filename(): a for a in apps if hasattr(a, "get_filename") and a.get_filename()}
+    owners = {}
+    files = [p for p in paths if p.startswith("/usr/share")]
+    for i in range(0, len(files), 150):
+        for line in sh("dpkg", "-S", *files[i:i + 150], timeout=15).splitlines():
+            pkgs, _, path = line.rpartition(": ")
+            owners[path] = pkgs.split(",")[0].split(":")[0].strip()
+    versions = {}
+    pk = sorted(set(owners.values()))
+    if pk:
+        for line in sh("dpkg-query", "-W", "-f", "${Package}\t${Version}\n", *pk, timeout=15).splitlines():
+            n, _, v = line.partition("\t")
+            versions[n] = v
+    rows, details = [], []
+    for path, a in sorted(paths.items(), key=lambda kv: (kv[1].get_display_name() or "").lower()):
+        pkg = owners.get(path, "")
+        src = ("Halcyon" if pkg == "halcyon-desktop" else "Debian" if pkg else
+               "Flatpak" if "flatpak" in path else "This computer")
+        rows.append([a.get_display_name(), versions.get(pkg, ""), src, a.get_executable() or ""])
+        details.append([head(a.get_display_name()), ("Version", versions.get(pkg, "")), ("Obtained From", src),
+                        ("Package", pkg), ("Description", a.get_description() or ""), ("Command", a.get_commandline() or ""),
+                        ("Location", path)])
+    return table(["Application", "Version", "Obtained From", "Command"], rows, details)
+
+
+def sw_developer():
+    tools = [("Python", ["python3", "--version"]), ("GCC", ["gcc", "--version"]), ("Clang", ["clang", "--version"]),
+             ("Make", ["make", "--version"]), ("Git", ["git", "--version"]), ("Perl", ["perl", "-e", "print $^V"]),
+             ("Node.js", ["node", "--version"]), ("Java", ["java", "-version"]), ("Rust", ["rustc", "--version"]),
+             ("Go", ["go", "version"]), ("Bash", ["bash", "--version"])]
+    rows = [head("Developer Tools")]
+    for name, cmd in tools:
+        rows.append((name, first_line(cmd) if shutil.which(cmd[0]) else "Not installed"))
+    rows += [("Web Inspector", "Horizon > View > Show Web Inspector (Ctrl+Shift+I)"),
+             ("Script Editor", "Installed" if shutil.which("halcyon-script-editor") else "Not installed")]
+    return info(*rows)
+
+
+def sw_disabled():
+    rows = []
+    for state in ("masked", "disabled"):
+        for line in sh("systemctl", "list-unit-files", "--type=service", f"--state={state}", "--no-legend", "--plain").splitlines():
+            if line.split():
+                rows.append([line.split()[0], state.capitalize()])
+    return table(["Service", "State"], rows, empty="No services are turned off.")
+
+
+def sw_extensions():
+    rows, details = [], []
+    for line in rd("/proc/modules").splitlines():
+        p = line.split()
+        if len(p) < 4:
+            continue
+        name, sz, users = p[0], p[1], p[3].strip(",-").split(",") if p[3] != "-" else []
+        ver = rd(f"/sys/module/{name}/version")
+        rows.append([name, ver, size(sz), str(len([u for u in users if u]))])
+        details.append([head(name), ("Version", ver), ("Size", size(sz)),
+                        ("Used By", ", ".join(u for u in users if u) or "Nothing"),
+                        ("Source", "Built with the kernel" if not rd(f"/sys/module/{name}/taint")
+                         else f"Added separately ({rd(f'/sys/module/{name}/taint')})"),
+                        ("Source Version", rd(f"/sys/module/{name}/srcversion"))])
+    rows_details = sorted(zip(rows, details), key=lambda r: r[0][0])
+    return table(["Kernel Extension", "Version", "Size", "Used By"], [r for r, _ in rows_details], [d for _, d in rows_details])
+
+
+def sw_fonts():
+    fams = {}
+    for line in sh("fc-list", "--format", "%{family[0]}\t%{style[0]}\t%{file}\n", timeout=10).splitlines():
+        fam, style, path = (line.split("\t") + ["", ""])[:3]
+        fams.setdefault(fam, []).append((style, path))
+    rows, details = [], []
+    for fam in sorted(fams, key=str.lower):
+        styles = fams[fam]
+        rows.append([fam, str(len(styles)), os.path.dirname(styles[0][1])])
+        details.append([head(fam)] + [(s or "Regular", p) for s, p in sorted(styles)])
+    return table(["Font Family", "Styles", "Location"], rows, details)
+
+
+def sw_frameworks():
+    libs = [("GTK 3", "libgtk-3-0t64"), ("GLib", "libglib2.0-0t64"), ("WebKitGTK", "libwebkit2gtk-4.1-0"),
+            ("GStreamer", "libgstreamer1.0-0"), ("Mesa (graphics)", "libgl1-mesa-dri"), ("PipeWire (sound)", "pipewire"),
+            ("X.Org Server", "xserver-xorg-core"), ("systemd", "systemd"), ("NetworkManager", "network-manager"),
+            ("BlueZ (Bluetooth)", "bluez"), ("CUPS (printing)", "cups"), ("Python", "python3"),
+            ("PyGObject", "python3-gi"), ("Cairo", "libcairo2"), ("Pango", "libpango-1.0-0"), ("UDisks", "udisks2"),
+            ("Xfce Panel", "xfce4-panel"), ("Xfce Window Manager", "xfwm4"), ("Compositor (picom)", "picom")]
+    rows = [[name, pkg_version(pkg) or "Not installed", pkg] for name, pkg in libs]
+    return table(["Framework", "Version", "Package"], rows)
+
+
+def sw_installations():
+    rows = []
+    logs = sorted(glob.glob("/var/log/dpkg.log*"), reverse=True)
+    for path in logs:
+        if path.endswith(".gz"):
+            continue
+        for line in rd(path).splitlines():
+            p = line.split()
+            if len(p) >= 6 and p[2] in ("install", "upgrade"):
+                rows.append([p[3].split(":")[0], p[5], "Installed" if p[2] == "install" else "Updated", f"{p[0]} {p[1][:5]}"])
+    rows.sort(key=lambda r: r[3], reverse=True)
+    return table(["Software", "Version", "Change", "Date"], rows[:2000], empty="No installation history.")
+
+
+def sw_language():
+    loc = {k: v for k, v in os.environ.items() if k.startswith(("LANG", "LC_"))}
+    kb = dict(line.split(":", 1) for line in sh("setxkbmap", "-query").splitlines() if ":" in line)
+    tz = rd("/etc/timezone") or os.path.realpath("/etc/localtime").split("zoneinfo/")[-1]
+    rows = [head("Language & Region"), ("Language", loc.get("LANG", "C")), ("Time Zone", tz),
+            ("Keyboard Layout", kb.get("layout", "").strip()), ("Keyboard Variant", kb.get("variant", "").strip()),
+            ("Date Format", time.strftime("%x")), ("Time Format", time.strftime("%X"))]
+    rows += [(k, v) for k, v in sorted(loc.items()) if k != "LANG"]
+    return info(*rows)
+
+
+LOGS = [("Your Session", ["journalctl", "--user", "-b", "-n", "400", "--no-pager"]),
+        ("System (this start-up)", ["journalctl", "-b", "-n", "400", "--no-pager", "-p", "warning"]),
+        ("Display Server", os.path.expanduser("~/.local/share/xorg/Xorg.0.log")),
+        ("Software Changes", "/var/log/dpkg.log"),
+        ("Session Errors", os.path.expanduser("~/.xsession-errors"))]
+
+
+def sw_logs():
+    rows, details = [], []
+    for name, src in LOGS:
+        if isinstance(src, list):
+            body = sh(*src, timeout=10)
+        else:
+            body = "\n".join(rd(src).splitlines()[-600:])
+        if not body.strip():
+            body = "(empty, or only an administrator can read it)"
+        rows.append([name, f"{body.count(chr(10)) + 1} lines"])
+        details.append(body)
+    return {"kind": "logs", "columns": ["Log", "Size"], "rows": rows, "details": details}
+
+
+def sw_startup():
+    rows, details = [], []
+    seen = set()
+    dirs = [os.path.expanduser("~/.config/autostart")] + [os.path.join(d, "autostart") for d in
+                                                         os.environ.get("XDG_CONFIG_DIRS", "/etc/xdg/halcyon:/etc/xdg").split(":")]
+    for d in dirs:
+        for f in sorted(glob.glob(d + "/*.desktop")):
+            base = os.path.basename(f)
+            if base in seen:
+                continue
+            seen.add(base)
+            kf = GLib.KeyFile()
+            try:
+                kf.load_from_file(f, GLib.KeyFileFlags.NONE)
+            except GLib.Error:
+                continue
+            get = lambda k: kf.get_string("Desktop Entry", k) if kf.has_key("Desktop Entry", k) else ""  # noqa: E731
+            hidden = get("Hidden") == "true"
+            only = get("OnlyShowIn")
+            on = not hidden and (not only or "XFCE" in only)
+            rows.append([get("Name") or base, "Login item", "On" if on else "Off"])
+            details.append([head(get("Name") or base), ("Command", get("Exec")), ("File", f), ("Runs", "When you log in")])
+    for line in sh("systemctl", "list-unit-files", "--type=service", "--state=enabled", "--no-legend", "--plain").splitlines():
+        if line.split():
+            unit = line.split()[0]
+            rows.append([unit, "System service", "On"])
+            details.append([head(unit), ("Description", sh("systemctl", "show", "-p", "Description", "--value", unit)),
+                            ("Runs", "When the computer starts")])
+    return table(["Item", "Kind", "State"], rows, details)
+
+
+SECTIONS = [
+    ("Hardware", hw_overview, [("Audio", hw_audio), ("Bluetooth", hw_bluetooth), ("Camera", hw_camera),
+                               ("Card Reader", hw_card_reader), ("Controller", hw_controller),
+                               ("Diagnostics", hw_diagnostics), ("Disc Burning", hw_disc), ("Ethernet", hw_ethernet),
+                               ("Graphics/Displays", hw_graphics), ("Memory", hw_memory), ("NVMe", hw_nvme),
+                               ("PCI", hw_pci), ("Power", hw_power), ("Printers", hw_printers),
+                               ("SATA", hw_sata), ("Storage", hw_storage), ("Thunderbolt/USB4", hw_thunderbolt),
+                               ("USB", hw_usb)]),
+    ("Network", None, [("Connections", net_locations), ("Firewall", net_firewall), ("Volumes", net_volumes),
+                       ("Wi-Fi", net_wifi)]),
+    ("Software", sw_overview, [("Accessibility", sw_accessibility), ("Applications", sw_applications),
+                               ("Developer", sw_developer), ("Disabled Software", sw_disabled),
+                               ("Extensions", sw_extensions), ("Fonts", sw_fonts), ("Frameworks", sw_frameworks),
+                               ("Installations", sw_installations), ("Language & Region", sw_language),
+                               ("Logs", sw_logs), ("Startup Items", sw_startup)]),
+]
+
+
+def as_text(title, data):
+    out = [title, "=" * len(title)]
+    kind = data.get("kind")
+    if kind == "info":
+        for k, v in data["rows"]:
+            out.append(f"\n{v}:" if k == "##" else f"    {k}: {v}")
+    elif kind in ("table", "logs"):
+        if not data["rows"]:
+            out.append("    " + data.get("empty", "Nothing found."))
+        for i, row in enumerate(data["rows"]):
+            out.append("    " + " | ".join(str(c) for c in row))
+            det = data["details"][i] if i < len(data["details"]) else None
+            if isinstance(det, list):
+                for k, v in det:
+                    if k != "##" and v:
+                        out.append(f"        {k}: {v}")
+    else:
+        out.append(data.get("text", ""))
+    return "\n".join(out) + "\n"
+
+
+# ---------------------------------------------------------------- window
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="System Information")
+        self.set_icon_name("halcyon-sysinfo")
+        self.set_default_size(980, 640)
+        self.computer = socket.gethostname()
+        bar = hc.titlebar(self, self.computer)
+        bar.set_subtitle("System Information")
+        self.spinner = Gtk.Spinner()
+        bar.pack_end(self.spinner)
+        self.cache = {}
+
+        paned = Gtk.Paned()
+        self.store = Gtk.TreeStore(str, str)
+        self.funcs = {}
+        for group, overview, items in SECTIONS:
+            parent = self.store.append(None, [group, group])
+            self.funcs[group] = overview
+            for name, fn in items:
+                self.store.append(parent, [name, f"{group}/{name}"])
+                self.funcs[f"{group}/{name}"] = fn
+        self.tree = Gtk.TreeView(model=self.store, headers_visible=False)
+        hc.add_class(self.tree, "hc-si-sidebar")
+        cell = Gtk.CellRendererText()
+        col = Gtk.TreeViewColumn("", cell, text=0)
+        col.set_cell_data_func(cell, lambda _c, r, m, it, _d: r.set_property(
+            "weight", Pango.Weight.BOLD if m.iter_parent(it) is None else Pango.Weight.NORMAL))
+        self.tree.append_column(col)
+        self.tree.expand_all()
+        self.tree.get_selection().connect("changed", self.selected)
+        side = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        side.set_size_request(210, -1)
+        side.add(self.tree)
+        paned.pack1(side, False, False)
+
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.stack = Gtk.Stack()
+        # key/value page
+        self.info_grid = Gtk.Grid(column_spacing=14, row_spacing=4, margin=18)
+        s1 = Gtk.ScrolledWindow()
+        s1.add(self.info_grid)
+        self.stack.add_named(s1, "info")
+        # table page: rows on top, details of the selected row below
+        self.table_paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        self.table_view = Gtk.TreeView()
+        self.table_view.get_selection().connect("changed", self.row_selected)
+        s2 = Gtk.ScrolledWindow()
+        s2.add(self.table_view)
+        self.table_paned.pack1(s2, True, False)
+        self.detail_grid = Gtk.Grid(column_spacing=14, row_spacing=4, margin=14)
+        self.detail_text = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.CHAR)
+        hc.add_class(self.detail_text, "hc-si-log")
+        self.detail_stack = Gtk.Stack()
+        s3 = Gtk.ScrolledWindow()
+        s3.add(self.detail_grid)
+        s4 = Gtk.ScrolledWindow()
+        s4.add(self.detail_text)
+        self.detail_stack.add_named(s3, "grid")
+        self.detail_stack.add_named(s4, "text")
+        self.table_paned.pack2(self.detail_stack, True, False)
+        self.table_paned.set_position(260)
+        self.stack.add_named(self.table_paned, "table")
+        self.empty = hc.label("", "hc-caption", xalign=0.5)
+        self.stack.add_named(self.empty, "empty")
+        right.pack_start(self.stack, True, True, 0)
+        self.path = hc.add_class(hc.label("", xalign=0.0), "hc-si-path")
+        right.pack_start(self.path, False, False, 0)
+        paned.pack2(right, True, False)
+        self.add(paned)
+        self.current = None
+        self.show_all()
+        self.tree.get_selection().select_path(Gtk.TreePath.new_first())
+
+    def selected(self, sel):
+        model, it = sel.get_selected()
+        if it is None:
+            return
+        key = model[it][1]
+        fn = self.funcs.get(key)
+        if fn is None:  # "Network" has no overview of its own: show its first section
+            child = model.iter_children(it)
+            if child is not None:
+                sel.select_iter(child)
+            return
+        self.current = key
+        self.path.set_text(" › ".join([self.computer] + key.split("/")))
+        if key in self.cache:
+            self.show(self.cache[key])
+            return
+        self.spinner.start()
+
+        def work():
+            try:
+                data = fn()
+            except Exception as e:  # noqa: BLE001 - a broken probe shouldn't take the app down
+                data = info(head("Couldn't read this information"), ("Error", f"{type(e).__name__}: {e}"))
+            GLib.idle_add(self.loaded, key, data)
+        threading.Thread(target=work, daemon=True).start()
+
+    def loaded(self, key, data):
+        self.cache[key] = data
+        self.spinner.stop()
+        if key == self.current:
+            self.show(data)
+        return False
+
+    def fill_grid(self, grid, rows):
+        for child in grid.get_children():
+            child.destroy()
+        r = 0
+        for k, v in rows:
+            if k == "##":
+                grid.attach(hc.add_class(hc.label(v), "hc-si-head"), 0, r, 2, 1)
+            else:
+                grid.attach(hc.label(k + ":", "hc-si-key", xalign=1.0), 0, r, 1, 1)
+                val = Gtk.Label(label=str(v), xalign=0.0, selectable=True, wrap=True, max_width_chars=70)
+                val.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                grid.attach(val, 1, r, 1, 1)
+            r += 1
+        grid.show_all()
+
+    def show(self, data):
+        kind = data["kind"]
+        if kind == "info":
+            self.fill_grid(self.info_grid, data["rows"])
+            self.stack.set_visible_child_name("info")
+            return
+        if kind == "text":
+            self.detail_text.get_buffer().set_text(data["text"])
+            self.stack.set_visible_child_name("table")
+            return
+        if not data["rows"]:
+            self.empty.set_text(data.get("empty", "Nothing found."))
+            self.stack.set_visible_child_name("empty")
+            return
+        cols = data["columns"]
+        store = Gtk.ListStore(*([str] * (len(cols) + 1)))
+        for i, row in enumerate(data["rows"]):
+            store.append([str(c) for c in row] + [str(i)])
+        for c in self.table_view.get_columns():
+            self.table_view.remove_column(c)
+        for i, title in enumerate(cols):
+            cell = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
+            col = Gtk.TreeViewColumn(title, cell, text=i)
+            col.set_resizable(True)
+            col.set_sort_column_id(i)
+            col.set_expand(i == 0)
+            if i == 0:
+                col.set_min_width(220)
+            self.table_view.append_column(col)
+        self.table_view.set_model(store)
+        self.table_data = data
+        self.stack.set_visible_child_name("table")
+        self.table_view.get_selection().select_path(Gtk.TreePath.new_first())
+
+    def row_selected(self, sel):
+        model, it = sel.get_selected()
+        if it is None:
+            return
+        data = getattr(self, "table_data", None)
+        idx = int(model[it][len(data["columns"])]) if data else -1
+        det = data["details"][idx] if data and 0 <= idx < len(data["details"]) else None
+        if isinstance(det, str):
+            self.detail_text.get_buffer().set_text(det)
+            self.detail_stack.set_visible_child_name("text")
+        else:
+            self.fill_grid(self.detail_grid, det or [])
+            self.detail_stack.set_visible_child_name("grid")
+
+    def refresh(self):
+        self.cache.clear()
+        sel = self.tree.get_selection()
+        model, it = sel.get_selected()
+        if it is not None:
+            sel.unselect_all()
+            sel.select_iter(it)
+
+    def copy_section(self):
+        if self.current and self.current in self.cache:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(
+                as_text(self.current.replace("/", " › "), self.cache[self.current]), -1)
+
+    def save_report(self):
+        dlg = Gtk.FileChooserNative.new("Save Report", self, Gtk.FileChooserAction.SAVE, "Save", "Cancel")
+        dlg.set_current_name(f"{self.computer} System Information.txt")
+        dlg.set_do_overwrite_confirmation(True)
+        if dlg.run() != Gtk.ResponseType.ACCEPT:
+            return
+        path = dlg.get_filename()
+        self.spinner.start()
+
+        def work():
+            parts = [f"System Information for {self.computer}, {time.strftime('%B %-d, %Y %-I:%M %p')}\n"]
+            for key, fn in self.funcs.items():
+                if fn is None:
+                    continue
+                try:
+                    data = self.cache.get(key) or fn()
+                except Exception as e:  # noqa: BLE001
+                    data = text(f"(couldn't read: {e})")
+                parts.append(as_text(key.replace("/", " › "), data))
+            with open(path, "w") as f:
+                f.write("\n".join(parts))
+            GLib.idle_add(self.spinner.stop)
+        threading.Thread(target=work, daemon=True).start()
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.SystemInformation")
+        self.window = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        for name, cb, keys in (("refresh", lambda: self.window.refresh(), ["<Control>r"]),
+                               ("save", lambda: self.window.save_report(), ["<Control>s"]),
+                               ("copy", lambda: self.window.copy_section(), ["<Control><Shift>c"]),
+                               ("about", self.about, []), ("quit", self.quit, ["<Control>q", "<Control>w"])):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, f=cb: f())
+            self.add_action(a)
+            if keys:
+                self.set_accels_for_action(f"app.{name}", keys)
+        menu = Gio.Menu()
+        menu.append("About System Information", "app.about")
+        q = Gio.Menu()
+        q.append("Quit System Information", "app.quit")
+        menu.append_section(None, q)
+        self.set_app_menu(menu)
+        bar = Gio.Menu()
+        f = Gio.Menu()
+        f.append("Save Report…", "app.save")
+        f.append("Refresh Information", "app.refresh")
+        bar.append_submenu("File", f)
+        e = Gio.Menu()
+        e.append("Copy This Section", "app.copy")
+        bar.append_submenu("Edit", e)
+        self.set_menubar(bar)
+
+    def do_activate(self):
+        if self.window is None:
+            self.window = Window(self)
+        self.window.present()
+
+    def about(self):
+        dlg = Gtk.AboutDialog(transient_for=self.window, modal=True, program_name="System Information",
+                              logo_icon_name="halcyon-sysinfo",
+                              comments="Everything about this computer's hardware, network and software.")
+        dlg.run()
+        dlg.destroy()
+
+
+if __name__ == "__main__":
+    sys.exit(hc.main(lambda: App().run(sys.argv), "halcyon-sysinfo"))

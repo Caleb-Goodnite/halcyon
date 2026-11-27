@@ -1,0 +1,10 @@
+#!/bin/sh
+# Start Halcyon Recovery on the next start-up only, then restart (run as root through pkexec;
+# Recovery > Restart starts up normally again).
+set -e
+if [ -d /run/live ]; then
+    echo "Recovery is for Halcyon installed on a disk, not the live USB." >&2
+    exit 1
+fi
+grub-reboot halcyon-recovery
+systemctl reboot

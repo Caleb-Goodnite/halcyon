@@ -1,0 +1,10 @@
+# Halcyon Recovery: started instead of the desktop when you hold Control-H at start-up
+# (the boot menu adds systemd.unit=halcyon-recovery.target). Networking runs, so Recovery can
+# reach the web; the login window doesn't.
+[Unit]
+Description=Halcyon Recovery
+Documentation=file:///etc/grub.d/11_halcyon_recovery
+Requires=multi-user.target halcyon-recovery.service
+After=multi-user.target halcyon-recovery.service
+Conflicts=display-manager.service rescue.service rescue.target
+AllowIsolate=yes

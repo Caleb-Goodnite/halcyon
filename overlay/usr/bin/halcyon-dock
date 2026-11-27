@@ -34,7 +34,7 @@ CALENDAR_ID = "org.gnome.Calendar"
 NO_WINDOW_APPS = {"halcyon-apps", "halcyon-overview", "halcyon-search", "halcyon-control-center"}
 DEFAULTS = {
     "size": 48, "magnify": False, "magnify_size": 80, "autohide": False,
-    "pinned": ["thunar", "halcyon-apps", "firefox-esr", "org.xfce.mousepad", "xfce4-terminal",
+    "pinned": ["thunar", "halcyon-apps", "halcyon-horizon", "org.xfce.mousepad", "xfce4-terminal",
                "halcyon-overview", "halcyon-settings"],
 }
 LAUNCH_PERIOD, LAUNCH_HEIGHT, LAUNCH_TIMEOUT = 0.58, 0.48, 12.0   # seconds, x icon size, seconds
@@ -166,6 +166,14 @@ class Dock:
                     cfg.update(json.load(f))
             except (OSError, ValueError):
                 pass
+        # Halcyon 1.1 brought its own browser: swap the Firefox pin it shipped with for Horizon,
+        # once (pin Firefox again and it stays).
+        if "horizon-pinned" not in cfg and os.path.exists("/usr/bin/halcyon-horizon"):
+            cfg["horizon-pinned"] = True
+            pins = list(cfg.get("pinned", []))
+            if "firefox-esr" in pins and "halcyon-horizon" not in pins:
+                pins[pins.index("firefox-esr")] = "halcyon-horizon"
+            cfg["pinned"] = pins
         cfg["size"] = max(24, min(96, int(cfg["size"])))
         cfg["magnify_size"] = max(cfg["size"], min(128, int(cfg["magnify_size"])))
         return cfg

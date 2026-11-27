@@ -1,0 +1,1054 @@
+#!/usr/bin/python3
+"""Horizon: Halcyon's web browser.
+
+Tabs, bookmarks (with a favorites bar and a start page of them), private windows that keep no
+history, cookies or cache once closed, downloads to ~/Downloads, and video that plays: YouTube
+and nearly any other site, with hardware decoding where the computer supports it (GStreamer).
+"""
+import json
+import os
+import re
+import sys
+import time
+import zlib
+from html import escape
+from urllib.parse import quote_plus, urlparse
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("WebKit2", "4.1")
+gi.require_foreign("cairo")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, WebKit2  # noqa: E402
+
+VERSION = "1.1"
+DATA = os.path.join(GLib.get_user_data_dir(), "halcyon", "horizon")
+CACHE = os.path.join(GLib.get_user_cache_dir(), "halcyon", "horizon")
+BOOKMARKS = os.path.join(DATA, "bookmarks.json")
+HISTORY = os.path.join(DATA, "history.json")
+SETTINGS = os.path.join(DATA, "settings.json")
+START = "horizon://start"
+ENGINES = {
+    "duckduckgo": ("DuckDuckGo", "https://duckduckgo.com/?q={}"),
+    "google": ("Google", "https://www.google.com/search?q={}"),
+    "bing": ("Bing", "https://www.bing.com/search?q={}"),
+    "startpage": ("Startpage", "https://www.startpage.com/do/search?q={}"),
+}
+DEFAULT_BOOKMARKS = [
+    {"title": "YouTube", "url": "https://www.youtube.com/"},
+    {"title": "Wikipedia", "url": "https://www.wikipedia.org/"},
+    {"title": "OpenStreetMap", "url": "https://www.openstreetmap.org/"},
+    {"title": "Weather", "url": "https://forecast.weather.gov/"},
+    {"title": "Halcyon OS", "url": "https://github.com/Caleb-Goodnite/halcyon-releases"},
+]
+TILE_COLORS = ["#e0453c", "#f09a37", "#e6b422", "#4cae4f", "#2f9fd8", "#3f6fd8", "#8e5bd8", "#d0508a", "#6d7b88"]
+CSS = b"""
+.hc-horizon-address { min-width: 360px; border-radius: 6px; }
+.hc-horizon-private .hc-horizon-address { background-color: #4a4a4e; color: #ffffff; border-color: #2c2c2e; }
+.hc-horizon-private .hc-horizon-address image { color: #e8e8e8; }
+.hc-horizon-favorites { padding: 1px 6px; border-bottom: 1px solid @hc_border; background-color: @hc_bg; }
+.hc-horizon-favorites button { padding: 0 8px; min-height: 20px; font-size: 0.92em; }
+.hc-horizon-status { background-color: alpha(@hc_bg, 0.95); border: 1px solid @hc_border; border-radius: 0 5px 0 0;
+  border-left: none; border-bottom: none; padding: 2px 8px; font-size: 0.85em; }
+.hc-horizon-tab label { font-size: 0.92em; }
+.hc-horizon-tab button { padding: 0; min-height: 16px; min-width: 16px; }
+"""
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def host_of(uri):
+    try:
+        host = urlparse(uri).hostname or ""
+    except ValueError:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def to_url(text, engine):
+    t = text.strip()
+    if not t:
+        return None
+    if re.match(r"^(https?|file|about|horizon|view-source|data|ftp):", t, re.I):
+        return t
+    if t.startswith("/") and os.path.exists(t):
+        return GLib.filename_to_uri(t, None)
+    if " " not in t:
+        if re.match(r"^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(/.*)?$", t):
+            return "http://" + t
+        if re.match(r"^[\w-]+(\.[\w-]+)+(:\d+)?(/.*)?$", t) and not t.endswith("."):
+            return "https://" + t
+    return ENGINES.get(engine, ENGINES["duckduckgo"])[1].format(quote_plus(t))
+
+
+class Store:
+    """Bookmarks, history and preferences, shared by every window (private ones only read)."""
+
+    def __init__(self):
+        self.bookmarks = load_json(BOOKMARKS, None)
+        if self.bookmarks is None:
+            self.bookmarks = [dict(b) for b in DEFAULT_BOOKMARKS]
+        self.history = load_json(HISTORY, [])  # [{url, title, visits, last}]
+        self.settings = {"engine": "duckduckgo", "favorites_bar": True}
+        self.settings.update(load_json(SETTINGS, {}))
+        self.listeners = []
+        self.save_pending = 0
+
+    def changed(self):
+        save_json(BOOKMARKS, self.bookmarks)
+        for cb in list(self.listeners):
+            cb()
+
+    def is_bookmarked(self, url):
+        return any(b["url"] == url for b in self.bookmarks)
+
+    def toggle_bookmark(self, url, title):
+        if self.is_bookmarked(url):
+            self.bookmarks = [b for b in self.bookmarks if b["url"] != url]
+        else:
+            self.bookmarks.append({"title": title or host_of(url) or url, "url": url})
+        self.changed()
+
+    def remove_bookmark(self, url):
+        self.bookmarks = [b for b in self.bookmarks if b["url"] != url]
+        self.changed()
+
+    def visit(self, url, title):
+        if not url or url.startswith(("horizon:", "about:", "data:")):
+            return
+        for h in self.history:
+            if h["url"] == url:
+                h["visits"] += 1
+                h["last"] = time.time()
+                h["title"] = title or h["title"]
+                break
+        else:
+            self.history.append({"url": url, "title": title or "", "visits": 1, "last": time.time()})
+        if len(self.history) > 3000:
+            self.history.sort(key=lambda h: h["last"])
+            del self.history[:500]
+        if not self.save_pending:
+            self.save_pending = GLib.timeout_add_seconds(5, self.save_history)
+
+    def title_seen(self, url, title):
+        for h in self.history:
+            if h["url"] == url and title:
+                h["title"] = title
+
+    def save_history(self):
+        self.save_pending = 0
+        save_json(HISTORY, self.history)
+        return False
+
+    def clear_history(self):
+        self.history = []
+        self.save_history()
+
+    def frequent(self, n=8):
+        seen, out = set(), []
+        for h in sorted(self.history, key=lambda h: -h["visits"]):
+            host = host_of(h["url"])
+            if host and host not in seen and not self.is_bookmarked(h["url"]):
+                seen.add(host)
+                out.append(h)
+            if len(out) >= n:
+                break
+        return out
+
+    def set(self, key, value):
+        self.settings[key] = value
+        save_json(SETTINGS, self.settings)
+
+
+def start_page(store, private):
+    def tiles(items):
+        out = []
+        for b in items:
+            title = b.get("title") or host_of(b["url"]) or b["url"]
+            letter = (host_of(b["url"]) or title or "?")[:1].upper()
+            color = TILE_COLORS[zlib.crc32(host_of(b["url"]).encode()) % len(TILE_COLORS)]
+            out.append(f'<a class="tile" href="{escape(b["url"], True)}" title="{escape(b["url"], True)}">'
+                       f'<span class="icon" style="background:{color}">{escape(letter)}</span>'
+                       f'<span class="name">{escape(title)}</span></a>')
+        return "".join(out)
+    favorites = tiles(store.bookmarks) or '<p class="empty">Press Ctrl+D on any page to add it here.</p>'
+    frequent = "" if private else tiles(store.frequent())
+    banner = ('<div class="private"><b>Private Browsing</b><br>Horizon won\'t remember the pages you visit, '
+              'what you search for, or anything sites store (like cookies) after you close this window.</div>'
+              if private else "")
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>{'Private Browsing' if private else 'Start Page'}</title>
+<style>
+:root {{ color-scheme: light dark; }}
+body {{ font: 13px "Inter", "Cantarell", sans-serif; margin: 0; padding: 48px 8%; color: #333;
+  background: {'#2b2b2e' if private else '#f3f3f5'}; }}
+@media (prefers-color-scheme: dark) {{ body {{ background: #232326; color: #ddd; }} }}
+h2 {{ font-size: 15px; font-weight: 600; margin: 28px auto 12px; max-width: 760px; color: {'#eee' if private else 'inherit'}; }}
+.grid {{ display: flex; flex-wrap: wrap; gap: 18px 10px; max-width: 760px; margin: 0 auto; }}
+.tile {{ width: 84px; text-decoration: none; color: inherit; text-align: center; border-radius: 10px; padding: 6px 0; }}
+.tile:hover {{ background: rgba(127,127,127,0.14); }}
+.icon {{ display: flex; align-items: center; justify-content: center; width: 58px; height: 58px; margin: 0 auto 6px;
+  border-radius: 13px; color: #fff; font-size: 26px; font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.25); }}
+.name {{ display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 4px;
+  color: {'#eee' if private else 'inherit'}; }}
+.private {{ max-width: 728px; margin: 0 auto; padding: 14px 16px; border-radius: 10px; background: #3a3a3e;
+  color: #eee; line-height: 1.5; }}
+.empty {{ color: #888; }}
+</style></head><body>{banner}
+<h2>Favorites</h2><div class="grid">{favorites}</div>
+{f'<h2>Frequently Visited</h2><div class="grid">{frequent}</div>' if frequent else ''}
+</body></html>"""
+
+
+def message_page(title, text, retry=None):
+    button = (f'<p><a class="b" href="{escape(retry, True)}">Try Again</a></p>' if retry else "")
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>{escape(title)}</title><style>
+:root {{ color-scheme: light dark; }}
+body {{ font: 13px sans-serif; display: flex; align-items: center; justify-content: center; height: 90vh;
+  background: #f3f3f5; color: #444; }}
+@media (prefers-color-scheme: dark) {{ body {{ background: #232326; color: #ccc; }} }}
+div {{ max-width: 460px; text-align: center; }} h1 {{ font-size: 20px; font-weight: 600; }}
+.b {{ display: inline-block; padding: 4px 14px; border-radius: 5px; background: #2d7ff9; color: #fff;
+  text-decoration: none; }}
+</style></head><body><div><h1>{escape(title)}</h1><p>{escape(text)}</p>{button}</div></body></html>"""
+
+
+class Browser(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.Horizon", flags=Gio.ApplicationFlags.HANDLES_OPEN)
+        self.store = None
+        self.contexts = {}
+        self.settings = None
+        self.downloads = []
+
+    # ---- web engine
+    def context(self, private):
+        if private in self.contexts and not private:
+            return self.contexts[private]
+        if private:
+            ctx = WebKit2.WebContext.new_ephemeral()
+        else:
+            os.makedirs(DATA, exist_ok=True)
+            manager = WebKit2.WebsiteDataManager(base_data_directory=os.path.join(DATA, "data"),
+                                                 base_cache_directory=CACHE)
+            try:
+                manager.set_itp_enabled(True)  # Intelligent Tracking Prevention
+            except AttributeError:
+                pass
+            ctx = WebKit2.WebContext.new_with_website_data_manager(manager)
+            ctx.get_cookie_manager().set_persistent_storage(os.path.join(DATA, "cookies.sqlite"),
+                                                            WebKit2.CookiePersistentStorage.SQLITE)
+            ctx.set_favicon_database_directory(os.path.join(CACHE, "icons"))
+            self.contexts[False] = ctx
+        ctx.get_cookie_manager().set_accept_policy(WebKit2.CookieAcceptPolicy.NO_THIRD_PARTY)
+        ctx.set_cache_model(WebKit2.CacheModel.WEB_BROWSER)
+        ctx.register_uri_scheme("horizon", lambda req, p=private: self.scheme(req, p))
+        ctx.get_security_manager().register_uri_scheme_as_secure("horizon")
+        ctx.connect("download-started", self.download_started)
+        return ctx
+
+    def web_settings(self):
+        if self.settings is None:
+            s = WebKit2.Settings()
+            s.set_enable_developer_extras(True)
+            s.set_enable_smooth_scrolling(True)
+            for name, value in (("set_enable_mediasource", True), ("set_enable_media", True),
+                                ("set_enable_back_forward_navigation_gestures", True),
+                                ("set_enable_encrypted_media", True), ("set_enable_webrtc", True),
+                                ("set_media_playback_requires_user_gesture", False)):
+                fn = getattr(s, name, None)
+                if fn:
+                    fn(value)
+            s.set_user_agent_with_application_details("Horizon", VERSION)
+            self.settings = s
+        return self.settings
+
+    def scheme(self, request, private):
+        html = start_page(self.store, private).encode()
+        stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(html))
+        request.finish(stream, len(html), "text/html")
+
+    # ---- downloads
+    def download_started(self, _ctx, download):
+        download.connect("decide-destination", self.decide_destination)
+        self.downloads.append(download)
+        for w in self.get_windows():
+            if isinstance(w, Window):
+                w.track_download(download)
+
+    def decide_destination(self, download, suggested):
+        folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or os.path.expanduser("~/Downloads")
+        os.makedirs(folder, exist_ok=True)
+        name = os.path.basename(suggested or "") or "download"
+        stem, ext = os.path.splitext(name)
+        path, n = os.path.join(folder, name), 2
+        while os.path.exists(path):
+            path, n = os.path.join(folder, f"{stem} {n}{ext}"), n + 1
+        download.set_destination(GLib.filename_to_uri(path, None))
+        return True
+
+    # ---- app
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.store = Store()
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        for name, cb in (("new-window", lambda: self.new_window()), ("new-private", lambda: self.new_window(private=True)),
+                         ("about", self.about), ("clear-history", self.clear_history), ("quit", self.quit)):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, f=cb: f())
+            self.add_action(a)
+        engine = Gio.SimpleAction.new_stateful("engine", GLib.VariantType.new("s"),
+                                               GLib.Variant("s", self.store.settings["engine"]))
+        engine.connect("activate", lambda a, v: (a.set_state(v), self.store.set("engine", v.get_string())))
+        self.add_action(engine)
+        accels = {
+            "app.new-window": ["<Control>n"], "app.new-private": ["<Control><Shift>n"], "app.quit": ["<Control>q"],
+            "win.new-tab": ["<Control>t"], "win.close-tab": ["<Control>w"], "win.location": ["<Control>l", "F6"],
+            "win.reload": ["<Control>r", "F5"], "win.stop": ["<Control>period"], "win.back": ["<Alt>Left", "<Control>bracketleft"],
+            "win.forward": ["<Alt>Right", "<Control>bracketright"], "win.home": ["<Control><Shift>h"],
+            "win.find": ["<Control>f"], "win.bookmark": ["<Control>d"], "win.favorites-bar": ["<Control><Shift>b"],
+            "win.zoom-in": ["<Control>plus", "<Control>equal"], "win.zoom-out": ["<Control>minus"],
+            "win.zoom-reset": ["<Control>0"], "win.next-tab": ["<Control>Tab", "<Control>Page_Down"],
+            "win.prev-tab": ["<Control><Shift>Tab", "<Control>Page_Up"], "win.print": ["<Control>p"],
+            "win.fullscreen": ["F11"], "win.inspector": ["<Control><Shift>i"],
+        }
+        for action, keys in accels.items():
+            self.set_accels_for_action(action, keys)
+
+        appmenu = Gio.Menu()
+        appmenu.append("About Horizon", "app.about")
+        search = Gio.Menu()
+        for key, (name, _u) in ENGINES.items():
+            search.append(name, f"app.engine::{key}")
+        appmenu.append_submenu("Search Engine", search)
+        appmenu.append("Clear History…", "app.clear-history")
+        q = Gio.Menu()
+        q.append("Quit Horizon", "app.quit")
+        appmenu.append_section(None, q)
+        self.set_app_menu(appmenu)
+
+        bar = Gio.Menu()
+
+        def section(menu, items):
+            sec = Gio.Menu()
+            for label, action in items:
+                sec.append(label, action)
+            menu.append_section(None, sec)
+
+        file_ = Gio.Menu()
+        section(file_, [("New Window", "app.new-window"), ("New Private Window", "app.new-private"),
+                        ("New Tab", "win.new-tab")])
+        section(file_, [("Open Location…", "win.location")])
+        section(file_, [("Close Tab", "win.close-tab")])
+        section(file_, [("Print…", "win.print")])
+        bar.append_submenu("File", file_)
+        edit = Gio.Menu()
+        section(edit, [("Find…", "win.find")])
+        bar.append_submenu("Edit", edit)
+        view = Gio.Menu()
+        section(view, [("Show Favorites Bar", "win.favorites-bar")])
+        section(view, [("Stop", "win.stop"), ("Reload Page", "win.reload")])
+        section(view, [("Zoom In", "win.zoom-in"), ("Zoom Out", "win.zoom-out"), ("Actual Size", "win.zoom-reset")])
+        section(view, [("Enter Full Screen", "win.fullscreen"), ("Show Web Inspector", "win.inspector")])
+        bar.append_submenu("View", view)
+        history = Gio.Menu()
+        section(history, [("Back", "win.back"), ("Forward", "win.forward"), ("Home", "win.home")])
+        section(history, [("Clear History…", "app.clear-history")])
+        bar.append_submenu("History", history)
+        marks = Gio.Menu()
+        section(marks, [("Add Bookmark", "win.bookmark")])
+        bar.append_submenu("Bookmarks", marks)
+        window = Gio.Menu()
+        section(window, [("Show Next Tab", "win.next-tab"), ("Show Previous Tab", "win.prev-tab")])
+        bar.append_submenu("Window", window)
+        self.set_menubar(bar)
+
+    def do_activate(self):
+        windows = [w for w in self.get_windows() if isinstance(w, Window)]
+        if windows:
+            windows[0].present()
+        else:
+            self.new_window()
+
+    def do_open(self, files, _n, _hint):
+        windows = [w for w in self.get_windows() if isinstance(w, Window) and not w.private]
+        win = windows[0] if windows else self.new_window(blank=True)
+        for f in files:
+            uri = f.get_uri()
+            if uri.startswith("file://") and not os.path.exists(f.get_path() or ""):
+                uri = to_url(os.path.basename(f.get_path() or ""), self.store.settings["engine"]) or START
+            win.new_tab(uri)
+        win.present()
+
+    def new_window(self, private=False, blank=False):
+        win = Window(self, private)
+        if not blank:
+            win.new_tab(START)
+        win.present()
+        return win
+
+    def about(self):
+        dlg = Gtk.AboutDialog(transient_for=self.get_active_window(), modal=True, program_name="Horizon",
+                              version=VERSION, logo_icon_name="halcyon-horizon",
+                              comments="The web browser for Halcyon OS.\nWebKit "
+                                       f"{WebKit2.get_major_version()}.{WebKit2.get_minor_version()}."
+                                       f"{WebKit2.get_micro_version()}")
+        dlg.run()
+        dlg.destroy()
+
+    def clear_history(self):
+        answer = hc.alert("Clear all browsing history?", "This removes the list of pages you've visited and "
+                          "everything websites have stored, like cookies and cached files. You'll be "
+                          "logged out of most websites. Bookmarks are kept.",
+                          buttons=("Cancel", "Clear History"), default="Clear History",
+                          icon="halcyon-horizon", parent=self.get_active_window())
+        if answer != "Clear History":
+            return
+        self.store.clear_history()
+        ctx = self.contexts.get(False)
+        if ctx is not None:
+            ctx.get_website_data_manager().clear(WebKit2.WebsiteDataTypes.ALL, 0, None, None, None)
+
+
+class Tab(Gtk.Overlay):
+    def __init__(self, win, view):
+        super().__init__()
+        self.win = win
+        self.view = view
+        self.crashes = 0
+        self.add(view)
+        self.status = hc.add_class(Gtk.Label(xalign=0.0), "hc-horizon-status")
+        self.status.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        self.status.set_max_width_chars(80)
+        self.status.set_halign(Gtk.Align.START)
+        self.status.set_valign(Gtk.Align.END)
+        self.status.set_no_show_all(True)
+        self.add_overlay(self.status)
+        self.set_overlay_pass_through(self.status, True)
+        # tab label
+        self.header = hc.add_class(Gtk.Box(spacing=5), "hc-horizon-tab")
+        self.icon = Gtk.Image.new_from_icon_name("text-html-symbolic", Gtk.IconSize.MENU)
+        self.label = Gtk.Label(label="New Tab")
+        self.label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.label.set_width_chars(16)
+        self.label.set_max_width_chars(22)
+        close = hc.add_class(Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU), "flat")
+        close.set_relief(Gtk.ReliefStyle.NONE)
+        close.set_tooltip_text("Close Tab")
+        close.connect("clicked", lambda *_: win.close_tab(self))
+        self.header.pack_start(close, False, False, 0)
+        self.header.pack_start(self.icon, False, False, 0)
+        self.header.pack_start(self.label, True, True, 0)
+        self.header.show_all()
+
+        view.connect("notify::title", lambda *_: self.update_title())
+        view.connect("notify::uri", lambda *_: win.tab_changed(self))
+        view.connect("notify::estimated-load-progress", lambda *_: win.tab_changed(self))
+        view.connect("notify::is-loading", lambda *_: win.tab_changed(self))
+        view.connect("notify::favicon", lambda *_: self.update_icon())
+        view.connect("load-changed", self.load_changed)
+        view.connect("load-failed", self.load_failed)
+        view.connect("load-failed-with-tls-errors", self.tls_failed)
+        view.connect("web-process-terminated", self.crashed)
+        view.connect("mouse-target-changed", self.hover)
+        view.connect("create", self.create)
+        view.connect("close", lambda *_: win.close_tab(self))
+        view.connect("enter-fullscreen", lambda *_: win.web_fullscreen(True))
+        view.connect("leave-fullscreen", lambda *_: win.web_fullscreen(False))
+        view.connect("permission-request", self.permission)
+        self.show_all()
+
+    def title(self):
+        t = self.view.get_title()
+        uri = self.view.get_uri() or ""
+        if uri.startswith("horizon:"):
+            return "Private Browsing" if self.win.private else "Start Page"
+        return t or host_of(uri) or "Untitled"
+
+    def update_title(self):
+        t = self.title()
+        self.label.set_text(t)
+        self.header.set_tooltip_text(t)
+        if not self.win.private:
+            self.win.app.store.title_seen(self.view.get_uri(), self.view.get_title())
+        self.win.tab_changed(self)
+
+    def update_icon(self):
+        surface = self.view.get_favicon()
+        pix = None
+        if surface is not None:
+            try:
+                pix = Gdk.pixbuf_get_from_surface(surface, 0, 0, surface.get_width(), surface.get_height())
+                pix = pix.scale_simple(16, 16, GdkPixbuf.InterpType.BILINEAR) if pix else None
+            except (TypeError, AttributeError):
+                pix = None
+        if pix is not None:
+            self.icon.set_from_pixbuf(pix)
+        else:
+            self.icon.set_from_icon_name("text-html-symbolic", Gtk.IconSize.MENU)
+
+    def load_changed(self, view, event):
+        if event == WebKit2.LoadEvent.STARTED:
+            self.crashes = 0 if self.crashes > 1 else self.crashes
+        if event == WebKit2.LoadEvent.FINISHED and not self.win.private:
+            self.win.app.store.visit(view.get_uri(), view.get_title())
+        self.win.tab_changed(self)
+
+    def load_failed(self, view, _event, uri, error):
+        if error.matches(WebKit2.network_error_quark(), WebKit2.NetworkError.CANCELLED) or \
+           error.matches(WebKit2.policy_error_quark(), WebKit2.PolicyError.FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE):
+            return False  # stopped, or turned into a download
+        host = host_of(uri) or uri
+        view.load_alternate_html(message_page("Horizon can't open the page.",
+                                              f"Horizon can't open “{host}”: {error.message}. Check that "
+                                              "you're connected to the internet and the address is right.", uri),
+                                 uri, None)
+        return True
+
+    def tls_failed(self, view, uri, _cert, _errors):
+        view.load_alternate_html(message_page("This connection isn't private.",
+                                              f"“{host_of(uri)}” may be pretending to be a website you trust, to "
+                                              "steal personal or financial information. Horizon stopped loading it."),
+                                 uri, None)
+        return True
+
+    def crashed(self, view, reason):
+        if reason == WebKit2.WebProcessTerminationReason.TERMINATED_BY_API:
+            return
+        self.crashes += 1
+        if self.crashes == 1:
+            self.show_status("This webpage was reloaded because a problem occurred.", 6)
+            view.reload()
+        else:
+            uri = view.get_uri() or ""
+            view.load_alternate_html(message_page("A problem repeatedly occurred on this page.",
+                                                  "The page used too much memory or stopped working.", uri),
+                                     uri, None)
+
+    def show_status(self, text, seconds=0):
+        self.status.set_text(text)
+        self.status.show()
+        if seconds:
+            GLib.timeout_add_seconds(seconds, lambda: self.status.hide() and False)
+
+    def hover(self, _view, hit, _mods):
+        if hit.context_is_link():
+            self.show_status(hit.get_link_uri())
+        else:
+            self.status.hide()
+
+    def create(self, view, _action):
+        new = WebKit2.WebView(related_view=view)
+        new.set_settings(view.get_settings())
+        new.connect("ready-to-show", lambda v: self.win.adopt(v))
+        return new
+
+    def permission(self, view, request):
+        host = host_of(view.get_uri() or "") or "This website"
+        if isinstance(request, (WebKit2.PointerLockPermissionRequest, WebKit2.DeviceInfoPermissionRequest)):
+            request.allow()
+            return True
+        if isinstance(request, WebKit2.UserMediaPermissionRequest):
+            audio = WebKit2.user_media_permission_is_for_audio_device(request)
+            video = WebKit2.user_media_permission_is_for_video_device(request)
+            what = ("camera and microphone" if audio and video else "camera" if video else "microphone")
+            question = f"“{host}” wants to use your {what}."
+        elif isinstance(request, WebKit2.GeolocationPermissionRequest):
+            question = f"“{host}” wants to use your current location."
+        elif isinstance(request, WebKit2.NotificationPermissionRequest):
+            question = f"“{host}” wants to show notifications."
+        else:
+            request.deny()
+            return True
+
+        def answer(choice):
+            (request.allow if choice == "Allow" else request.deny)()
+        hc.alert(question, "You can change your mind by reloading the page.", buttons=("Don't Allow", "Allow"),
+                 default="Allow", icon="halcyon-horizon", parent=self.win, on_response=answer).show_all()
+        return True
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app, private, ctx=None):
+        super().__init__(application=app, title="Private Browsing" if private else "Horizon")
+        self.app = app
+        self.private = private
+        self.ctx = ctx or app.context(private)
+        self.full = False  # a video (or other page element) is full screen
+        self.window_full = False
+        self.quiet = False  # the address bar is being filled in by Horizon, not typed into
+        self.set_icon_name("halcyon-horizon")
+        self.set_default_size(1180, 780)
+        if private:
+            hc.add_class(self, "hc-horizon-private")
+
+        bar = self.bar = hc.titlebar(self)
+        nav = hc.add_class(Gtk.Box(), "linked")
+        self.back_button = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.MENU)
+        self.back_button.set_tooltip_text("Show the previous page")
+        self.back_button.set_action_name("win.back")
+        self.fwd_button = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.MENU)
+        self.fwd_button.set_tooltip_text("Show the next page")
+        self.fwd_button.set_action_name("win.forward")
+        nav.pack_start(self.back_button, False, False, 0)
+        nav.pack_start(self.fwd_button, False, False, 0)
+        bar.pack_start(nav)
+        marks = Gtk.MenuButton(image=Gtk.Image.new_from_icon_name("user-bookmarks-symbolic", Gtk.IconSize.MENU))
+        marks.set_tooltip_text("Bookmarks")
+        self.marks_popover = Gtk.Popover()
+        marks.set_popover(self.marks_popover)
+        marks.connect("toggled", lambda b: b.get_active() and self.fill_bookmarks())
+        bar.pack_start(marks)
+
+        self.address = hc.add_class(Gtk.Entry(hexpand=True), "hc-horizon-address")
+        self.address.set_placeholder_text("Search or enter website name")
+        self.address.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "view-refresh-symbolic")
+        self.address.set_icon_tooltip_text(Gtk.EntryIconPosition.SECONDARY, "Reload this page")
+        self.address.connect("icon-press", self.address_icon)
+        self.address.connect("activate", self.go)
+        self.address.connect("key-press-event", self.address_key)
+        self.address.connect("focus-in-event", lambda *_: GLib.idle_add(self.address_focus, True) and False)
+        self.address.connect("focus-out-event", lambda *_: self.address_focus(False))
+        self.completion = Gtk.EntryCompletion()
+        self.completion_model = Gtk.ListStore(str, str)  # shown text, url
+        self.completion.set_model(self.completion_model)
+        self.completion.set_text_column(0)
+        self.completion.set_minimum_key_length(1)
+        self.completion.set_match_func(self.complete_match)
+        self.completion.connect("match-selected", lambda _c, m, it: (self.load(m[it][1]), True)[1])
+        self.address.set_completion(self.completion)
+        self.address.connect("changed", lambda *_: self.address.has_focus() and not self.quiet and self.fill_completion())
+        center = Gtk.Box()
+        center.set_size_request(560, -1)
+        center.pack_start(self.address, True, True, 0)
+        bar.set_custom_title(center)
+
+        newtab = Gtk.Button.new_from_icon_name("list-add-symbolic", Gtk.IconSize.MENU)
+        newtab.set_tooltip_text("New Tab (Ctrl+T)")
+        newtab.set_action_name("win.new-tab")
+        bar.pack_end(newtab)
+        self.star = Gtk.Button.new_from_icon_name("non-starred-symbolic", Gtk.IconSize.MENU)
+        self.star.set_tooltip_text("Add this page to Bookmarks (Ctrl+D)")
+        self.star.set_action_name("win.bookmark")
+        bar.pack_end(self.star)
+        self.dl_button = Gtk.MenuButton(image=Gtk.Image.new_from_icon_name("folder-download-symbolic", Gtk.IconSize.MENU))
+        self.dl_button.set_tooltip_text("Downloads")
+        self.dl_popover = Gtk.Popover()
+        self.dl_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.dl_list.set_border_width(10)
+        self.dl_popover.add(self.dl_list)
+        self.dl_button.set_popover(self.dl_popover)
+        self.dl_button.set_no_show_all(True)
+        bar.pack_end(self.dl_button)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.favorites = hc.add_class(Gtk.Box(spacing=2), "hc-horizon-favorites")
+        self.favorites.set_no_show_all(True)
+        box.pack_start(self.favorites, False, False, 0)
+        self.find_entry = Gtk.SearchEntry(placeholder_text="Find on page")
+        self.find_entry.connect("search-changed", lambda *_: self.find())
+        self.find_entry.connect("activate", lambda *_: self.current() and self.current().view.get_find_controller().search_next())
+        self.find_entry.connect("stop-search", lambda *_: self.end_find())
+        self.find_count = hc.label("", "hc-caption")
+        fbox = Gtk.Box(spacing=8)
+        fbox.pack_start(self.find_entry, False, False, 0)
+        fbox.pack_start(self.find_count, False, False, 0)
+        done = Gtk.Button(label="Done")
+        done.connect("clicked", lambda *_: self.end_find())
+        fbox.pack_end(done, False, False, 0)
+        self.findbar = Gtk.SearchBar()
+        self.findbar.add(fbox)
+        self.findbar.connect_entry(self.find_entry)
+        box.pack_start(self.findbar, False, False, 0)
+        self.tabs = Gtk.Notebook(scrollable=True, show_border=False)
+        self.tabs.connect("switch-page", lambda _n, page, _i: GLib.idle_add(self.tab_changed, page))
+        self.tabs.connect("page-removed", lambda *_: self.tabs.get_n_pages() == 0 and not self.in_destruction()
+                          and self.destroy())
+        self.tabs.connect("page-added", lambda *_: self.tabs.set_show_tabs(self.tabs.get_n_pages() > 1))
+        self.tabs.connect("page-removed", lambda *_: self.tabs.set_show_tabs(self.tabs.get_n_pages() > 1))
+        box.pack_start(self.tabs, True, True, 0)
+        self.add(box)
+
+        for name, cb in (("new-tab", lambda: self.new_tab(START, focus_address=True)),
+                         ("close-tab", lambda: self.current() and self.close_tab(self.current())),
+                         ("location", self.focus_address), ("reload", lambda: self.view() and self.view().reload()),
+                         ("stop", self.stop), ("back", lambda: self.view() and self.view().go_back()),
+                         ("forward", lambda: self.view() and self.view().go_forward()),
+                         ("home", lambda: self.load(START)), ("find", self.start_find),
+                         ("bookmark", self.toggle_bookmark), ("favorites-bar", self.toggle_favorites),
+                         ("zoom-in", lambda: self.zoom(1.1)), ("zoom-out", lambda: self.zoom(1 / 1.1)),
+                         ("zoom-reset", lambda: self.zoom(0)), ("next-tab", lambda: self.cycle(1)),
+                         ("prev-tab", lambda: self.cycle(-1)), ("print", self.print_page),
+                         ("fullscreen", self.toggle_fullscreen), ("inspector", self.inspector)):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, f=cb: f())
+            self.add_action(a)
+        app.store.listeners.append(self.bookmarks_changed)
+        self.connect("destroy", lambda *_: app.store.listeners.remove(self.bookmarks_changed))
+        self.bookmarks_changed()
+        for d in app.downloads:
+            self.track_download(d)
+        self.show_all()
+
+    # ---- tabs
+    def current(self):
+        n = self.tabs.get_current_page()
+        return self.tabs.get_nth_page(n) if n >= 0 else None
+
+    def view(self):
+        tab = self.current()
+        return tab.view if tab else None
+
+    def make_view(self):
+        view = WebKit2.WebView(web_context=self.ctx)
+        view.set_settings(self.app.web_settings())
+        return view
+
+    def add_tab(self, view, select=True):
+        tab = Tab(self, view)
+        n = self.tabs.insert_page(tab, tab.header, self.tabs.get_current_page() + 1)
+        self.tabs.set_tab_reorderable(tab, True)
+        if select:
+            self.tabs.set_current_page(n)
+        return tab
+
+    def new_tab(self, uri, focus_address=False):
+        tab = self.add_tab(self.make_view())
+        tab.view.load_uri(uri)
+        if focus_address or uri == START:
+            GLib.idle_add(self.focus_address)
+        return tab
+
+    def adopt(self, view):
+        """A page opened a new window (a link with target=_blank, or window.open)."""
+        props = view.get_window_properties()
+        geometry = props.get_geometry()
+        if not props.get_toolbar_visible() and geometry.width > 0:
+            win = Window(self.app, self.private, ctx=self.ctx)
+            win.add_tab(view)
+            win.resize(max(geometry.width, 420), max(geometry.height, 360))
+            win.present()
+        else:
+            self.add_tab(view)
+
+    def close_tab(self, tab):
+        n = self.tabs.page_num(tab)
+        if n >= 0:
+            self.tabs.remove_page(n)
+            tab.view.destroy()
+
+    def cycle(self, step):
+        count = self.tabs.get_n_pages()
+        if count > 1:
+            self.tabs.set_current_page((self.tabs.get_current_page() + step) % count)
+
+    def tab_changed(self, tab):
+        if tab is not self.current():
+            return False
+        view = tab.view
+        uri = view.get_uri() or ""
+        self.back_button.set_sensitive(view.can_go_back())
+        self.fwd_button.set_sensitive(view.can_go_forward())
+        loading = view.is_loading()
+        self.address.set_progress_fraction(view.get_estimated_load_progress() if loading else 0.0)
+        self.address.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY,
+                                             "process-stop-symbolic" if loading else "view-refresh-symbolic")
+        self.address.set_icon_tooltip_text(Gtk.EntryIconPosition.SECONDARY,
+                                           "Stop loading this page" if loading else "Reload this page")
+        secure = uri.startswith("https:")
+        self.address.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY,
+                                             "channel-secure-symbolic" if secure else
+                                             "channel-insecure-symbolic" if uri.startswith("http:") else None)
+        self.address.set_icon_tooltip_text(Gtk.EntryIconPosition.PRIMARY,
+                                           "Encrypted connection" if secure else "Not encrypted: others on the "
+                                           "network can see this page")
+        if not self.address.has_focus():
+            self.show_address(uri)
+        starred = bool(uri) and self.app.store.is_bookmarked(uri)
+        self.star.set_image(Gtk.Image.new_from_icon_name("starred-symbolic" if starred else "non-starred-symbolic",
+                                                         Gtk.IconSize.MENU))
+        self.star.set_sensitive(bool(uri) and not uri.startswith("horizon:"))
+        title = tab.title()
+        self.set_title(f"{title} — Private Browsing" if self.private else title)
+        return False
+
+    def set_address(self, text):
+        self.quiet = True
+        self.address.set_text(text)
+        self.quiet = False
+
+    def show_address(self, uri):
+        """Not editing: show just the site's name, centered (the full address while you edit)."""
+        if uri.startswith(("horizon:", "about:blank")) or not uri:
+            self.set_address("")
+        else:
+            self.set_address(host_of(uri) or uri)
+        self.address.set_alignment(0.5)
+
+    def address_focus(self, focused):
+        uri = (self.view().get_uri() if self.view() else "") or ""
+        if focused:
+            self.address.set_alignment(0.0)
+            if not uri.startswith(("horizon:", "about:blank")):
+                self.set_address(uri)
+            self.address.select_region(0, -1)
+        else:
+            self.show_address(uri)
+        return False
+
+    def address_key(self, _entry, event):
+        if event.keyval == Gdk.KEY_Escape:
+            if self.view():
+                self.view().grab_focus()
+            return True
+        return False
+
+    def focus_address(self):
+        self.address.grab_focus()
+        return False
+
+    def address_icon(self, _entry, pos, _event):
+        if pos == Gtk.EntryIconPosition.SECONDARY and self.view():
+            (self.view().stop_loading if self.view().is_loading() else self.view().reload)()
+
+    def go(self, *_):
+        url = to_url(self.address.get_text(), self.app.store.settings["engine"])
+        if url:
+            self.load(url)
+
+    def load(self, url):
+        if self.current() is None:
+            self.new_tab(url)
+        else:
+            self.view().load_uri(url)
+            self.view().grab_focus()
+
+    def stop(self):
+        if self.findbar.get_search_mode():
+            self.end_find()
+        elif self.view() and self.view().is_loading():
+            self.view().stop_loading()
+
+    # ---- address completion
+    def fill_completion(self):
+        text = self.address.get_text().strip().lower()
+        self.completion_model.clear()
+        if len(text) < 1:
+            return
+        seen = set()
+        items = [(b["title"], b["url"], 1e12) for b in self.app.store.bookmarks]
+        if not self.private:
+            items += [(h["title"], h["url"], h["visits"] * 1000 + h["last"] / 1e6) for h in self.app.store.history]
+        for title, url, score in sorted(items, key=lambda i: -i[2]):
+            if url in seen or (text not in url.lower() and text not in (title or "").lower()):
+                continue
+            seen.add(url)
+            self.completion_model.append([f"{title} — {url}" if title else url, url])
+            if len(seen) >= 8:
+                break
+
+    def complete_match(self, _completion, _key, _it):
+        return True
+
+    # ---- bookmarks
+    def bookmarks_changed(self):
+        for child in self.favorites.get_children():
+            child.destroy()
+        for b in self.app.store.bookmarks[:14]:
+            btn = Gtk.Button(label=b["title"], relief=Gtk.ReliefStyle.NONE)
+            btn.get_child().set_ellipsize(Pango.EllipsizeMode.END)
+            btn.get_child().set_max_width_chars(18)
+            btn.set_tooltip_text(b["url"])
+            btn.connect("clicked", lambda _b, u=b["url"]: self.load(u))
+            btn.show()
+            self.favorites.pack_start(btn, False, False, 0)
+        self.favorites.set_visible(self.app.store.settings.get("favorites_bar", True) and not self.full)
+        if self.current():
+            self.tab_changed(self.current())
+            uri = self.view().get_uri() or ""
+            if uri.startswith("horizon:"):
+                self.view().reload()
+
+    def fill_bookmarks(self):
+        child = self.marks_popover.get_child()
+        if child:
+            child.destroy()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_border_width(8)
+        box.pack_start(hc.label("Bookmarks", "hc-heading"), False, False, 4)
+        if not self.app.store.bookmarks:
+            box.pack_start(hc.label("No bookmarks yet. Press Ctrl+D on a page to add it.", "hc-caption"), False, False, 4)
+        for b in self.app.store.bookmarks:
+            row = Gtk.Box(spacing=4)
+            open_b = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+            lbl = Gtk.Label(label=b["title"], xalign=0.0)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_max_width_chars(36)
+            lbl.set_width_chars(28)
+            open_b.add(lbl)
+            open_b.set_tooltip_text(b["url"])
+            open_b.connect("clicked", lambda _b, u=b["url"]: (self.marks_popover.popdown(), self.load(u)))
+            rm = Gtk.Button.new_from_icon_name("edit-delete-symbolic", Gtk.IconSize.MENU)
+            rm.set_relief(Gtk.ReliefStyle.NONE)
+            rm.set_tooltip_text("Remove this bookmark")
+            rm.connect("clicked", lambda _b, u=b["url"]: (self.app.store.remove_bookmark(u), self.fill_bookmarks()))
+            row.pack_start(open_b, True, True, 0)
+            row.pack_start(rm, False, False, 0)
+            box.pack_start(row, False, False, 0)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                    max_content_height=460)
+        scroll.add(box)
+        scroll.show_all()
+        self.marks_popover.add(scroll)
+
+    def toggle_bookmark(self):
+        view = self.view()
+        uri = view.get_uri() if view else ""
+        if uri and not uri.startswith("horizon:"):
+            self.app.store.toggle_bookmark(uri, view.get_title())
+
+    def toggle_favorites(self):
+        on = not self.app.store.settings.get("favorites_bar", True)
+        self.app.store.set("favorites_bar", on)
+        for w in self.app.get_windows():
+            if isinstance(w, Window):
+                w.favorites.set_visible(on and not w.full)
+
+    # ---- find, zoom, print, full screen
+    def start_find(self):
+        self.findbar.set_search_mode(True)
+        self.find_entry.grab_focus()
+
+    def find(self):
+        view = self.view()
+        if not view:
+            return
+        fc = view.get_find_controller()
+        text = self.find_entry.get_text()
+        if not text:
+            fc.search_finish()
+            self.find_count.set_text("")
+            return
+        if not getattr(fc, "_hc_hooked", False):
+            fc.connect("counted-matches", lambda _f, n: self.find_count.set_text(
+                f"{n} match{'es' if n != 1 else ''}"))
+            fc.connect("failed-to-find-text", lambda *_: self.find_count.set_text("Not found"))
+            fc._hc_hooked = True
+        opts = WebKit2.FindOptions.CASE_INSENSITIVE | WebKit2.FindOptions.WRAP_AROUND
+        fc.count_matches(text, opts, 1000)
+        fc.search(text, opts, 1000)
+
+    def end_find(self):
+        self.findbar.set_search_mode(False)
+        if self.view():
+            self.view().get_find_controller().search_finish()
+            self.view().grab_focus()
+
+    def zoom(self, factor):
+        view = self.view()
+        if view:
+            view.set_zoom_level(1.0 if factor == 0 else max(0.3, min(4.0, view.get_zoom_level() * factor)))
+
+    def print_page(self):
+        if self.view():
+            WebKit2.PrintOperation.new(self.view()).run_dialog(self)
+
+    def inspector(self):
+        if self.view():
+            self.view().get_inspector().show()
+
+    def toggle_fullscreen(self):
+        self.window_full = not self.window_full
+        (self.fullscreen if self.window_full else self.unfullscreen)()
+
+    def web_fullscreen(self, on):
+        """A page (usually a video) asked for the whole screen: hide everything but the page."""
+        self.full = on
+        if on:
+            self.fullscreen()
+        elif not self.window_full:
+            self.unfullscreen()
+        self.bar.set_visible(not on)
+        self.favorites.set_visible(not on and self.app.store.settings.get("favorites_bar", True))
+        self.tabs.set_show_tabs(not on and self.tabs.get_n_pages() > 1)
+        return False
+
+    # ---- downloads
+    def track_download(self, download):
+        row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        name = Gtk.Label(label="Starting download…", xalign=0.0)
+        name.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        name.set_width_chars(34)
+        bar = Gtk.ProgressBar()
+        status = hc.label("", "hc-caption")
+        line = Gtk.Box(spacing=6)
+        line.pack_start(status, True, True, 0)
+        show = Gtk.Button(label="Show in Files", relief=Gtk.ReliefStyle.NONE)
+        show.set_no_show_all(True)
+        line.pack_end(show, False, False, 0)
+        row.pack_start(name, False, False, 0)
+        row.pack_start(bar, False, False, 0)
+        row.pack_start(line, False, False, 0)
+        row.show_all()
+        self.dl_list.pack_start(row, False, False, 0)
+        self.dl_list.reorder_child(row, 0)
+        self.dl_button.show()
+
+        def path():
+            dest = download.get_destination()
+            return GLib.filename_from_uri(dest)[0] if dest and dest.startswith("file:") else dest
+
+        def progress(*_):
+            p = path()
+            if p:
+                name.set_text(os.path.basename(p))
+            bar.set_fraction(download.get_estimated_progress())
+            got = download.get_received_data_length()
+            total = download.get_response().get_content_length() if download.get_response() else 0
+            status.set_text(f"{GLib.format_size(got)} of {GLib.format_size(total)}" if total > 0 else GLib.format_size(got))
+
+        def finished(*_):
+            if getattr(download, "_hc_failed", False):
+                return
+            p = path()
+            bar.set_fraction(1.0)
+            status.set_text("Downloaded")
+            show.show()
+            show.connect("clicked", lambda *_: hc.spawn("thunar", os.path.dirname(p) if p else "~/Downloads"))
+            if not self.is_active() and self is self.app.get_windows()[0]:
+                hc.spawn("notify-send", "-a", "Horizon", "-i", "folder-download", "Download finished",
+                         os.path.basename(p or ""))
+
+        def failed(_d, error):
+            download._hc_failed = True
+            cancelled = error.matches(WebKit2.download_error_quark(), WebKit2.DownloadError.CANCELLED_BY_USER)
+            status.set_text("Cancelled" if cancelled else f"Failed: {error.message}")
+
+        download.connect("notify::estimated-progress", progress)
+        download.connect("created-destination", progress)
+        download.connect("finished", finished)
+        download.connect("failed", failed)
+        if self is self.app.get_active_window() and download.get_estimated_progress() < 1.0:
+            GLib.idle_add(lambda: self.dl_popover.popup() and False)
+
+
+if __name__ == "__main__":
+    sys.exit(hc.main(lambda: Browser().run(sys.argv), "halcyon-horizon"))

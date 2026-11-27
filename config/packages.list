@@ -28,6 +28,7 @@ psmisc
 iproute2
 iputils-ping
 wget
+ca-certificates
 pciutils
 usbutils
 rsync
@@ -155,6 +156,23 @@ mousepad
 ristretto
 parole
 gstreamer1.0-plugins-good
+# Horizon (the web browser): WebKit, plus codecs so YouTube and nearly any video plays,
+# with hardware decoding (the "va" plugin in plugins-bad) to save battery.
+gir1.2-webkit2-4.1
+gstreamer1.0-libav
+gstreamer1.0-plugins-bad
+gstreamer1.0-plugins-ugly
+gstreamer1.0-gl
+# Document Viewer (PDFs)
+atril
+# Printing: driverless (AirPrint-style IPP Everywhere) printers over the network and USB
+cups
+cups-filters
+ipp-usb
+system-config-printer
+cups-pk-helper
+# Script Editor: syntax highlighting
+gir1.2-gtksource-4
 # Mail, Calendar, Contacts (they share accounts through evolution-data-server), Photos
 geary
 gnome-calendar

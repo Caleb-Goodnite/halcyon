@@ -1,0 +1,55 @@
+#! /bin/sh
+# Halcyon Recovery in the boot menu. Hold Control-H (or just Control) while the computer
+# starts and Halcyon opens Recovery instead of your desktop: repair the system, reset a
+# password, manage disks, get help on the web.
+#
+# Two ways in, because computers report keys differently at start-up:
+#  - "keystatus --ctrl": Control is held down when the boot menu loads (most computers).
+#  - hotkey "backspace": on many computers Control-H arrives as the Backspace character,
+#    and a menu hotkey works even while the menu is hidden.
+set -e
+
+prefix="/usr"
+exec_prefix="/usr"
+datarootdir="/usr/share"
+. "$pkgdatadir/grub-mkconfig_lib"
+
+linux=$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -n 1)
+[ -n "$linux" ] || exit 0
+version=${linux#/boot/vmlinuz-}
+initrd=/boot/initrd.img-$version
+[ -f "$initrd" ] || initrd=
+
+if [ "x${GRUB_DEVICE_UUID}" = "x" ] || [ "x${GRUB_DISABLE_LINUX_UUID}" = "xtrue" ]; then
+    root_arg="root=${GRUB_DEVICE}"
+else
+    root_arg="root=UUID=${GRUB_DEVICE_UUID}"
+fi
+extra=""
+if [ "x${GRUB_FS}" = "xbtrfs" ]; then
+    subvol="$(make_system_path_relative_to_its_root /)"
+    subvol="${subvol#/}"
+    [ -z "$subvol" ] || extra="rootflags=subvol=${subvol}"
+fi
+
+gettext_printf "Found Halcyon Recovery: %s\n" "$version" >&2
+
+cat <<GRUB
+if keystatus --ctrl ; then
+  set default="halcyon-recovery"
+  set timeout_style=hidden
+  set timeout=0
+fi
+menuentry 'Halcyon Recovery' --hotkey=backspace --id halcyon-recovery {
+	load_video
+	set gfxpayload=keep
+	insmod gzio
+GRUB
+prepare_grub_to_access_device "${GRUB_DEVICE_BOOT}" | sed -e 's/^/\t/'
+cat <<GRUB
+	linux $(make_system_path_relative_to_its_root "$linux") ${root_arg} ro ${extra} ${GRUB_CMDLINE_LINUX} quiet splash loglevel=3 systemd.unit=halcyon-recovery.target
+GRUB
+if [ -n "$initrd" ]; then
+    printf '\tinitrd %s\n' "$(make_system_path_relative_to_its_root "$initrd")"
+fi
+echo "}"

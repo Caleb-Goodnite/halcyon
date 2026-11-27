@@ -1,11 +1,28 @@
 #!/bin/sh
 # One-time per-user setup: keyboard shortcuts and folders.
-marker="$HOME/.config/halcyon/setup-2"
-[ -e "$marker" ] && exit 0
-mkdir -p "$HOME/.config/halcyon"
-xdg-user-dirs-update 2>/dev/null
+# Each step runs once per account; steps added in later releases reach existing accounts too.
+dir="$HOME/.config/halcyon"
+mkdir -p "$dir"
 cmd() { xfconf-query -c xfce4-keyboard-shortcuts -p "/commands/custom/$1" -n -t string -s "$2"; }
 wm()  { xfconf-query -c xfce4-keyboard-shortcuts -p "/xfwm4/custom/$1" -n -t string -s "$2"; }
+
+# Halcyon 1.1: the volume and brightness keys show Halcyon's overlay (halcyon-hud).
+if [ ! -e "$dir/setup-3" ]; then
+    cmd XF86AudioRaiseVolume "halcyon-hud volume up"
+    cmd XF86AudioLowerVolume "halcyon-hud volume down"
+    cmd XF86AudioMute "halcyon-hud volume mute"
+    cmd XF86MonBrightnessUp "halcyon-hud brightness up"
+    cmd XF86MonBrightnessDown "halcyon-hud brightness down"
+    for p in $(xfconf-query -c xfce4-panel -l 2>/dev/null | grep '/enable-keyboard-shortcuts$'); do
+        xfconf-query -c xfce4-panel -p "$p" -s false
+    done
+    xfconf-query -c xfce4-power-manager -p /xfce4-power-manager/handle-brightness-keys -n -t bool -s false
+    touch "$dir/setup-3"
+fi
+
+marker="$dir/setup-2"
+[ -e "$marker" ] && exit 0
+xdg-user-dirs-update 2>/dev/null
 cmd "<Super>space" halcyon-search
 cmd "<Super>a" halcyon-apps
 cmd "<Super>Up" halcyon-overview

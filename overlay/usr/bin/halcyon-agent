@@ -30,6 +30,7 @@ except ImportError:
     psutil = None
 
 POLL_SECONDS = 5
+FULL_SCAN_EVERY = 6  # ticks; catches Bluetooth microphones, which the cheap test can't see
 LOW_BATTERY = 20
 BATTERY_WARNINGS = (10, 5)
 DISK_CHECK_SECONDS = 600
@@ -219,6 +220,7 @@ class Agent:
         self.battery_warned = set()
         self.disk_warned = set()
         self.memory_warned = False
+        self.ticks = 0
         self.crashes = CrashReporter()
         self.tick()
         GLib.timeout_add_seconds(POLL_SECONDS, self.tick)
@@ -256,7 +258,12 @@ class Agent:
             self.memory_warned = False
 
     def check_privacy(self):
-        mic, cam = hc.microphone_users(), hc.camera_users()
+        self.ticks += 1
+        busy = bool(self.last and (self.last[0] or self.last[1]))
+        if not busy and self.ticks % FULL_SCAN_EVERY and not hc.devices_maybe_in_use():
+            return  # nothing can be recording: skip the full scan so the processor can rest
+        nodes = hc._pw_nodes()
+        mic, cam = hc.microphone_users(nodes), hc.camera_users(nodes)
         state = (tuple(mic), tuple(cam))
         if state == self.last:
             return

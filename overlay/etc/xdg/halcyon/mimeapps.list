@@ -1,8 +1,9 @@
 [Default Applications]
-text/html=firefox-esr.desktop
-x-scheme-handler/http=firefox-esr.desktop
-x-scheme-handler/https=firefox-esr.desktop
-application/pdf=firefox-esr.desktop
+text/html=halcyon-horizon.desktop
+application/xhtml+xml=halcyon-horizon.desktop
+x-scheme-handler/http=halcyon-horizon.desktop
+x-scheme-handler/https=halcyon-horizon.desktop
+application/pdf=atril.desktop
 text/plain=org.xfce.mousepad.desktop
 inode/directory=thunar.desktop
 image/png=org.xfce.ristretto.desktop

@@ -14,7 +14,7 @@ import hc  # noqa: E402
 import gi  # noqa: E402
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 ICON = 72
 FADE = 0.16
@@ -41,23 +41,6 @@ def wallpaper_path():
             else "/usr/share/backgrounds/halcyon/half-dome.jpg")
 
 
-def blurred(path, width, height):
-    try:
-        pb = GdkPixbuf.Pixbuf.new_from_file(path)
-    except GLib.Error:
-        return None
-    scale = max(width / pb.get_width(), height / pb.get_height())
-    w, h = max(1, int(pb.get_width() * scale)), max(1, int(pb.get_height() * scale))
-    pb = pb.scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR).new_subpixbuf(
-        (w - width) // 2, (h - height) // 2, width, height)
-    small = pb
-    for div in (4, 12, 36):
-        small = small.scale_simple(max(1, width // div), max(1, height // div), GdkPixbuf.InterpType.BILINEAR)
-    for div in (12, 4, 1):
-        small = small.scale_simple(max(1, width // div), max(1, height // div), GdkPixbuf.InterpType.BILINEAR)
-    return small
-
-
 class Launcher(Gtk.Window):
     def __init__(self, app):
         super().__init__(application=app, title="Apps")
@@ -73,7 +56,7 @@ class Launcher(Gtk.Window):
         self.move(geo.x, geo.y)
         self.set_default_size(geo.width, geo.height)
         self.get_style_context().add_class("hc-launcher")
-        self.bg = blurred(wallpaper_path(), geo.width, geo.height)
+        self.bg = hc.blurred_pixbuf(wallpaper_path(), geo.width, geo.height)
         self.set_app_paintable(True)
         self.connect("draw", self.paint)
         self.connect("key-press-event", self.on_key)

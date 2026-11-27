@@ -1,0 +1,24 @@
+[Unit]
+Description=Halcyon Recovery screen
+After=systemd-user-sessions.service plymouth-quit-wait.service getty-pre.target NetworkManager.service
+Conflicts=getty@tty1.service display-manager.service
+# If the screen can't start at all, fall back to the text rescue shell.
+OnFailure=rescue.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/plymouth quit
+ExecStart=/usr/bin/xinit /usr/bin/dbus-run-session /usr/lib/halcyon/recovery-session -- /usr/bin/Xorg :0 vt1 -nolisten tcp -keeptty -novtswitch
+Environment=HOME=/root XDG_RUNTIME_DIR=/run/halcyon-recovery
+RuntimeDirectory=halcyon-recovery
+RuntimeDirectoryMode=0700
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+Restart=on-failure
+RestartSec=2
+StartLimitBurst=3

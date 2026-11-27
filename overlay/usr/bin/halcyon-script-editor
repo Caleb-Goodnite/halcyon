@@ -1,0 +1,416 @@
+#!/usr/bin/python3
+"""Script Editor: write small programs that automate your computer, and run them with one click.
+
+Python scripts get Halcyon's scripting library (from halcyon import *: notifications, alerts,
+volume, brightness, Dark Mode, Wi-Fi, opening apps, typing keys, ...); shell scripts can run any
+command. The result appears below the script as it runs. File > Save as App… turns a script into
+an app of its own that shows up in Apps and can be kept in the dock.
+"""
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkSource", "4")
+from gi.repository import Gio, GLib, Gtk, GtkSource, Pango  # noqa: E402
+
+LIBRARY = "/usr/lib/halcyon/scripting"
+SCRIPTS = os.path.join(GLib.get_user_data_dir(), "halcyon", "scripts")
+LANGS = {"python": ("Python", "python3", ".py"), "shell": ("Shell", "sh", ".sh")}
+STARTER = {
+    "python": '''from halcyon import *
+
+# A first script: say hello, then ask before changing anything.
+name = ask("What's your name?", default="friend")
+if name:
+    notify(f"Hello, {name}!", "This notification came from Script Editor.")
+    if alert("Switch Dark Mode?", "You can switch it back the same way.", buttons=("No", "Switch")) == "Switch":
+        dark_mode(not dark_mode())
+print("Volume is at", volume(), "percent")
+''',
+    "shell": '''#!/bin/bash
+# Shell scripts can run any command. This one shows how full your disk is.
+df -h / | tail -1 | awk '{print "Your disk is " $5 " full (" $4 " free)."}'
+notify-send "Disk space" "$(df -h --output=avail / | tail -1) free"
+''',
+}
+
+
+class Editor(Gtk.ApplicationWindow):
+    def __init__(self, app, path=None):
+        super().__init__(application=app, title="Untitled")
+        self.app = app
+        self.path = None
+        self.proc = None
+        self.set_icon_name("halcyon-script-editor")
+        self.set_default_size(820, 640)
+        bar = self.bar = hc.titlebar(self, "Untitled")
+        self.run_button = Gtk.Button.new_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.MENU)
+        self.run_button.set_tooltip_text("Run the script (Ctrl+R)")
+        self.run_button.set_action_name("win.run")
+        self.stop_button = Gtk.Button.new_from_icon_name("media-playback-stop-symbolic", Gtk.IconSize.MENU)
+        self.stop_button.set_tooltip_text("Stop the script (Ctrl+.)")
+        self.stop_button.set_action_name("win.stop")
+        box = hc.add_class(Gtk.Box(), "linked")
+        box.pack_start(self.run_button, False, False, 0)
+        box.pack_start(self.stop_button, False, False, 0)
+        bar.pack_start(box)
+        self.lang = Gtk.ComboBoxText()
+        for key, (name, _l, _e) in LANGS.items():
+            self.lang.append(key, name)
+        self.lang.set_active_id("python")
+        self.lang.set_tooltip_text("The language this script is written in")
+        self.lang.connect("changed", lambda *_: self.set_language())
+        bar.pack_end(self.lang)
+
+        self.buffer = GtkSource.Buffer()
+        self.view = GtkSource.View(buffer=self.buffer, monospace=True, show_line_numbers=True, auto_indent=True,
+                                   indent_on_tab=True, tab_width=4, insert_spaces_instead_of_tabs=True,
+                                   highlight_current_line=True, smart_backspace=True)
+        self.view.set_left_margin(6)
+        self.buffer.connect("modified-changed", lambda *_: self.update_title())
+        top = Gtk.ScrolledWindow()
+        top.add(self.view)
+        self.output = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=8,
+                                   right_margin=8, top_margin=6)
+        self.output.get_buffer().create_tag("err", foreground="#d0342c")
+        self.output.get_buffer().create_tag("note", foreground="#8a8a8e", style=Pango.Style.ITALIC)
+        bottom_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        strip = Gtk.Box(spacing=6, margin_start=8, margin_end=4, margin_top=2, margin_bottom=2)
+        strip.pack_start(hc.label("Result", "hc-heading"), False, False, 0)
+        self.status = hc.label("", "hc-caption")
+        strip.pack_start(self.status, True, True, 0)
+        clear = Gtk.Button.new_from_icon_name("edit-clear-all-symbolic", Gtk.IconSize.MENU)
+        clear.set_relief(Gtk.ReliefStyle.NONE)
+        clear.set_tooltip_text("Clear the result")
+        clear.connect("clicked", lambda *_: self.output.get_buffer().set_text(""))
+        strip.pack_end(clear, False, False, 0)
+        bottom_box.pack_start(strip, False, False, 0)
+        out_scroll = Gtk.ScrolledWindow()
+        out_scroll.add(self.output)
+        bottom_box.pack_start(out_scroll, True, True, 0)
+        paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        paned.pack1(top, True, False)
+        paned.pack2(bottom_box, False, False)
+        paned.set_position(420)
+        self.add(paned)
+
+        for name, cb in (("run", self.run), ("stop", self.stop), ("save", self.save), ("save-as", self.save_as),
+                         ("save-app", self.save_app), ("close", self.close)):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, f=cb: f())
+            self.add_action(a)
+        self.lookup_action("stop").set_enabled(False)
+        self.connect("delete-event", self.on_delete)
+        self.apply_scheme()
+        Gtk.Settings.get_default().connect("notify::gtk-theme-name", lambda *_: self.apply_scheme())
+        if path:
+            self.load(path)
+        else:
+            self.buffer.begin_not_undoable_action()
+            self.buffer.set_text(STARTER["python"])
+            self.buffer.end_not_undoable_action()
+            self.buffer.set_modified(False)
+            self.set_language()
+        self.show_all()
+        self.view.grab_focus()
+
+    # ---- look
+    def apply_scheme(self):
+        dark = hc.appearance() == "dark"
+        mgr = GtkSource.StyleSchemeManager.get_default()
+        scheme = mgr.get_scheme("oblivion" if dark else "classic") or mgr.get_scheme("classic")
+        if scheme:
+            self.buffer.set_style_scheme(scheme)
+
+    def set_language(self):
+        key = self.lang.get_active_id() or "python"
+        self.buffer.set_language(GtkSource.LanguageManager.get_default().get_language(LANGS[key][1]))
+        text = self.buffer.get_text(self.buffer.get_start_iter(), self.buffer.get_end_iter(), False)
+        if not self.buffer.get_modified() and not self.path and text in STARTER.values():
+            self.buffer.begin_not_undoable_action()
+            self.buffer.set_text(STARTER[key])
+            self.buffer.end_not_undoable_action()
+            self.buffer.set_modified(False)
+
+    def update_title(self):
+        name = os.path.basename(self.path) if self.path else "Untitled"
+        self.bar.set_title(("• " if self.buffer.get_modified() else "") + name)
+        self.set_title(name)
+
+    # ---- files
+    def text(self):
+        return self.buffer.get_text(self.buffer.get_start_iter(), self.buffer.get_end_iter(), False)
+
+    def load(self, path):
+        try:
+            with open(path) as f:
+                content = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            hc.alert(f"“{os.path.basename(path)}” couldn't be opened.", str(e), icon="dialog-warning", parent=self)
+            return
+        self.path = path
+        is_shell = path.endswith((".sh", ".bash")) or content.startswith("#!/bin/") and "python" not in content.split("\n")[0]
+        self.lang.set_active_id("shell" if is_shell else "python")
+        self.buffer.begin_not_undoable_action()
+        self.buffer.set_text(content)
+        self.buffer.end_not_undoable_action()
+        self.buffer.set_modified(False)
+        self.buffer.place_cursor(self.buffer.get_start_iter())
+        self.set_language()
+        self.update_title()
+        Gtk.RecentManager.get_default().add_item(GLib.filename_to_uri(path, None))
+
+    def write(self, path):
+        with open(path, "w") as f:
+            f.write(self.text())
+        if self.lang.get_active_id() == "shell" or self.text().startswith("#!"):
+            os.chmod(path, 0o755)
+        self.path = path
+        self.buffer.set_modified(False)
+        self.update_title()
+
+    def save(self):
+        if self.path:
+            self.write(self.path)
+            return True
+        return self.save_as()
+
+    def save_as(self):
+        dlg = Gtk.FileChooserNative.new("Save Script", self, Gtk.FileChooserAction.SAVE, "Save", "Cancel")
+        dlg.set_do_overwrite_confirmation(True)
+        os.makedirs(SCRIPTS, exist_ok=True)
+        dlg.set_current_folder(os.path.dirname(self.path) if self.path else SCRIPTS)
+        ext = LANGS[self.lang.get_active_id() or "python"][2]
+        dlg.set_current_name(os.path.basename(self.path) if self.path else "My Script" + ext)
+        if dlg.run() != Gtk.ResponseType.ACCEPT:
+            return False
+        self.write(dlg.get_filename())
+        return True
+
+    def save_app(self):
+        """Turn this script into an app (in Apps, and keepable in the dock)."""
+        entry = Gtk.Entry(text=os.path.splitext(os.path.basename(self.path))[0] if self.path else "My Script",
+                          activates_default=True)
+        name = hc.alert("Save this script as an app.", "It appears in Apps with this name. Opening it runs "
+                        "the script.", buttons=("Cancel", "Save"), default="Save",
+                        icon="halcyon-script-editor", parent=self, extra=entry)
+        if name != "Save" or not entry.get_text().strip():
+            return
+        title = entry.get_text().strip()
+        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-") or "script"
+        os.makedirs(SCRIPTS, exist_ok=True)
+        key = self.lang.get_active_id() or "python"
+        script = os.path.join(SCRIPTS, slug + LANGS[key][2])
+        with open(script, "w") as f:
+            f.write(self.text())
+        os.chmod(script, 0o755)
+        runner = (f"env PYTHONPATH={LIBRARY} python3 \"{script}\"" if key == "python" else f"bash \"{script}\"")
+        apps = os.path.join(GLib.get_user_data_dir(), "applications")
+        os.makedirs(apps, exist_ok=True)
+        with open(os.path.join(apps, f"halcyon-script-{slug}.desktop"), "w") as f:
+            f.write(f"[Desktop Entry]\nType=Application\nName={title}\nComment=A script made in Script Editor\n"
+                    f"Exec=sh -c '{runner}'\nIcon=halcyon-script-editor\nCategories=Utility;\nTerminal=false\n")
+        hc.alert(f"“{title}” is now an app.", "Find it in Apps. To change what it does, open the script "
+                 f"again, edit it, and save it as an app with the same name.\n\nScript: {script}",
+                 icon="halcyon-script-editor", parent=self)
+
+    def on_delete(self, *_):
+        if not self.buffer.get_modified():
+            self.stop()
+            return False
+        answer = hc.alert("Do you want to save the changes you made to this script?",
+                          "Your changes will be lost if you don't save them.",
+                          buttons=("Don't Save", "Cancel", "Save"), default="Save",
+                          icon="halcyon-script-editor", parent=self)
+        if answer == "Save":
+            return not self.save()
+        if answer == "Don't Save":
+            self.stop()
+            return False
+        return True
+
+    # ---- running
+    def say(self, text, tag=None):
+        buf = self.output.get_buffer()
+        end = buf.get_end_iter()
+        if tag:
+            buf.insert_with_tags_by_name(end, text, tag)
+        else:
+            buf.insert(end, text)
+        self.output.scroll_to_mark(buf.get_insert(), 0, False, 0, 0)
+        buf.place_cursor(buf.get_end_iter())
+        return False
+
+    def run(self):
+        if self.proc:
+            return
+        key = self.lang.get_active_id() or "python"
+        fd, tmp = tempfile.mkstemp(suffix=LANGS[key][2], prefix="script-")
+        with os.fdopen(fd, "w") as f:
+            f.write(self.text())
+        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        env["PYTHONPATH"] = LIBRARY + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        cmd = ["python3", "-u", tmp] if key == "python" else ["bash", tmp]
+        cwd = os.path.dirname(self.path) if self.path else os.path.expanduser("~")
+        self.output.get_buffer().set_text("")
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                                         cwd=cwd, start_new_session=True)
+        except OSError as e:
+            self.say(str(e) + "\n", "err")
+            os.unlink(tmp)
+            return
+        self.status.set_text("Running…")
+        self.lookup_action("run").set_enabled(False)
+        self.lookup_action("stop").set_enabled(True)
+        proc = self.proc
+
+        def pump(stream, tag):
+            for line in stream:
+                GLib.idle_add(self.say, line.replace(tmp, "script"), tag)
+
+        threads = [threading.Thread(target=pump, args=(proc.stdout, None), daemon=True),
+                   threading.Thread(target=pump, args=(proc.stderr, "err"), daemon=True)]
+        for t in threads:
+            t.start()
+
+        def wait():
+            code = proc.wait()
+            for t in threads:
+                t.join(2)
+            os.unlink(tmp)
+            GLib.idle_add(self.finished, code)
+        threading.Thread(target=wait, daemon=True).start()
+
+    def finished(self, code):
+        self.proc = None
+        self.lookup_action("run").set_enabled(True)
+        self.lookup_action("stop").set_enabled(False)
+        if code == 0:
+            self.status.set_text("Finished")
+        elif code < 0:
+            self.status.set_text("Stopped")
+            self.say("\nStopped.\n", "note")
+        else:
+            self.status.set_text(f"Ended with an error (code {code})")
+        return False
+
+    def stop(self):
+        if self.proc:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.ScriptEditor", flags=Gio.ApplicationFlags.HANDLES_OPEN)
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        for name, cb in (("new", lambda: Editor(self).present()), ("open", self.open_dialog),
+                         ("library", self.library), ("about", self.about), ("quit", self.quit_all)):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, f=cb: f())
+            self.add_action(a)
+        for action, keys in {"app.new": ["<Control>n"], "app.open": ["<Control>o"], "app.quit": ["<Control>q"],
+                             "win.run": ["<Control>r", "F5"], "win.stop": ["<Control>period"],
+                             "win.save": ["<Control>s"], "win.save-as": ["<Control><Shift>s"],
+                             "win.close": ["<Control>w"]}.items():
+            self.set_accels_for_action(action, keys)
+        menu = Gio.Menu()
+        menu.append("About Script Editor", "app.about")
+        q = Gio.Menu()
+        q.append("Quit Script Editor", "app.quit")
+        menu.append_section(None, q)
+        self.set_app_menu(menu)
+        bar = Gio.Menu()
+        f = Gio.Menu()
+        for label, act in (("New", "app.new"), ("Open…", "app.open")):
+            f.append(label, act)
+        s = Gio.Menu()
+        for label, act in (("Save", "win.save"), ("Save As…", "win.save-as"), ("Save as App…", "win.save-app")):
+            s.append(label, act)
+        f.append_section(None, s)
+        c = Gio.Menu()
+        c.append("Close", "win.close")
+        f.append_section(None, c)
+        bar.append_submenu("File", f)
+        sc = Gio.Menu()
+        sc.append("Run", "win.run")
+        sc.append("Stop", "win.stop")
+        bar.append_submenu("Script", sc)
+        h = Gio.Menu()
+        h.append("Scripting Library", "app.library")
+        bar.append_submenu("Help", h)
+        self.set_menubar(bar)
+
+    def do_activate(self):
+        Editor(self).present()
+
+    def do_open(self, files, _n, _hint):
+        for f in files:
+            Editor(self, f.get_path()).present()
+
+    def open_dialog(self):
+        dlg = Gtk.FileChooserNative.new("Open Script", self.get_active_window(), Gtk.FileChooserAction.OPEN, "Open", "Cancel")
+        if os.path.isdir(SCRIPTS):
+            dlg.set_current_folder(SCRIPTS)
+        filt = Gtk.FileFilter()
+        filt.set_name("Scripts")
+        for pat in ("*.py", "*.sh", "*.bash"):
+            filt.add_pattern(pat)
+        dlg.add_filter(filt)
+        if dlg.run() == Gtk.ResponseType.ACCEPT:
+            Editor(self, dlg.get_filename()).present()
+
+    def quit_all(self):
+        for w in list(self.get_windows()):
+            if isinstance(w, Editor) and w.on_delete():
+                return
+            w.destroy()
+
+    def library(self):
+        """Every function in the halcyon library, with what it does."""
+        sys.path.insert(0, LIBRARY)
+        import inspect
+        import halcyon
+        win = Gtk.Window(title="Scripting Library", transient_for=self.get_active_window())
+        hc.titlebar(win, "Scripting Library")
+        win.set_default_size(620, 560)
+        view = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD, left_margin=16, right_margin=16,
+                            top_margin=12, bottom_margin=12)
+        buf = view.get_buffer()
+        buf.create_tag("code", family="monospace", weight=Pango.Weight.BOLD)
+        buf.create_tag("dim", foreground="#6e6e73")
+        buf.insert_with_tags_by_name(buf.get_end_iter(), "from halcyon import *\n\n", "code")
+        buf.insert(buf.get_end_iter(), "Python scripts in Script Editor can use these:\n\n")
+        for name in halcyon.__all__:
+            fn = getattr(halcyon, name)
+            buf.insert_with_tags_by_name(buf.get_end_iter(), f"{name}{inspect.signature(fn)}\n", "code")
+            buf.insert_with_tags_by_name(buf.get_end_iter(), f"    {inspect.getdoc(fn) or ''}\n\n", "dim")
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(view)
+        win.add(scroll)
+        win.show_all()
+
+    def about(self):
+        dlg = Gtk.AboutDialog(transient_for=self.get_active_window(), modal=True, program_name="Script Editor",
+                              logo_icon_name="halcyon-script-editor",
+                              comments="Automate your computer with Python or shell scripts.")
+        dlg.run()
+        dlg.destroy()
+
+
+if __name__ == "__main__":
+    sys.exit(hc.main(lambda: App().run(sys.argv), "halcyon-script-editor"))

@@ -310,6 +310,58 @@ DMS_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs
     <path d="M0 0 L-13.5 18.6 A23 23 0 0 1 0 -23 Z" fill="#45c486"/>
     <circle r="8" fill="#fff"/></g></svg>"""
 
+HORIZON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1846c9"/><stop offset="0.45" stop-color="#4b8bf4"/><stop offset="0.62" stop-color="#ffc681"/></linearGradient>
+  <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1d43a6"/><stop offset="1" stop-color="#0d2363"/></linearGradient>
+  <radialGradient id="sun" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#fffdf0"/><stop offset="0.7" stop-color="#ffe08a"/><stop offset="1" stop-color="#ffc34d"/></radialGradient>
+  <clipPath id="c"><circle cx="64" cy="64" r="49"/></clipPath></defs>
+  <circle cx="64" cy="64" r="56" fill="#f5f6f8" filter="url(#sh)"/>
+  <circle cx="64" cy="64" r="55.5" fill="none" stroke="#000" stroke-opacity="0.12"/>
+  <g clip-path="url(#c)">
+    <rect width="128" height="128" fill="url(#sky)"/>
+    <circle cx="64" cy="77" r="17" fill="url(#sun)"/>
+    <path d="M10 78 C22 66 36 65 50 78 Z" fill="#2d56b8"/><path d="M76 78 C90 63 104 63 120 78 Z" fill="#284fae"/>
+    <rect y="77" width="128" height="51" fill="url(#sea)"/>
+    <g fill="#ffd877"><rect x="49" y="82" width="30" height="2.6" rx="1.3" opacity="0.9"/>
+      <rect x="54" y="88" width="20" height="2.6" rx="1.3" opacity="0.7"/><rect x="59" y="94" width="10" height="2.6" rx="1.3" opacity="0.5"/></g></g>
+  <circle cx="64" cy="64" r="49" fill="none" stroke="#000" stroke-opacity="0.18"/></svg>"""
+
+SYSINFO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <linearGradient id="chip" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4b525c"/><stop offset="1" stop-color="#23272d"/></linearGradient>
+  <linearGradient id="die" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#d9dde3"/><stop offset="1" stop-color="#9aa2ad"/></linearGradient>
+  <linearGradient id="i" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4fa3ff"/><stop offset="1" stop-color="#1f6fe0"/></linearGradient></defs>
+  <g fill="#b9c0c9">""" + "".join(f'<rect x="{30 + k * 12}" y="14" width="5" height="12" rx="1.5"/><rect x="{30 + k * 12}" y="102" width="5" height="12" rx="1.5"/>'
+                               f'<rect x="14" y="{30 + k * 12}" width="12" height="5" rx="1.5"/><rect x="102" y="{30 + k * 12}" width="12" height="5" rx="1.5"/>'
+                               for k in range(6)) + """</g>
+  <rect x="22" y="22" width="84" height="84" rx="12" fill="url(#chip)" filter="url(#sh)"/>
+  <rect x="38" y="38" width="52" height="52" rx="6" fill="url(#die)"/>
+  <rect x="38.5" y="38.5" width="51" height="51" rx="5.5" fill="none" stroke="#000" stroke-opacity="0.2"/>
+  <g transform="translate(88 88)" filter="url(#sh)"><circle r="22" fill="url(#i)"/>
+    <circle r="21.2" fill="none" stroke="#fff" stroke-opacity="0.9" stroke-width="1.6"/>
+    <circle cy="-10" r="3.6" fill="#fff"/><rect x="-3.2" y="-3" width="6.4" height="17" rx="2" fill="#fff"/></g></svg>"""
+
+SCRIPT_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <linearGradient id="pg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e4e7ec"/></linearGradient>
+  <linearGradient id="pl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5fd17a"/><stop offset="1" stop-color="#2f9e48"/></linearGradient></defs>
+  <rect x="22" y="12" width="78" height="100" rx="8" fill="url(#pg)" filter="url(#sh)"/>
+  <rect x="22.5" y="12.5" width="77" height="99" rx="7.5" fill="none" stroke="#000" stroke-opacity="0.15"/>
+  <g stroke-linecap="round" stroke-width="5" fill="none">
+    <path d="M34 30 h18" stroke="#c74bd6"/><path d="M57 30 h26" stroke="#3e8ef7"/>
+    <path d="M42 44 h30" stroke="#8a929e"/><path d="M42 58 h14" stroke="#e0453c"/><path d="M61 58 h20" stroke="#8a929e"/>
+    <path d="M42 72 h24" stroke="#f09a37"/><path d="M34 86 h12" stroke="#c74bd6"/></g>
+  <g transform="translate(92 92)" filter="url(#sh)"><circle r="21" fill="url(#pl)"/>
+    <path d="M-6 -10 L11 0 L-6 10 Z" fill="#fff"/></g></svg>"""
+
+AUDIO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <linearGradient id="bx" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f0f2f5"/><stop offset="1" stop-color="#b8bec7"/></linearGradient>
+  <linearGradient id="wv" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ff7a59"/><stop offset="0.5" stop-color="#f5c542"/><stop offset="1" stop-color="#4fc3f7"/></linearGradient></defs>
+  <rect x="12" y="22" width="104" height="84" rx="12" fill="url(#bx)" filter="url(#sh)"/>
+  <rect x="12.5" y="22.5" width="103" height="83" rx="11.5" fill="none" stroke="#000" stroke-opacity="0.18"/>
+  <rect x="22" y="32" width="84" height="34" rx="6" fill="#20242a"/>
+  <path d="M28 49 C34 49 34 37 40 37 S46 61 52 61 S58 41 64 41 S70 57 76 57 S82 45 88 45 S94 52 100 49" stroke="url(#wv)" stroke-width="3.4" fill="none" stroke-linecap="round"/>
+  <g>""" + "".join(f'<rect x="{22 + k * 12}" y="72" width="11" height="26" rx="2" fill="#fff" stroke="#000" stroke-opacity="0.25"/>' for k in range(7)) + """</g>
+  <g fill="#2a2e35">""" + "".join(f'<rect x="{30 + k * 12}" y="72" width="6" height="15" rx="1.5"/>' for k in (0, 1, 3, 4, 5)) + """</g></svg>"""
+
 NOTE_SYMBOLIC = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g fill="INK">
   <path d="M5.5 3.6 L13 2 V4 L5.5 5.6 Z"/><rect x="5.5" y="4" width="1.3" height="7"/><rect x="11.7" y="2.6" width="1.3" height="7"/>
   <ellipse cx="4.6" cy="11.4" rx="2.1" ry="1.6"/><ellipse cx="10.8" cy="10" rx="2.1" ry="1.6"/></g></svg>"""
@@ -324,6 +376,10 @@ APP_ICONS = {
     "halcyon-settings": SETTINGS_SVG,
     "halcyon-apps": APPS_SVG,
     "halcyon-dms": DMS_SVG,
+    "halcyon-horizon": HORIZON_SVG,
+    "halcyon-sysinfo": SYSINFO_SVG,
+    "halcyon-script-editor": SCRIPT_SVG,
+    "halcyon-audio": AUDIO_SVG,
 }
 
 def render_svg(svg_text, size, out):

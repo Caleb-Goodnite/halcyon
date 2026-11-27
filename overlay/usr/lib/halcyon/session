@@ -2,6 +2,13 @@
 # Runs at every login (autostart).
 /usr/lib/halcyon/first-login
 halcyon-appearance apply
+# The global menu's registrar. While it runs, apps hand their menus to the menu bar instead of
+# drawing them in the window. Debian's D-Bus file starts it in a mode that quits when idle,
+# which puts every app's menu back in its window; --reference keeps it for the whole session.
+/usr/libexec/vala-panel/appmenu-registrar --reference >/dev/null 2>&1 &
+# The global menu plugin switches its own "expand" on as it starts, which pushes the app's
+# menus toward the middle of the menu bar. Switch it back off each time the panel starts.
+/usr/lib/halcyon/menubar-left >/dev/null 2>&1 &
 halcyon-compositor &
 # The Dock and the agent come back by themselves if they crash (a few times at most, so a
 # broken install can't spin forever). A normal exit (status 0) stays exited.

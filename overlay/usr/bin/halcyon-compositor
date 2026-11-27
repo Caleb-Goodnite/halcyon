@@ -59,6 +59,15 @@ sed -e 's/^corner-radius = [0-9]*;/corner-radius = 0;/' -e 's/ corner-radius = [
     -e 's/^blur-method = .*/blur-method = "none";/' -e 's/blur-background = true/blur-background = false/g' \
     "$conf" > "$xr_conf"
 
+# The black-screen test only means something once the desktop has drawn. On a slow computer
+# the wallpaper can take a minute to appear, and a screen that is black before picom starts
+# says nothing about picom, so wait for it (and skip the test if it never shows).
+judge=0
+for _ in $(seq 90); do
+    screen_is_black || { judge=1; break; }
+    sleep 1
+done
+
 backends=xrender
 ls /dev/dri/renderD* >/dev/null 2>&1 && backends="glx xrender"
 crashes=0
@@ -74,7 +83,7 @@ for b in $backends; do
         picom --config "$c" --backend "$b" >"$log" 2>&1 9>&- &
         pid=$!
         sleep 3
-        if kill -0 "$pid" 2>/dev/null && screen_is_black; then
+        if [ "$judge" = 1 ] && kill -0 "$pid" 2>/dev/null && screen_is_black; then
             echo "halcyon-compositor: $b backend shows a black screen here, not using it" >>"$log"
             kill "$pid"; wait "$pid"
             break

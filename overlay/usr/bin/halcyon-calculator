@@ -233,7 +233,7 @@ class App(Gtk.Application):
 
     def about(self):
         dlg = Gtk.AboutDialog(transient_for=self.window, modal=True, program_name="Calculator",
-                              logo_icon_name="accessories-calculator", license_type=Gtk.License.GPL_3_0)
+                              logo_icon_name="accessories-calculator")
         dlg.run()
         dlg.destroy()
 

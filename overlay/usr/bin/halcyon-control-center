@@ -22,6 +22,7 @@ class Toggle(Gtk.Box):
                          spacing=6 if square else 10)
         self.button = hc.add_class(Gtk.Button(), "hc-round")
         self.button.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU))
+        self.button.set_size_request(26, 26)  # a circle, never an oval
         self.button.set_valign(Gtk.Align.CENTER)
         self.button.set_halign(Gtk.Align.CENTER if square else Gtk.Align.START)
         self.button.connect("clicked", lambda *_: on_click())

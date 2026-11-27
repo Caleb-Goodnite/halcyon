@@ -1,0 +1,22 @@
+#!/bin/sh
+# Keeps the app's menus next to the logo in the menu bar.
+#
+# The global menu plugin reads its options from a nested path and sets "expand" to true there
+# when it starts. The panel then gives it half the free space and draws the menus near the
+# middle. Changing the value back to false while it runs puts them on the left, so watch for
+# the plugin writing it (at login and whenever the panel restarts) and undo it.
+P=/plugins/plugin-2/plugins/plugin-2/expand
+fix() {
+    [ "$(xfconf-query -c xfce4-panel -p "$P" 2>/dev/null)" = true ] || return 0
+    xfconf-query -c xfce4-panel -p "$P" -s false
+}
+sleep 2
+fix
+n=0
+xfconf-query -c xfce4-panel -m 2>/dev/null | while read -r _ path; do
+    [ "$path" = "$P" ] || continue
+    n=$((n + 1))
+    [ "$n" -gt 50 ] && exit 0   # never fight the plugin forever
+    sleep 1
+    fix
+done

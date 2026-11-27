@@ -1,0 +1,315 @@
+#!/usr/bin/python3
+"""Audio Devices: every sound input and output and every MIDI device connected to this computer.
+
+Pick a device to see its format (sample rate, channels, bit depth), set its volume, or make it the
+one the computer uses for sound. The sample rate menu sets the rate everything runs at; Automatic
+lets each app's sound decide. The MIDI tab lists keyboards and other MIDI gear.
+"""
+import json
+import re
+import sys
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gio, GLib, Gtk, Pango  # noqa: E402
+
+RATES = [(0, "Automatic"), (44100, "44,100 Hz"), (48000, "48,000 Hz"), (88200, "88,200 Hz"),
+         (96000, "96,000 Hz"), (176400, "176,400 Hz"), (192000, "192,000 Hz")]
+FORMATS = {"S16LE": "16-bit integer", "S24LE": "24-bit integer", "S24_32LE": "24-bit integer",
+           "S32LE": "32-bit integer", "F32LE": "32-bit float", "F32P": "32-bit float", "S16": "16-bit integer"}
+
+
+def dump():
+    try:
+        return json.loads(hc.run("pw-dump", timeout=4) or "[]")
+    except ValueError:
+        return []
+
+
+def metadata(objs, name):
+    for o in objs:
+        if o.get("type") == "PipeWire:Interface:Metadata" and o.get("props", {}).get("metadata.name") == name:
+            return {m.get("key"): m.get("value") for m in o.get("metadata", [])}
+    return {}
+
+
+def devices(objs):
+    out = []
+    for o in objs:
+        if o.get("type") != "PipeWire:Interface:Node":
+            continue
+        props = o.get("info", {}).get("props", {})
+        cls = props.get("media.class", "")
+        if cls not in ("Audio/Sink", "Audio/Source", "Audio/Duplex"):
+            continue
+        params = o.get("info", {}).get("params", {}) or {}
+        fmt = (params.get("Format") or [{}])[0] if isinstance(params.get("Format"), list) else {}
+        out.append({"id": o["id"], "name": props.get("node.name", ""), "title": props.get("node.description") or
+                    props.get("node.nick") or props.get("node.name", "Audio device"),
+                    "output": cls != "Audio/Source", "props": props, "format": fmt,
+                    "state": o.get("info", {}).get("state", "")})
+    return sorted(out, key=lambda d: (not d["output"], d["title"].lower()))
+
+
+def midi_devices():
+    """MIDI clients from the ALSA sequencer: [(client, name, [port names])]."""
+    out, cur = [], None
+    for line in hc.run("aconnect", "-l").splitlines() + hc.run("aconnect", "-o").splitlines():
+        m = re.match(r"client (\d+): '([^']*)' \[type=(\w+)", line)
+        if m:
+            cid, name = int(m.group(1)), m.group(2)
+            if cid in (0, 14) or name in ("System", "Midi Through") or any(c[0] == cid for c in out):
+                cur = None
+                continue
+            cur = (cid, name, m.group(3), [])
+            out.append(cur)
+            continue
+        p = re.match(r"\s+(\d+) '([^']*)'", line)
+        if p and cur is not None and p.group(2).strip() not in cur[3]:
+            cur[3].append(p.group(2).strip())
+    return out
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Audio Devices")
+        self.set_icon_name("halcyon-audio")
+        self.set_default_size(820, 520)
+        bar = hc.titlebar(self)
+        switcher = Gtk.StackSwitcher()
+        self.pages = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        switcher.set_stack(self.pages)
+        bar.set_custom_title(switcher)
+        refresh = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.MENU)
+        refresh.set_tooltip_text("Look for devices again")
+        refresh.connect("clicked", lambda *_: self.reload())
+        bar.pack_end(refresh)
+        self.busy = False
+
+        # ---- audio page
+        paned = Gtk.Paned()
+        self.list = Gtk.ListBox()
+        self.list.connect("row-selected", lambda _l, row: row and self.show_device(row.device))
+        side = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        side.set_size_request(280, -1)
+        side.add(self.list)
+        paned.pack1(side, False, False)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=20)
+        head = Gtk.Box(spacing=12)
+        self.icon = Gtk.Image()
+        self.icon.set_pixel_size(48)
+        head.pack_start(self.icon, False, False, 0)
+        hb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        self.title = hc.label("", "hc-heading")
+        self.title.set_ellipsize(Pango.EllipsizeMode.END)
+        self.subtitle = hc.label("", "hc-caption")
+        hb.pack_start(self.title, False, False, 0)
+        hb.pack_start(self.subtitle, False, False, 0)
+        head.pack_start(hb, True, True, 0)
+        self.default_button = Gtk.Button()
+        self.default_button.connect("clicked", lambda *_: self.make_default())
+        head.pack_end(self.default_button, False, False, 0)
+        right.pack_start(head, False, False, 0)
+        self.grid = Gtk.Grid(column_spacing=12, row_spacing=8)
+        right.pack_start(self.grid, False, False, 0)
+        vol = Gtk.Box(spacing=8)
+        vol.pack_start(hc.label("Volume:", "hc-caption"), False, False, 0)
+        self.volume = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.volume.set_draw_value(True)
+        self.volume.set_value_pos(Gtk.PositionType.RIGHT)
+        self.volume.connect("value-changed", self.volume_changed)
+        vol.pack_start(self.volume, True, True, 0)
+        self.mute = Gtk.CheckButton(label="Mute")
+        self.mute.connect("toggled", self.mute_toggled)
+        vol.pack_start(self.mute, False, False, 0)
+        right.pack_start(vol, False, False, 0)
+        test = Gtk.Button(label="Play Test Sound")
+        test.set_halign(Gtk.Align.START)
+        test.connect("clicked", lambda *_: hc.play_sound("bell", "Test sound"))
+        self.test_button = test
+        right.pack_start(test, False, False, 0)
+        right.pack_start(Gtk.Separator(), False, False, 6)
+        rate = Gtk.Box(spacing=8)
+        rate.pack_start(hc.label("Sample rate for all sound:", ""), False, False, 0)
+        self.rate = Gtk.ComboBoxText()
+        for value, text in RATES:
+            self.rate.append(str(value), text)
+        self.rate.connect("changed", self.rate_changed)
+        rate.pack_start(self.rate, False, False, 0)
+        right.pack_start(rate, False, False, 0)
+        right.pack_start(hc.label("Automatic follows what's playing. Pick a fixed rate to match a studio "
+                                  "interface or recording project.", "hc-caption", wrap=True), False, False, 0)
+        paned.pack2(right, True, False)
+        self.pages.add_titled(paned, "audio", "Audio Devices")
+
+        # ---- MIDI page
+        midi = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=20)
+        self.midi_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        hc.add_class(self.midi_list, "frame")
+        midi.pack_start(hc.label("MIDI devices connected to this computer:", "hc-heading"), False, False, 0)
+        midi.pack_start(self.midi_list, False, False, 0)
+        midi.pack_start(hc.label("Plug in a MIDI keyboard or interface and click the refresh button. Music "
+                                 "apps can then use it directly.", "hc-caption", wrap=True), False, False, 0)
+        self.pages.add_titled(midi, "midi", "MIDI")
+        self.add(self.pages)
+        self.current = None
+        self.show_all()
+        self.reload()
+
+    def reload(self):
+        objs = dump()
+        self.defaults = metadata(objs, "default")
+        settings = metadata(objs, "settings")
+        self.busy = True
+        forced = settings.get("clock.force-rate") or 0
+        self.rate.set_active_id(str(forced if any(r == forced for r, _ in RATES) else 0))
+        self.busy = False
+        keep = self.current["name"] if self.current else None
+        for row in self.list.get_children():
+            row.destroy()
+        first = None
+        for kind, devs in (("Output", [d for d in devices(objs) if d["output"]]),
+                           ("Input", [d for d in devices(objs) if not d["output"]])):
+            if not devs:
+                continue
+            header = Gtk.ListBoxRow(selectable=False, activatable=False)
+            header.add(hc.add_class(hc.label(kind, "hc-caption", xalign=0.0), "hc-heading"))
+            header.get_child().set_margin_start(10)
+            header.get_child().set_margin_top(8)
+            self.list.add(header)
+            for d in devs:
+                row = Gtk.ListBoxRow()
+                row.device = d
+                box = Gtk.Box(spacing=8, margin=6)
+                icon = Gtk.Image.new_from_icon_name("audio-speakers" if d["output"] else "audio-input-microphone",
+                                                    Gtk.IconSize.LARGE_TOOLBAR)
+                box.pack_start(icon, False, False, 0)
+                name = Gtk.Label(label=d["title"], xalign=0.0)
+                name.set_ellipsize(Pango.EllipsizeMode.END)
+                box.pack_start(name, True, True, 0)
+                if self.is_default(d):
+                    box.pack_end(Gtk.Image.new_from_icon_name("object-select-symbolic", Gtk.IconSize.MENU), False, False, 0)
+                row.add(box)
+                self.list.add(row)
+                if first is None or d["name"] == keep:
+                    first = row
+        self.list.show_all()
+        if first is not None:
+            self.list.select_row(first)
+        for row in self.midi_list.get_children():
+            row.destroy()
+        midi = midi_devices()
+        if not midi:
+            self.midi_list.add(hc.label("No MIDI devices found.", "hc-caption", xalign=0.0))
+        for cid, name, kind, ports in midi:
+            box = Gtk.Box(spacing=10, margin=8)
+            box.pack_start(Gtk.Image.new_from_icon_name("audio-card", Gtk.IconSize.DND), False, False, 0)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            col.pack_start(hc.label(name, "hc-heading"), False, False, 0)
+            col.pack_start(hc.label(f"{', '.join(ports) or 'No ports'} · {'Hardware' if kind == 'kernel' else 'Software'}"
+                                    f" · client {cid}", "hc-caption"), False, False, 0)
+            box.pack_start(col, True, True, 0)
+            self.midi_list.add(box)
+        self.midi_list.show_all()
+
+    def is_default(self, d):
+        key = "default.audio.sink" if d["output"] else "default.audio.source"
+        value = self.defaults.get(key) or {}
+        return isinstance(value, dict) and value.get("name") == d["name"]
+
+    def show_device(self, d):
+        self.current = d
+        p, f = d["props"], d["format"]
+        self.icon.set_from_icon_name("audio-speakers" if d["output"] else "audio-input-microphone", Gtk.IconSize.DIALOG)
+        self.title.set_text(d["title"])
+        self.subtitle.set_text(("Output" if d["output"] else "Input") + (" · in use" if d["state"] == "running" else ""))
+        default = self.is_default(d)
+        self.default_button.set_label("Used for sound" if default else
+                                      ("Use for Sound Output" if d["output"] else "Use for Sound Input"))
+        self.default_button.set_sensitive(not default)
+        for c in self.grid.get_children():
+            c.destroy()
+        rate = f.get("rate") or p.get("audio.rate")
+        channels = f.get("channels") or p.get("audio.channels")
+        fmt = f.get("format") or p.get("audio.format")
+        rows = [("Sample rate", f"{int(rate):,} Hz" if str(rate).isdigit() else "Not running right now"),
+                ("Channels", str(channels or "")), ("Format", FORMATS.get(str(fmt), str(fmt or ""))),
+                ("Connection", {"alsa": "Built-in or USB", "bluez5": "Bluetooth"}.get(p.get("device.api", ""), p.get("device.api", ""))),
+                ("Hardware", p.get("alsa.card_name") or p.get("api.alsa.card.name") or ""),
+                ("Profile", p.get("device.profile.description") or ""),
+                ("Name", d["name"])]
+        r = 0
+        for k, v in rows:
+            if v:
+                self.grid.attach(hc.label(k + ":", "hc-caption", xalign=1.0), 0, r, 1, 1)
+                val = Gtk.Label(label=v, xalign=0.0, selectable=True)
+                val.set_ellipsize(Pango.EllipsizeMode.END)
+                self.grid.attach(val, 1, r, 1, 1)
+                r += 1
+        self.grid.show_all()
+        out = hc.run("wpctl", "get-volume", str(d["id"]))
+        self.busy = True
+        try:
+            self.volume.set_value(round(float(out.split()[1]) * 100))
+        except (IndexError, ValueError):
+            pass
+        self.mute.set_active("MUTED" in out)
+        self.busy = False
+        self.test_button.set_visible(d["output"])
+
+    def make_default(self):
+        if self.current:
+            hc.ok("wpctl", "set-default", str(self.current["id"]))
+            GLib.timeout_add(300, lambda: self.reload() and False)
+
+    def volume_changed(self, scale):
+        if not self.busy and self.current:
+            hc.ok("wpctl", "set-volume", "-l", "1.0", str(self.current["id"]), f"{scale.get_value() / 100:.2f}")
+
+    def mute_toggled(self, check):
+        if not self.busy and self.current:
+            hc.ok("wpctl", "set-mute", str(self.current["id"]), "1" if check.get_active() else "0")
+
+    def rate_changed(self, combo):
+        if self.busy:
+            return
+        hc.ok("pw-metadata", "-n", "settings", "0", "clock.force-rate", combo.get_active_id() or "0")
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.AudioDevices")
+        self.window = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        for name, cb in (("about", self.about), ("quit", self.quit)):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, f=cb: f())
+            self.add_action(a)
+        self.set_accels_for_action("app.quit", ["<Control>q", "<Control>w"])
+        menu = Gio.Menu()
+        menu.append("About Audio Devices", "app.about")
+        q = Gio.Menu()
+        q.append("Quit Audio Devices", "app.quit")
+        menu.append_section(None, q)
+        self.set_app_menu(menu)
+
+    def do_activate(self):
+        if self.window is None:
+            self.window = Window(self)
+        self.window.present()
+
+    def about(self):
+        dlg = Gtk.AboutDialog(transient_for=self.window, modal=True, program_name="Audio Devices",
+                              logo_icon_name="halcyon-audio",
+                              comments="Sound inputs, outputs and MIDI devices, and the format they run at.")
+        dlg.run()
+        dlg.destroy()
+
+
+if __name__ == "__main__":
+    sys.exit(hc.main(lambda: App().run(sys.argv), "halcyon-audio"))

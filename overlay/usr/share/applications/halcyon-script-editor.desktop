@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Script Editor
+Comment=Automate your computer with Python or shell scripts
+Exec=halcyon-script-editor %F
+Icon=halcyon-script-editor
+Categories=Development;Utility;
+MimeType=text/x-python3;text/x-python;application/x-shellscript;
+Keywords=script;automation;automate;python;shell;bash;code;
+Terminal=false
+StartupNotify=true
+StartupWMClass=halcyon-script-editor

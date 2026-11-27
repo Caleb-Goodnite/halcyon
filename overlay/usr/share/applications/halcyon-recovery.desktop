@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Recovery
+Comment=Restart into Halcyon Recovery to repair the system or reset a password (or hold Control-H at start-up)
+Exec=halcyon-power recovery
+Icon=applications-system
+Categories=System;
+Keywords=recovery;repair;reset password;safe mode;restore;
+Terminal=false

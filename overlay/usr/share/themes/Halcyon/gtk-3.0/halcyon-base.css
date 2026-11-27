@@ -152,6 +152,8 @@ notebook > header tab:checked { background-color: @hc_view; }
 .xfce4-panel button { border: none; background-image: none; background-color: transparent; box-shadow: none; border-radius: 4px; padding: 0 7px; color: @hc_panel_fg; }
 .xfce4-panel button:hover, .xfce4-panel button:checked { background-color: alpha(@hc_panel_fg, 0.10); }
 .xfce4-panel label { color: @hc_panel_fg; }
+/* Global menu: the app's name in bold, then its menus, like the Mac menu bar */
+.xfce4-panel menubar.-vala-panel-appmenu-private > menuitem:first-child > label { font-weight: bold; }
 
 /* Notification bubbles */
 #XfceNotifyWindow { border-radius: 10px; background-color: @hc_menu_bg; border: 1px solid @hc_border; color: @hc_fg; }
@@ -169,30 +171,30 @@ notebook > header tab:checked { background-color: @hc_view; }
 .hc-overview .hc-card:hover, .hc-overview flowboxchild:selected .hc-card { background-color: alpha(white, 0.18); }
 .hc-overview flowboxchild:selected { background-color: transparent; }
 .hc-overview label { color: #ffffff; text-shadow: 0 1px 2px alpha(black, 0.6); }
-/* Control Center: frosted panel with rounded tiles, round toggles, thick sliders */
+/* Control Center: frosted panel with gently rounded modules, circular toggles, and thin sliders
+   with a round knob (like current macOS; square-ish modules, not capsules). */
 .hc-control-center { background-color: alpha(@hc_menu_bg, 0.82); border-radius: 12px; border: 1px solid @hc_border; }
 .hc-control-center .hc-tile {
-  border-radius: 12px; padding: 10px 12px; background-color: @hc_tile;
+  border-radius: 9px; padding: 10px 11px; background-color: @hc_tile;
   border: 1px solid alpha(@hc_fg, 0.07); box-shadow: 0 1px 2px alpha(black, 0.10);
 }
-.hc-control-center .hc-round {
-  min-width: 28px; min-height: 28px; border: none; box-shadow: none;
+.hc-control-center button.hc-round {
+  min-width: 26px; min-height: 26px; padding: 0; border-radius: 13px; border: none; box-shadow: none;
   background-image: none; background-color: alpha(@hc_fg, 0.12);
 }
-.hc-control-center .hc-round:hover { background-color: alpha(@hc_fg, 0.18); }
-.hc-control-center .hc-round.on { background-color: @hc_accent; }
-.hc-control-center .hc-round.on image { color: #ffffff; }
+.hc-control-center button.hc-round:hover { background-color: alpha(@hc_fg, 0.18); }
+.hc-control-center button.hc-round.on { background-color: @hc_accent; }
+.hc-control-center button.hc-round.on image { color: #ffffff; }
 .hc-control-center .hc-heading { font-weight: 600; font-size: 0.95em; }
 .hc-control-center .hc-small-title { font-size: 0.82em; }
-.hc-control-center scale { padding: 0; }
+.hc-control-center scale { padding: 6px 0; }
 .hc-control-center scale trough {
-  min-height: 20px; border-radius: 10px; border: 1px solid alpha(@hc_fg, 0.10);
-  background-color: alpha(@hc_fg, 0.10);
+  min-height: 6px; border-radius: 3px; border: none; background-color: alpha(@hc_fg, 0.16);
 }
-.hc-control-center scale highlight { min-height: 20px; border-radius: 10px; background-color: #ffffff; border: none; }
+.hc-control-center scale highlight { min-height: 6px; border-radius: 3px; background-color: @hc_accent; border: none; }
 .hc-control-center scale slider {
-  min-width: 20px; min-height: 20px; margin: -1px; background-image: none; background-color: #ffffff;
-  border: 1px solid alpha(black, 0.12); box-shadow: 0 1px 3px alpha(black, 0.25);
+  min-width: 18px; min-height: 18px; margin: -7px -2px; border-radius: 9px; background-image: none;
+  background-color: #ffffff; border: 1px solid alpha(black, 0.10); box-shadow: 0 1px 3px alpha(black, 0.30);
 }
 .hc-control-center button.hc-link { color: @hc_accent; padding: 0 6px; min-height: 18px; }
 .hc-good { color: #2f9e48; }

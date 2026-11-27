@@ -10,6 +10,7 @@ ACTIONS = {
     "restart": ("restart your computer", "Restart", ["xfce4-session-logout", "--reboot", "--fast"]),
     "shutdown": ("shut down your computer", "Shut Down", ["xfce4-session-logout", "--halt", "--fast"]),
     "logout": ("log out", "Log Out", ["xfce4-session-logout", "--logout", "--fast"]),
+    "recovery": ("restart into Recovery", "Restart", ["pkexec", "/usr/lib/halcyon/reboot-to-recovery"]),
 }
 action = sys.argv[1] if len(sys.argv) > 1 else "shutdown"
 if action == "sleep":

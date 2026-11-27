@@ -25,7 +25,7 @@ rsync -rlt \
   "$SRC/overlay/" "$ART/rootfs/" "$R/"
 find "$R" -type d -exec chmod 755 {} +
 find "$R" -type f -exec chmod 644 {} +
-chmod 755 "$R"/usr/bin/* "$R"/usr/lib/halcyon/installer/*
+chmod 755 "$R"/usr/bin/* "$R"/usr/lib/halcyon/installer/* "$R"/etc/grub.d/*
 find "$R/usr/lib/halcyon" -maxdepth 1 -type f ! -name '*.py' -exec chmod 755 {} +
 
 # The update source, once a signing key exists (build/make-signing-key.sh).
@@ -62,7 +62,7 @@ mkdir -p "$R/DEBIAN"
   echo "Package: halcyon-desktop"
   echo "Version: $VERSION"
   echo "Architecture: $ARCH"
-  echo "Maintainer: Halcyon OS <https://github.com/Caleb-Goodnite/halcyon>"
+  echo "Maintainer: Halcyon OS <https://github.com/Caleb-Goodnite/halcyon-releases>"
   echo "Installed-Size: $(du -sk "$R" | cut -f1)"
   echo "Depends: $deps"
   echo "Section: misc"
