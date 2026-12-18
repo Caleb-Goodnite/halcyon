@@ -1,0 +1,512 @@
+#!/usr/bin/python3
+"""Quick View: select a file in Files and press Space to see inside it without opening an app.
+
+Pictures, PDFs, text and code, songs and videos show right in the window; anything else (and
+folders) shows its icon, kind, size and date. Space or Escape closes it again, and the button
+in the title bar opens the file in its usual app. With several files selected, the arrow keys
+(or the arrows in the title bar) step through them.
+
+    halcyon-quickview FILE...   show the files; the same files again close the window
+"""
+import os
+import sys
+import time
+from collections import OrderedDict
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+import cairo  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+
+try:
+    gi.require_version("Poppler", "0.18")
+    from gi.repository import Poppler
+except (ValueError, ImportError):
+    Poppler = None
+try:
+    gi.require_version("GtkSource", "4")
+    from gi.repository import GtkSource
+except (ValueError, ImportError):
+    GtkSource = None
+try:
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gst
+    Gst.init(None)
+except (ValueError, ImportError):
+    Gst = None
+
+TEXT_LIMIT = 256 * 1024  # show the start of very long text files
+PDF_WIDTH = 640
+PAGE_CACHE = 8           # rendered PDF pages kept for smooth scrolling
+TITLE_BAR = 46
+DOCK_ROOM = 76           # the Dock along the bottom of the screen
+INFO = ("standard::display-name,standard::content-type,standard::icon,standard::size,standard::type,"
+        "time::modified,thumbnail::path")
+CSS = b"""
+.hc-qv-pages { background-color: alpha(currentColor, 0.08); }
+.hc-qv-text { font-size: 10.5pt; }
+.hc-qv-name { font-size: 15pt; font-weight: bold; }
+"""
+
+
+def workarea():
+    display = Gdk.Display.get_default()
+    _, x, y = display.get_default_seat().get_pointer().get_position()
+    return display.get_monitor_at_point(x, y).get_workarea()
+
+
+def when(info):
+    dt = info.get_modification_date_time()
+    if dt is None:
+        return ""
+    t = time.localtime(dt.to_unix())
+    return time.strftime("%B %-d, %Y at %-I:%M %p", t)
+
+
+def kind(info):
+    ct = info.get_content_type() or ""
+    if info.get_file_type() == Gio.FileType.DIRECTORY:
+        return "Folder"
+    return Gio.content_type_get_description(ct) if ct else "Document"
+
+
+# ---------------------------------------------------------------- content views
+
+class Picture(Gtk.DrawingArea):
+    """A picture scaled down to fit (never up), in the middle of the window."""
+
+    def __init__(self, pixbuf):
+        super().__init__()
+        self.pixbuf = pixbuf
+        self.scaled = None
+        self.connect("draw", self.on_draw)
+
+    def on_draw(self, _w, cr):
+        aw, ah = self.get_allocated_width(), self.get_allocated_height()
+        pw, ph = self.pixbuf.get_width(), self.pixbuf.get_height()
+        s = min(aw / pw, ah / ph, 1.0)
+        w, h = max(1, round(pw * s)), max(1, round(ph * s))
+        if self.scaled is None or (self.scaled.get_width(), self.scaled.get_height()) != (w, h):
+            self.scaled = self.pixbuf if (w, h) == (pw, ph) else \
+                self.pixbuf.scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR)
+        Gdk.cairo_set_source_pixbuf(cr, self.scaled, (aw - w) // 2, (ah - h) // 2)
+        cr.paint()
+        return False
+
+
+def picture_view(path, area):
+    """(widget, natural width, natural height) for a picture, or None if it can't be read."""
+    try:
+        anim = GdkPixbuf.PixbufAnimation.new_from_file(path)
+    except GLib.Error:
+        return None
+    if not anim.is_static_image():  # animated GIFs play as they are
+        img = Gtk.Image.new_from_animation(anim)
+        return img, anim.get_width(), anim.get_height()
+    # Large photos are read at screen size, not full size, so they open fast and use little memory.
+    limit_w, limit_h = area.width, area.height
+    fmt, w, h = GdkPixbuf.Pixbuf.get_file_info(path)
+    try:
+        if fmt is not None and (w > limit_w or h > limit_h):
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, limit_w, limit_h, True)
+        else:
+            pb = GdkPixbuf.Pixbuf.new_from_file(path)
+    except GLib.Error:
+        return None
+    pb = pb.apply_embedded_orientation() or pb
+    return Picture(pb), pb.get_width(), pb.get_height()
+
+
+class PdfPages(Gtk.Box):
+    """Every page of a PDF one under the other. A page is drawn only when it scrolls into view."""
+
+    def __init__(self, doc):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.set_border_width(16)
+        self.doc = doc
+        self.cache = OrderedDict()
+        for i in range(doc.get_n_pages()):
+            w, h = doc.get_page(i).get_size()
+            scale = PDF_WIDTH / w if w else 1.0
+            area = Gtk.DrawingArea()
+            area.set_size_request(PDF_WIDTH, max(1, int(h * scale)))
+            area.set_halign(Gtk.Align.CENTER)
+            area.connect("draw", self.draw_page, i, scale)
+            self.pack_start(area, False, False, 0)
+
+    def draw_page(self, area, cr, i, scale):
+        surf = self.cache.pop(i, None)
+        if surf is None:
+            w, h = area.get_allocated_width(), area.get_allocated_height()
+            surf = cairo.ImageSurface(cairo.FORMAT_RGB24, w, h)
+            c = cairo.Context(surf)
+            c.set_source_rgb(1, 1, 1)
+            c.paint()
+            c.scale(scale, scale)
+            self.doc.get_page(i).render(c)
+        self.cache[i] = surf
+        while len(self.cache) > PAGE_CACHE:
+            self.cache.popitem(last=False)
+        cr.set_source_surface(surf, 0, 0)
+        cr.paint()
+        cr.set_source_rgba(0, 0, 0, 0.18)
+        cr.set_line_width(1)
+        cr.rectangle(0.5, 0.5, area.get_allocated_width() - 1, area.get_allocated_height() - 1)
+        cr.stroke()
+        return False
+
+
+def pdf_view(gfile):
+    if Poppler is None:
+        return None
+    try:
+        doc = Poppler.Document.new_from_file(gfile.get_uri(), None)
+    except GLib.Error:
+        return None
+    if doc.get_n_pages() == 0:
+        return None
+    w, h = doc.get_page(0).get_size()
+    sw = Gtk.ScrolledWindow()
+    sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    sw.add(PdfPages(doc))
+    hc.add_class(sw, "hc-qv-pages")
+    pages = doc.get_n_pages()
+    return sw, PDF_WIDTH + 48, int(h * PDF_WIDTH / w) + 40 if w else 800, f"{pages} page{'s' if pages != 1 else ''}"
+
+
+def text_view(path, content_type):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(TEXT_LIMIT + 1)
+    except OSError:
+        return None
+    if b"\0" in data[:4096]:
+        return None  # binary after all
+    text = data[:TEXT_LIMIT].decode("utf-8", errors="replace")
+    if len(data) > TEXT_LIMIT:
+        text += "\n\n…"
+    plain = content_type == "text/plain"
+    if GtkSource is not None:
+        buf = GtkSource.Buffer()
+        lang = GtkSource.LanguageManager.get_default().guess_language(path, content_type)
+        if lang is not None:
+            buf.set_language(lang)
+        scheme = GtkSource.StyleSchemeManager.get_default().get_scheme(
+            "oblivion" if hc.appearance() == "dark" else "classic")
+        if scheme is not None:
+            buf.set_style_scheme(scheme)
+        view = GtkSource.View(buffer=buf)
+    else:
+        buf = Gtk.TextBuffer()
+        view = Gtk.TextView(buffer=buf)
+    buf.set_text(text)
+    view.set_editable(False)
+    view.set_cursor_visible(False)
+    view.set_monospace(not plain)
+    view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR if plain else Gtk.WrapMode.NONE)
+    for side in ("left", "right", "top", "bottom"):
+        getattr(view, f"set_{side}_margin")(14)
+    hc.add_class(view, "hc-qv-text")
+    sw = Gtk.ScrolledWindow()
+    sw.add(view)
+    return sw, 720, 640
+
+
+class Player(Gtk.Box):
+    """A song or video, playing as soon as it opens, with play/pause and a position slider."""
+
+    def __init__(self, uri, header=None):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.playbin = Gst.ElementFactory.make("playbin", None)
+        self.playbin.set_property("uri", uri)
+        self.has_video = False
+        if header is None:
+            sink = Gst.ElementFactory.make("gtksink", None)
+            if sink is not None:
+                self.playbin.set_property("video-sink", sink)
+                self.pack_start(sink.props.widget, True, True, 0)
+                self.has_video = True
+        else:
+            self.pack_start(header, True, True, 0)
+        controls = Gtk.Box(spacing=10)
+        controls.set_border_width(10)
+        self.button = Gtk.Button.new_from_icon_name("media-playback-pause-symbolic", Gtk.IconSize.BUTTON)
+        self.button.set_relief(Gtk.ReliefStyle.NONE)
+        self.button.connect("clicked", self.toggle)
+        self.slider = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 1)
+        self.slider.set_draw_value(False)
+        self.slider.connect("change-value", self.seek)
+        self.time = hc.label("0:00", "hc-caption")
+        self.time.set_width_chars(10)
+        self.time.set_xalign(1.0)
+        controls.pack_start(self.button, False, False, 0)
+        controls.pack_start(self.slider, True, True, 0)
+        controls.pack_start(self.time, False, False, 0)
+        self.pack_end(controls, False, False, 0)
+        bus = self.playbin.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::eos", self.on_end)
+        self.playing = True
+        self.playbin.set_state(Gst.State.PLAYING)
+        self.timer = GLib.timeout_add(250, self.tick)
+
+    @staticmethod
+    def clock(ns):
+        s = max(0, ns // Gst.SECOND)
+        return f"{s // 3600}:{s // 60 % 60:02}:{s % 60:02}" if s >= 3600 else f"{s // 60}:{s % 60:02}"
+
+    def tick(self):
+        ok_d, dur = self.playbin.query_duration(Gst.Format.TIME)
+        ok_p, pos = self.playbin.query_position(Gst.Format.TIME)
+        if ok_d and dur > 0:
+            self.slider.set_range(0, dur / Gst.SECOND)
+            if ok_p:
+                self.slider.set_value(pos / Gst.SECOND)
+                self.time.set_text(f"{self.clock(pos)} / {self.clock(dur)}")
+        return True
+
+    def toggle(self, *_):
+        self.playing = not self.playing
+        if self.playing and self.slider.get_value() >= self.slider.get_adjustment().get_upper() - 0.3:
+            self.playbin.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, 0)
+        self.playbin.set_state(Gst.State.PLAYING if self.playing else Gst.State.PAUSED)
+        icon = "media-playback-pause-symbolic" if self.playing else "media-playback-start-symbolic"
+        self.button.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+
+    def seek(self, _scale, _scroll, value):
+        self.playbin.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+                                 int(max(0, value) * Gst.SECOND))
+        return False
+
+    def on_end(self, *_):
+        self.playing = True  # toggle() below flips it to paused and shows the play button
+        self.toggle()
+
+    def stop(self):
+        GLib.source_remove(self.timer)
+        self.playbin.get_bus().remove_signal_watch()
+        self.playbin.set_state(Gst.State.NULL)
+
+
+def icon_for(info, size):
+    thumb = info.get_attribute_byte_string("thumbnail::path")
+    if thumb:
+        try:
+            return Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(thumb, size, size, True))
+        except GLib.Error:
+            pass
+    img = Gtk.Image.new_from_gicon(info.get_icon() or Gio.ThemedIcon.new("text-x-generic"), Gtk.IconSize.DIALOG)
+    img.set_pixel_size(size)
+    return img
+
+
+def info_card(gfile, info):
+    """Icon, name, kind, size and date: what Quick View shows for a folder or an unknown file."""
+    box = Gtk.Box(spacing=22)
+    box.set_border_width(26)
+    box.set_valign(Gtk.Align.CENTER)
+    box.set_halign(Gtk.Align.CENTER)
+    box.pack_start(icon_for(info, 128), False, False, 0)
+    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    col.set_valign(Gtk.Align.CENTER)
+    name = hc.label(info.get_display_name(), "hc-qv-name")
+    name.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+    name.set_max_width_chars(34)
+    col.pack_start(name, False, False, 0)
+    if info.get_file_type() == Gio.FileType.DIRECTORY:
+        try:
+            n = len(os.listdir(gfile.get_path()))
+            size = f"{n} item{'s' if n != 1 else ''}"
+        except (OSError, TypeError):
+            size = ""
+    else:
+        size = GLib.format_size(info.get_size())
+    col.pack_start(hc.label(" · ".join(x for x in (kind(info), size) if x), "hc-caption"), False, False, 0)
+    modified = when(info)
+    if modified:
+        col.pack_start(hc.label(f"Modified {modified}", "hc-caption"), False, False, 0)
+    box.pack_start(col, False, False, 0)
+    return box, 520, 230
+
+
+# ---------------------------------------------------------------- the window
+
+class QuickView(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.bar = hc.titlebar(self, "")
+        self.bar.set_has_subtitle(False)
+        arrows = hc.add_class(Gtk.Box(), "linked")
+        self.prev_btn = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON)
+        self.next_btn = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.BUTTON)
+        self.prev_btn.connect("clicked", lambda *_: self.step(-1))
+        self.next_btn.connect("clicked", lambda *_: self.step(1))
+        arrows.pack_start(self.prev_btn, False, False, 0)
+        arrows.pack_start(self.next_btn, False, False, 0)
+        self.arrows = arrows
+        self.bar.pack_start(arrows)
+        self.open_btn = Gtk.Button()
+        self.open_btn.connect("clicked", self.open_in_app)
+        self.bar.pack_end(self.open_btn)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.connect("key-press-event", self.on_key)
+        self.connect("destroy", lambda *_: self.stop_player())
+        self.files, self.index = [], 0
+        self.content = self.player = self.app = None
+        self.shown = False
+
+    def show_files(self, files):
+        self.files, self.index = files, 0
+        self.load()
+
+    def step(self, delta):
+        if len(self.files) > 1:
+            self.index = (self.index + delta) % len(self.files)
+            self.load()
+
+    def stop_player(self):
+        if self.player is not None:
+            self.player.stop()
+            self.player = None
+
+    def load(self):
+        self.stop_player()
+        if self.content is not None:
+            self.remove(self.content)
+            self.content.destroy()
+        gfile = self.files[self.index]
+        try:
+            info = gfile.query_info(INFO, Gio.FileQueryInfoFlags.NONE, None)
+        except GLib.Error as e:
+            box = hc.label(e.message, "hc-caption", xalign=0.5, wrap=True)
+            box.set_margin_top(30)
+            box.set_margin_bottom(30)
+            self.show_content(box, 420, 160, gfile.get_basename() or "", None)
+            return
+        view = self.build(gfile, info)
+        self.show_content(*view[:3], info.get_display_name(), info, view[3] if len(view) > 3 else None)
+
+    def build(self, gfile, info):
+        ct = info.get_content_type() or ""
+        path = gfile.get_path()
+        area = workarea()
+        is_dir = info.get_file_type() == Gio.FileType.DIRECTORY
+        view = None
+        if not is_dir and path:
+            if Gio.content_type_is_a(ct, "image/*") or ct.startswith("image/"):
+                view = picture_view(path, area)
+            elif ct == "application/pdf":
+                view = pdf_view(gfile)
+            elif (ct.startswith("video/") or ct.startswith("audio/")) and Gst is not None:
+                video = ct.startswith("video/")
+                self.player = Player(gfile.get_uri(), None if video else info_card(gfile, info)[0])
+                if video and not self.player.has_video:
+                    self.player.stop()
+                    self.player = None
+                else:
+                    view = (self.player, 800, 500) if video else (self.player, 520, 290)
+            elif Gio.content_type_is_a(ct, "text/plain"):
+                view = text_view(path, ct)
+        return view or info_card(gfile, info)
+
+    def show_content(self, widget, w, h, title, info, detail=None):
+        self.content = widget
+        self.add(widget)
+        self.bar.set_title(title)
+        many = len(self.files) > 1
+        self.arrows.set_visible(many)
+        self.arrows.set_no_show_all(not many)
+        sub = [f"{self.index + 1} of {len(self.files)}"] if many else []
+        if detail:
+            sub.append(detail)
+        self.bar.set_has_subtitle(bool(sub))
+        self.bar.set_subtitle(" · ".join(sub) if sub else None)
+        self.app = None
+        if info is not None:
+            if info.get_file_type() == Gio.FileType.DIRECTORY:
+                self.app = Gio.AppInfo.get_default_for_type("inode/directory", False)
+            elif info.get_content_type():
+                self.app = Gio.AppInfo.get_default_for_type(info.get_content_type(), False)
+        if self.app is not None:
+            self.open_btn.set_label(f"Open with {self.app.get_name()}")
+            self.open_btn.show()
+        else:
+            self.open_btn.hide()
+        # Fit the content's shape (a photo keeps its proportions) inside most of the screen,
+        # clear of the Dock, and keep the window in the middle as it changes size.
+        area = workarea()
+        room_w, room_h = int(area.width * 0.8), int((area.height - DOCK_ROOM) * 0.92) - TITLE_BAR
+        if isinstance(widget, (Picture, Gtk.Image)):
+            scale = min(1.0, room_w / max(1, w), room_h / max(1, h))
+            w, h = w * scale, h * scale
+        else:  # pages and text: as wide as they want, and scroll down
+            w, h = min(w, room_w), min(h, room_h)
+        w, h = max(360, int(w)), max(160, int(h)) + TITLE_BAR
+        self.set_default_size(w, h)
+        self.resize(w, h)
+        self.move(area.x + (area.width - w) // 2, area.y + max(0, (area.height - DOCK_ROOM - h) // 2))
+        widget.show_all()
+        if not self.shown:
+            self.show_all()
+            self.arrows.set_visible(many)
+            self.open_btn.set_visible(self.app is not None)
+            self.shown = True
+
+    def open_in_app(self, *_):
+        if self.app is None:
+            return
+        try:
+            self.app.launch([self.files[self.index]], self.get_display().get_app_launch_context())
+        except GLib.Error:
+            return
+        self.close()
+
+    def on_key(self, _w, ev):
+        k = ev.keyval
+        if k in (Gdk.KEY_space, Gdk.KEY_Escape):
+            self.close()
+        elif k in (Gdk.KEY_Left, Gdk.KEY_Up):
+            self.step(-1)
+        elif k in (Gdk.KEY_Right, Gdk.KEY_Down):
+            self.step(1)
+        elif k == Gdk.KEY_Return and ev.state & (Gdk.ModifierType.MOD4_MASK | Gdk.ModifierType.CONTROL_MASK):
+            self.open_in_app()
+        else:
+            return False
+        return True
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.QuickView", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.win = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def do_command_line(self, cmd):
+        files = [cmd.create_file_for_arg(a) for a in cmd.get_arguments()[1:] if a]
+        if not files:
+            cmd.printerr("usage: halcyon-quickview FILE...\n")
+            return 2
+        if self.win is not None and [f.get_uri() for f in self.win.files] == [f.get_uri() for f in files]:
+            self.win.close()  # Space again on the same file: close, like the Mac
+            return 0
+        if self.win is None:
+            self.win = QuickView(self)
+            self.win.connect("destroy", lambda *_: setattr(self, "win", None))
+        self.win.show_files(files)
+        self.win.present_with_time(Gdk.CURRENT_TIME)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(hc.main(lambda: App().run(sys.argv), "halcyon-quickview"))

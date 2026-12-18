@@ -11,6 +11,12 @@
   details, which stay on this computer) and Reopen. Notes come from the kernel-side handler
   (/usr/lib/halcyon/crash-handler) and from Halcyon's own Python apps.
 * Disk space: a warning when the startup disk or your home folder is almost full.
+* Hot corners: push the pointer into a corner of the screen to open Overview, the Apps page,
+  Notification Center, show the desktop, lock the screen or sleep the display (Settings >
+  Desktop > Hot Corners…, saved in ~/.config/halcyon/hot-corners.json).
+* Software Update: "Updates Available" with Restart / Later once updates have downloaded.
+* Terminal's ⌘ shortcuts: while Terminal is in front, ⌘T ⌘N ⌘W ⌘F ⌘A ⌘K reach Terminal's own
+  keys instead of the shell (the Mac keyboard, /etc/keyd).
 """
 import json
 import os
@@ -34,6 +40,7 @@ FULL_SCAN_EVERY = 6  # ticks; catches Bluetooth microphones, which the cheap tes
 LOW_BATTERY = 20
 BATTERY_WARNINGS = (10, 5)
 DISK_CHECK_SECONDS = 600
+UPDATES_READY = "/var/lib/halcyon/updates-ready"  # written by updates-check once updates are downloaded
 DISK_LOW_FRACTION = 0.05
 DISK_LOW_BYTES = 1_500_000_000
 # Out of memory: offer Force Quit (with each app's memory) before the system has to step in.
@@ -208,6 +215,119 @@ class CrashReporter:
         win.show_all()
 
 
+CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
+
+
+def show_desktop_toggle():
+    showing = "showing the desktop: ON" in hc.run("wmctrl", "-m")
+    hc.spawn("wmctrl", "-k", "off" if showing else "on")
+
+
+CORNER_ACTIONS = {
+    "overview": lambda: hc.spawn("halcyon-overview"),
+    "apps": lambda: hc.spawn("halcyon-apps"),
+    "notifications": lambda: hc.spawn("halcyon-notifications"),
+    "desktop": show_desktop_toggle,
+    "lock": lambda: hc.spawn("xflock4"),
+    "display-sleep": lambda: hc.spawn("xset", "dpms", "force", "off"),
+}
+
+
+class HotCorners:
+    """The Mac's hot corners: push the pointer into a corner of the screen and something happens.
+    The pointer is checked a few times a second (a single, cheap X request), more often when it's
+    near a corner in use, and not at all when no corner is. Watching it like this, rather than
+    parking invisible windows in the corners, means nothing has to stay above the menu bar or the
+    Dock, and no click is ever swallowed."""
+
+    FAR_MS, NEAR_MS = 300, 80
+    NEAR = 160  # pixels from a corner in use
+
+    def __init__(self):
+        self.path = os.path.join(hc.CONFIG, "hot-corners.json")
+        self.file = Gio.File.new_for_path(self.path)
+        self.file_monitor = self.file.monitor_file(Gio.FileMonitorFlags.NONE, None)
+        self.file_monitor.connect("changed", lambda *_: GLib.timeout_add(150, self.load))
+        self.config = {}
+        self.spots = {}
+        self.inside = None   # the corner the pointer is in; it fires again only after leaving
+        self.timer = 0
+        self.display = Gdk.Display.get_default()
+        self.pointer = self.display.get_default_seat().get_pointer()
+        screen = Gdk.Screen.get_default()
+        screen.connect("monitors-changed", lambda *_: self.load())
+        screen.connect("size-changed", lambda *_: self.load())
+        self.load()
+
+    def load(self):
+        try:
+            with open(self.path) as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            cfg = {}
+        self.config = {c: cfg[c] for c in CORNERS if isinstance(cfg, dict) and cfg.get(c) in CORNER_ACTIONS}
+        mon = self.display.get_primary_monitor() or self.display.get_monitor(0)
+        if mon is not None:
+            g = mon.get_geometry()
+            right, bottom = g.x + g.width - 1, g.y + g.height - 1
+            self.spots = {(g.x, g.y): "top-left", (right, g.y): "top-right",
+                          (g.x, bottom): "bottom-left", (right, bottom): "bottom-right"}
+        if self.config and mon is not None and not self.timer:
+            self.inside = self.where()  # don't fire for a corner the pointer is already in
+            self.timer = GLib.timeout_add(self.NEAR_MS, self.tick)
+        elif not self.config and self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        return False
+
+    def where(self):
+        _screen, x, y = self.pointer.get_position()
+        return self.spots.get((x, y))
+
+    def tick(self):
+        if not self.config:
+            self.timer = 0
+            return False
+        _screen, x, y = self.pointer.get_position()
+        corner = self.spots.get((x, y))
+        near = any(abs(x - cx) < self.NEAR and abs(y - cy) < self.NEAR
+                   for (cx, cy), c in self.spots.items() if c in self.config)
+        self.timer = GLib.timeout_add(self.NEAR_MS if near else self.FAR_MS, self.tick)
+        if corner != self.inside:
+            self.inside = corner
+            # Not while a button is held: dragging a window or a selection to the edge shouldn't count.
+            root = Gdk.get_default_root_window()
+            held = root.get_device_position(self.pointer)[3] & (
+                Gdk.ModifierType.BUTTON1_MASK | Gdk.ModifierType.BUTTON2_MASK | Gdk.ModifierType.BUTTON3_MASK)
+            if corner in self.config and not held:
+                CORNER_ACTIONS[self.config[corner]]()
+        return False  # the next check is already booked, at the right pace
+
+
+class AppKeys:
+    """⌘ shortcuts that differ inside one app, changed through keyd while that app is in front."""
+    TERMINAL = ("meta_mac.t = C-S-t", "meta_mac.n = C-S-n", "meta_mac.w = C-S-w",
+                "meta_mac.f = C-S-f", "meta_mac.a = C-S-a", "meta_mac.k = C-S-k")
+    APPS = {"Xfce4-terminal": TERMINAL}
+
+    def __init__(self):
+        if not os.access("/var/run/keyd.socket", os.W_OK) or not shutil.which("keyd.rvaiya"):
+            raise RuntimeError("the Mac keyboard (keyd) is off")
+        import gi
+        gi.require_version("Wnck", "3.0")
+        from gi.repository import Wnck
+        self.current = None
+        self.screen = Wnck.Screen.get_default()
+        self.screen.connect("active-window-changed", self.changed)
+
+    def changed(self, screen, _previous):
+        win = screen.get_active_window()
+        binds = self.APPS.get(win.get_class_group_name() if win else None)
+        if binds is not self.current:
+            self.current = binds
+            hc.spawn("keyd.rvaiya", "bind", "reset", *(binds or ()))
+
+
 class Agent:
     def __init__(self):
         self.icon = Gtk.StatusIcon()
@@ -220,8 +340,17 @@ class Agent:
         self.battery_warned = set()
         self.disk_warned = set()
         self.memory_warned = False
+        self.updates_seen = None
         self.ticks = 0
         self.crashes = CrashReporter()
+        try:
+            self.corners = HotCorners()
+        except Exception as e:  # noqa: BLE001 - the agent's other jobs matter more than corners
+            print("halcyon-agent: hot corners unavailable:", e, file=sys.stderr)
+        try:
+            self.app_keys = AppKeys()
+        except Exception as e:  # noqa: BLE001
+            print("halcyon-agent: app shortcuts unavailable:", e, file=sys.stderr)
         self.tick()
         GLib.timeout_add_seconds(POLL_SECONDS, self.tick)
         GLib.timeout_add_seconds(30, lambda: self.check_disks() and False)
@@ -232,10 +361,53 @@ class Agent:
         hc.spawn("notify-send", "-a", "Halcyon", "-i", icon, title, body)
 
     def tick(self):
+        self.check_window_manager()
         self.check_privacy()
         self.check_battery()
         self.check_memory()
+        self.check_updates()
         return True
+
+    def check_window_manager(self):
+        """Without xfwm4 windows lose their title bars and the menu bar goes blank. It can crash at
+        login on slow machines (an X error), and the session does not restart it, so do that here."""
+        if hc.run("pgrep", "-x", "-u", str(os.getuid()), "xfwm4"):
+            self.wm_missing = 0
+            return
+        # Missing on two checks in a row, so a logout (which stops xfwm4 first) is left alone.
+        self.wm_missing = getattr(self, "wm_missing", 0) + 1
+        if self.wm_missing < 2:
+            return
+        self.wm_missing = 0
+        print("halcyon-agent: window manager not running, restarting it", file=sys.stderr)
+        hc.spawn("xfwm4", "--replace")
+
+    def check_updates(self):
+        """Updates finished downloading: offer to restart and install them, like a Mac."""
+        try:
+            st = os.stat(UPDATES_READY)
+        except OSError:
+            self.updates_seen = None
+            return
+        if self.updates_seen == st.st_mtime or st.st_size == 0:
+            return
+        self.updates_seen = st.st_mtime
+        n = len(hc.read(UPDATES_READY).split())
+        body = (f"{n} update{'s' if n != 1 else ''} downloaded. Restart to install "
+                f"{'them' if n != 1 else 'it'} now, or keep working and restart later.")
+        try:
+            proc = Gio.Subprocess.new(
+                ["notify-send", "-a", "Software Update", "-i", "system-software-update", "--wait",
+                 "-A", "restart=Restart", "-A", "later=Later", "Updates Available", body],
+                Gio.SubprocessFlags.STDOUT_PIPE)
+        except GLib.Error:
+            return
+
+        def answered(p, res):
+            ok, out, _ = p.communicate_utf8_finish(res)
+            if ok and out and out.strip() == "restart":
+                hc.spawn("halcyon-power", "update")
+        proc.communicate_utf8_async(None, None, answered)
 
     def check_memory(self):
         info = {}

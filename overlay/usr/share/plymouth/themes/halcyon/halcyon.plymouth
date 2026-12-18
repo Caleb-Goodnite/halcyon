@@ -37,3 +37,12 @@ UseEndAnimation=false
 [reboot]
 UseProgressBar=false
 UseEndAnimation=false
+
+# Installing updates during a restart (updates-install --offline): logo and progress bar.
+[updates]
+UseProgressBar=true
+UseEndAnimation=false
+
+[system-upgrade]
+UseProgressBar=true
+UseEndAnimation=false

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Root helper for Settings > Startup Disk (run through pkexec, which asks for a password).
+#   startup-disk set ID       start this system from now on
+#   startup-disk restart ID   start this system now, once (the usual one starts after that)
+# ID is a boot menu entry's id from /boot/grub/grub.cfg.
+set -e
+if [ -d /run/live ]; then
+    echo "Startup Disk is for Halcyon installed on a disk, not the live USB." >&2
+    exit 1
+fi
+id=${2:-}
+case "$id" in ""|*[!A-Za-z0-9._-]*) echo "usage: $0 set|restart ID" >&2; exit 2 ;; esac
+if ! grep -q "menuentry_id_option '$id'" /boot/grub/grub.cfg; then
+    echo "No system with the id $id in the boot menu." >&2
+    exit 2
+fi
+case "$1" in
+    set) grub-set-default "$id" ;;
+    restart) grub-reboot "$id"; systemctl reboot ;;
+    *) echo "usage: $0 set|restart ID" >&2; exit 2 ;;
+esac

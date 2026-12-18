@@ -1,0 +1,12 @@
+#!/bin/sh
+# sw_vers: the system's name and version, like the Mac's.
+#   sw_vers [-productName | -productVersion | -buildVersion]
+. /etc/os-release
+build=$(dpkg-query -W -f='${Version}' halcyon-desktop 2>/dev/null)
+case "${1:-}" in
+    -productName) echo "$NAME" ;;
+    -productVersion) echo "$VERSION_ID" ;;
+    -buildVersion) echo "${build:-unknown}" ;;
+    "") printf 'ProductName:\t\t%s\nProductVersion:\t\t%s\nBuildVersion:\t\t%s\n' "$NAME" "$VERSION_ID" "${build:-unknown}" ;;
+    *) echo "usage: sw_vers [-productName | -productVersion | -buildVersion]" >&2; exit 1 ;;
+esac

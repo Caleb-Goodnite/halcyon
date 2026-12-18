@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Software Update…
+Exec=halcyon-settings update
+Icon=system-software-update

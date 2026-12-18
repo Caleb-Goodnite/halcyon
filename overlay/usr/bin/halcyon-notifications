@@ -1,0 +1,428 @@
+#!/usr/bin/python3
+"""Notification Center: a dark panel along the right edge of the screen, under the menu bar.
+
+    Today           the date, this month's calendar, and the battery
+    Notifications   what apps have told you, newest first and grouped by app. Click one to open
+                    its app; × clears an app's notifications, Clear All clears them all. Do Not
+                    Disturb is at the top.
+
+Open it with the list icon at the right end of the menu bar (or a hot corner); click the icon
+again, press Escape or click anywhere else to close it. The notifications come from the
+history the notification service keeps (~/.cache/xfce4/notifyd/log.sqlite).
+
+    halcyon-notifications [--today | --notifications]
+"""
+import html
+import os
+import re
+import sqlite3
+import sys
+import time
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import hc  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+WIDTH = 340
+MENU_BAR = 24
+LOG = os.path.join(GLib.get_user_cache_dir(), "xfce4", "notifyd", "log.sqlite")
+SHOWN = 150  # most recent notifications listed
+ICON_ZONE = 34  # the menu bar icon's spot at the right end of the menu bar, in pixels
+CLOSED_BY_ICON = os.path.join(GLib.get_user_runtime_dir(), "halcyon-nc-closed")
+CSS = b"""
+.hc-nc { background-color: rgba(34, 34, 36, 0.86); color: #f2f2f2; border-left: 1px solid rgba(255,255,255,0.12); }
+.hc-nc label { color: #f2f2f2; }
+.hc-nc .hc-nc-dim, .hc-nc .hc-nc-dim label { color: rgba(242, 242, 242, 0.58); }
+.hc-nc .hc-nc-date { font-size: 21pt; font-weight: 300; }
+.hc-nc .hc-nc-section { font-weight: 600; font-size: 9.5pt; color: rgba(242, 242, 242, 0.72); }
+.hc-nc .hc-nc-card { background-color: rgba(255, 255, 255, 0.07); border-radius: 8px; padding: 9px 11px; }
+.hc-nc .hc-nc-card:hover { background-color: rgba(255, 255, 255, 0.12); }
+.hc-nc .hc-nc-summary { font-weight: 600; }
+.hc-nc .hc-nc-app { font-weight: 600; font-size: 9.5pt; }
+.hc-nc scrolledwindow, .hc-nc viewport, .hc-nc stack { background-color: transparent; }
+.hc-nc stackswitcher button { padding: 2px 16px; min-height: 20px; background-image: none;
+    background-color: rgba(255, 255, 255, 0.08); color: #f2f2f2; border-color: rgba(255, 255, 255, 0.16);
+    box-shadow: none; text-shadow: none; }
+.hc-nc stackswitcher button label { color: #f2f2f2; }
+.hc-nc stackswitcher button:checked { background-color: rgba(255, 255, 255, 0.26); }
+.hc-nc button.flat { color: #f2f2f2; }
+.hc-nc button.flat label { color: rgba(242, 242, 242, 0.75); }
+.hc-nc button.flat:hover { background-color: rgba(255, 255, 255, 0.10); }
+.hc-nc calendar { background-color: transparent; color: #f2f2f2; border: none; padding: 2px; }
+.hc-nc calendar.header { background-color: transparent; border: none; }
+.hc-nc calendar.button { color: #f2f2f2; background-color: transparent; }
+.hc-nc calendar:selected { background-color: rgba(70, 150, 255, 0.85); color: #ffffff; border-radius: 50%; }
+.hc-nc calendar.highlight { color: rgba(242, 242, 242, 0.6); font-weight: 600; }
+.hc-nc calendar:indeterminate { color: rgba(242, 242, 242, 0.3); }
+.hc-nc levelbar trough { background-color: rgba(255, 255, 255, 0.15); border: none; border-radius: 3px; min-height: 6px; }
+.hc-nc levelbar block.filled { background-color: #6fd26b; border: none; border-radius: 3px; }
+.hc-nc levelbar block.low { background-color: #f0b23a; }
+.hc-nc levelbar block.empty { background-color: transparent; border: none; }
+.hc-nc switch { margin: 0; }
+"""
+
+
+def ordinal(n):
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def plain(text):
+    """Notification bodies may carry a little markup; show the words only."""
+    return html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
+
+
+def ago(ts):
+    secs = max(0, time.time() - ts)
+    if secs < 60:
+        return "now"
+    if secs < 3600:
+        return f"{int(secs // 60)}m ago"
+    if secs < 86400 and time.localtime(ts).tm_yday == time.localtime().tm_yday:
+        return time.strftime("%-I:%M %p", time.localtime(ts))
+    if secs < 7 * 86400:
+        return time.strftime("%a", time.localtime(ts))
+    return time.strftime("%b %-d", time.localtime(ts))
+
+
+def seconds(raw):
+    """The log stores microseconds; older logs used seconds. Accept either."""
+    raw = int(raw or 0)
+    return raw / 1e6 if raw > 1e14 else raw / 1e3 if raw > 1e11 else raw
+
+
+def read_log():
+    if not os.path.exists(LOG):
+        return []
+    try:
+        con = sqlite3.connect(f"file:{LOG}?mode=ro", uri=True, timeout=1)
+        try:
+            return con.execute("SELECT id, timestamp, app_id, app_name, icon_id, summary, body FROM notifications "
+                               "ORDER BY timestamp DESC LIMIT ?", (SHOWN,)).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+
+
+def unread():
+    try:
+        con = sqlite3.connect(f"file:{LOG}?mode=ro", uri=True, timeout=1)
+        try:
+            return con.execute("SELECT COUNT(*) FROM notifications WHERE is_read = 0").fetchone()[0] > 0
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+
+
+def notifyd_log(method, args=None):
+    """Ask the notification service to change its own history, so it stays in step."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync("org.freedesktop.Notifications", "/org/xfce/Notifyd", "org.xfce.Notifyd.Log",
+                      method, args, None, Gio.DBusCallFlags.NONE, 2000, None)
+        return True
+    except GLib.Error:
+        return False
+
+
+def write_log(sql, rows=None):
+    """Fallback when the service isn't running: change the history file directly."""
+    if not os.path.exists(LOG):
+        return
+    try:
+        con = sqlite3.connect(LOG, timeout=2)
+        with con:
+            con.executemany(sql, rows) if rows is not None else con.execute(sql)
+        con.close()
+    except sqlite3.Error:
+        pass
+
+
+def mark_all_read():
+    if not notifyd_log("MarkAllRead"):
+        write_log("UPDATE notifications SET is_read = 1 WHERE is_read = 0")
+
+
+def delete(ids=None):
+    """Clear notifications from the history (all of them when ids is None)."""
+    if ids is None:
+        if not notifyd_log("Clear"):
+            write_log("DELETE FROM notifications")
+    elif not notifyd_log("Delete", GLib.Variant("(as)", (list(ids),))):
+        write_log("DELETE FROM notifications WHERE id = ?", [(i,) for i in ids])
+
+
+def app_info(app_id, app_name):
+    for cand in (app_id, (app_id or "").lower(), (app_name or "").lower().replace(" ", "-")):
+        if not cand:
+            continue
+        try:
+            info = Gio.DesktopAppInfo.new(cand if cand.endswith(".desktop") else cand + ".desktop")
+        except TypeError:
+            info = None
+        if info is not None:
+            return info
+    return None
+
+
+def icon_image(icon_id, info, size):
+    if icon_id and icon_id.startswith(("/", "file://")):
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(icon_id.replace("file://", "", 1), size, size, True)
+            return Gtk.Image.new_from_pixbuf(pb)
+        except GLib.Error:
+            pass
+    if icon_id and Gtk.IconTheme.get_default().has_icon(icon_id):
+        img = Gtk.Image.new_from_icon_name(icon_id, Gtk.IconSize.DND)
+    elif info is not None and info.get_icon() is not None:
+        img = Gtk.Image.new_from_gicon(info.get_icon(), Gtk.IconSize.DND)
+    else:
+        img = Gtk.Image.new_from_icon_name("dialog-information", Gtk.IconSize.DND)
+    img.set_pixel_size(size)
+    return img
+
+
+def section(title):
+    return hc.label(title, "hc-nc-section")
+
+
+class NotificationCenter(Gtk.ApplicationWindow):
+    def __init__(self, app, page):
+        super().__init__(application=app, title="Notification Center")
+        self.set_wmclass("halcyon-notifications", "Halcyon-notifications")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_keep_above(True)
+        self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        hc.make_translucent(self)
+        self.set_app_paintable(False)
+        hc.add_class(self, "hc-nc")
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_border_width(12)
+        self.add(root)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT, transition_duration=160)
+        switcher = Gtk.StackSwitcher(stack=self.stack, halign=Gtk.Align.CENTER)
+        root.pack_start(switcher, False, False, 2)
+        root.pack_start(self.stack, True, True, 0)
+        self.stack.add_titled(self.scroller(self.today_page()), "today", "Today")
+        self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.stack.add_titled(self.scroller(self.notifications_page()), "notifications", "Notifications")
+
+        self.connect("focus-out-event", self.focus_out)
+        self.connect("key-press-event", lambda _w, e: e.keyval == Gdk.KEY_Escape and self.close())
+        self.log_monitor = Gio.File.new_for_path(os.path.dirname(LOG)).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+        self.reload_timer = 0
+        self.log_monitor.connect("changed", self.log_changed)
+        self.fill_notifications()
+        self.show_all()
+        # Opens on Notifications when there are some you haven't seen, otherwise on Today.
+        self.stack.set_visible_child_name(page or ("notifications" if unread() else "today"))
+        self.stack.connect("notify::visible-child-name", lambda *_: self.seen())
+        self.seen()
+        self.place()
+
+    def seen(self):
+        if self.stack.get_visible_child_name() == "notifications":
+            mark_all_read()
+
+    @staticmethod
+    def scroller(child):
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.add(child)
+        return sw
+
+    def place(self):
+        display = Gdk.Display.get_default()
+        mon = display.get_primary_monitor() or display.get_monitor(0)
+        g = mon.get_workarea() if mon else hc.pointer_monitor_geometry()
+        full = mon.get_geometry() if mon else g
+        top = max(g.y, full.y + MENU_BAR)
+        height = full.y + full.height - top
+        self.set_size_request(WIDTH, height)
+        self.resize(WIDTH, height)
+        self.move(full.x + full.width - WIDTH, top)
+
+    # ---- Today
+
+    def today_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_border_width(6)
+        now = time.localtime()
+        date = hc.label(time.strftime("%A,", now) + "\n" + time.strftime("%B ", now) + ordinal(now.tm_mday), "hc-nc-date")
+        box.pack_start(date, False, False, 4)
+
+        cal = Gtk.Calendar()
+        cal.set_display_options(Gtk.CalendarDisplayOptions.SHOW_HEADING | Gtk.CalendarDisplayOptions.SHOW_DAY_NAMES)
+        cal.connect("day-selected-double-click", lambda *_: (hc.spawn("gnome-calendar"), self.close()))
+        box.pack_start(section("Calendar"), False, False, 0)
+        box.pack_start(cal, False, False, 0)
+        open_cal = hc.add_class(Gtk.Button(label="Open Calendar"), "flat")
+        open_cal.set_halign(Gtk.Align.END)
+        open_cal.connect("clicked", lambda *_: (hc.spawn("gnome-calendar"), self.close()))
+        box.pack_start(open_cal, False, False, 0)
+
+        battery = psutil.sensors_battery() if psutil is not None else None
+        if battery is not None:
+            box.pack_start(section("Battery"), False, False, 0)
+            pct = int(round(battery.percent))
+            if battery.power_plugged:
+                state = "Charged" if pct >= 99 else "Charging"
+            elif battery.secsleft not in (psutil.POWER_TIME_UNKNOWN, psutil.POWER_TIME_UNLIMITED) and battery.secsleft > 0:
+                h, m = divmod(battery.secsleft // 60, 60)
+                state = f"{h}:{m:02} remaining"
+            else:
+                state = "On battery"
+            row = Gtk.Box(spacing=10)
+            row.pack_start(hc.label(f"{pct}%", "hc-nc-summary"), False, False, 0)
+            row.pack_start(hc.label(state, "hc-nc-dim"), False, False, 0)
+            bar = Gtk.LevelBar.new_for_interval(0, 100)
+            bar.set_value(pct)
+            bar.add_offset_value("low", 20)
+            bar.add_offset_value("high", 100)
+            box.pack_start(row, False, False, 0)
+            box.pack_start(bar, False, False, 0)
+        return box
+
+    # ---- Notifications
+
+    def notifications_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_border_width(6)
+        dnd_row = Gtk.Box(spacing=10)
+        dnd_row.pack_start(hc.label("Do Not Disturb"), False, False, 0)
+        self.dnd = Gtk.Switch(active=hc.run("xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb") == "true")
+        self.dnd.connect("notify::active", lambda s, _p: hc.ok(
+            "xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb", "-n", "-t", "bool",
+            "-s", "true" if s.get_active() else "false"))
+        dnd_row.pack_end(self.dnd, False, False, 0)
+        box.pack_start(dnd_row, False, False, 0)
+        self.clear_all = hc.add_class(Gtk.Button(label="Clear All"), "flat")
+        self.clear_all.set_halign(Gtk.Align.END)
+        self.clear_all.connect("clicked", lambda *_: (delete(None), self.fill_notifications()))
+        box.pack_start(self.clear_all, False, False, 0)
+        box.pack_start(self.list_box, False, False, 0)
+        return box
+
+    def focus_out(self, *_):
+        # Clicking the menu bar icon takes the focus first, and then starts another copy of this
+        # program. Leave a note so that copy knows the click was meant to close the panel.
+        _screen, x, y = Gdk.Display.get_default().get_default_seat().get_pointer().get_position()
+        area = self.get_screen().get_monitor_geometry(self.get_screen().get_primary_monitor())
+        if y < area.y + MENU_BAR and x >= area.x + area.width - ICON_ZONE:
+            try:
+                open(CLOSED_BY_ICON, "w").close()
+            except OSError:
+                pass
+        self.close()
+        return False
+
+    def log_changed(self, *_):
+        if self.reload_timer:
+            GLib.source_remove(self.reload_timer)
+        self.reload_timer = GLib.timeout_add(400, self.reload)
+
+    def reload(self):
+        self.reload_timer = 0
+        self.fill_notifications()
+        return False
+
+    def fill_notifications(self):
+        for child in self.list_box.get_children():
+            child.destroy()
+        rows = read_log()
+        self.clear_all.set_visible(bool(rows))
+        self.clear_all.set_no_show_all(not rows)
+        if not rows:
+            empty = hc.label("No Notifications", "hc-nc-dim", xalign=0.5)
+            empty.set_margin_top(40)
+            self.list_box.pack_start(empty, False, False, 0)
+            self.list_box.show_all()
+            return
+        groups = {}
+        for row in rows:
+            key = row[2] or row[3] or "?"
+            groups.setdefault(key, []).append(row)
+        for key, items in groups.items():  # newest group first (rows are newest first)
+            app_id, app_name, icon_id = items[0][2], items[0][3], items[0][4]
+            info = app_info(app_id, app_name)
+            name = (info.get_display_name() if info else None) or app_name or app_id or "Notifications"
+            head = Gtk.Box(spacing=8)
+            head.set_margin_top(6)
+            head.pack_start(icon_image(None if info else icon_id, info, 16), False, False, 0)
+            head.pack_start(hc.label(name, "hc-nc-app"), True, True, 0)
+            close = hc.add_class(Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU), "flat")
+            close.set_tooltip_text(f"Clear {name}")
+            close.connect("clicked", lambda _b, ids=[r[0] for r in items]: (delete(ids), self.fill_notifications()))
+            head.pack_end(close, False, False, 0)
+            self.list_box.pack_start(head, False, False, 0)
+            for row in items[:20]:
+                self.list_box.pack_start(self.card(row, info), False, False, 0)
+        self.list_box.show_all()
+
+    def card(self, row, info):
+        _id, ts, _app_id, _app_name, icon_id, summary, body = row
+        grid = Gtk.Grid(column_spacing=10, row_spacing=2)
+        if icon_id and not (info is not None and icon_id == (info.get_icon().to_string() if info.get_icon() else "")):
+            img = icon_image(icon_id, info, 32)
+            img.set_valign(Gtk.Align.START)
+            grid.attach(img, 0, 0, 1, 2)
+        title = hc.label(plain(summary) or "Notification", "hc-nc-summary")
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        title.set_hexpand(True)
+        grid.attach(title, 1, 0, 1, 1)
+        grid.attach(hc.label(ago(seconds(ts)), "hc-nc-dim", xalign=1.0), 2, 0, 1, 1)
+        text = plain(body)
+        if text:
+            lbl = hc.label(text, "hc-nc-dim", wrap=True)
+            lbl.set_max_width_chars(34)
+            lbl.set_lines(4)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            grid.attach(lbl, 1, 1, 2, 1)
+        card = hc.add_class(Gtk.EventBox(), "hc-nc-card")
+        card.add(grid)
+        if info is not None:
+            card.set_tooltip_text(f"Open {info.get_display_name()}")
+            card.connect("button-release-event", lambda *_: (info.launch([], None), self.close()))
+        return card
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.NotificationCenter", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.window = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def do_command_line(self, cmd):
+        args = cmd.get_arguments()[1:]
+        page = "notifications" if "--notifications" in args else "today" if "--today" in args else None
+        if self.window is not None:  # a second click on the menu bar icon closes it
+            self.window.close()
+            return 0
+        try:  # or the panel already closed itself when that click took the focus away
+            if time.time() - os.path.getmtime(CLOSED_BY_ICON) < 4:
+                os.unlink(CLOSED_BY_ICON)
+                return 0
+        except OSError:
+            pass
+        self.window = NotificationCenter(self, page)
+        self.window.connect("destroy", lambda *_: setattr(self, "window", None))
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(hc.main(lambda: App().run(sys.argv), "halcyon-notifications"))

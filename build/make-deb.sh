@@ -27,6 +27,7 @@ find "$R" -type d -exec chmod 755 {} +
 find "$R" -type f -exec chmod 644 {} +
 chmod 755 "$R"/usr/bin/* "$R"/usr/lib/halcyon/installer/* "$R"/etc/grub.d/*
 find "$R/usr/lib/halcyon" -maxdepth 1 -type f ! -name '*.py' -exec chmod 755 {} +
+chmod 755 "$R"/usr/lib/halcyon/mac/*
 
 # The update source, once a signing key exists (build/make-signing-key.sh).
 if [ -s "$SRC/config/halcyon-archive-keyring.gpg" ]; then
@@ -56,7 +57,7 @@ INFO
 # Depends: the whole package set for this CPU, so a package Halcyon adds later is installed by
 # the update that needs it. Live-USB-only packages are left out (the installer removes them).
 deps="$(cat "$SRC/config/packages.list" "$SRC/config/packages-$ARCH.list" | sed 's/#.*//' | awk 'NF {print $1}' |
-  grep -vxE 'live-boot|live-config|live-config-systemd|live-tools|calamares' | sort -u | paste -sd, - | sed 's/,/, /g')"
+  grep -vxE 'live-boot|live-config|live-config-systemd|live-tools|calamares|squashfs-tools' | sort -u | paste -sd, - | sed 's/,/, /g')"
 mkdir -p "$R/DEBIAN"
 {
   echo "Package: halcyon-desktop"

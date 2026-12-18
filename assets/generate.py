@@ -89,6 +89,13 @@ CONTROL_CENTER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 
 """
 
 
+# Notification Center in the menu bar: a short list, three dots and three lines.
+NOTIFICATION_CENTER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+<g fill="INK"><circle cx="2.6" cy="3.5" r="1.35"/><circle cx="2.6" cy="8" r="1.35"/><circle cx="2.6" cy="12.5" r="1.35"/>
+<rect x="5.6" y="2.8" width="9" height="1.4" rx="0.7"/><rect x="5.6" y="7.3" width="9" height="1.4" rx="0.7"/>
+<rect x="5.6" y="11.8" width="9" height="1.4" rx="0.7"/></g></svg>
+"""
+
 SEARCH_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
   <circle cx="6.5" cy="6.5" r="4.6" fill="none" stroke="INK" stroke-width="1.6"/>
   <path d="M10 10 L14.5 14.5" stroke="INK" stroke-width="1.9" stroke-linecap="round"/>
@@ -401,6 +408,8 @@ def write_icons():
     for d in ("symbolic/apps", "scalable/apps"):
         with open(path(icons, f"{d}/halcyon-control-center-symbolic.svg"), "w") as f:
             f.write(CONTROL_CENTER_SVG)
+        with open(path(icons, f"{d}/halcyon-notification-center-symbolic.svg"), "w") as f:
+            f.write(NOTIFICATION_CENTER_SVG.replace("INK", "#2e3436"))
     for size in (48, 128, 256):
         render_svg(logo_svg(), size, path(icons, f"{size}x{size}/apps/halcyon-logo.png"))
     # Small icon themes layered on elementary: they hold the menu-bar glyphs, dark for the
@@ -439,6 +448,8 @@ Context=Places
             f.write(CONTROL_CENTER_SVG.replace("#2e3436", ink).replace('fill="#fff"', 'fill="' + ("#ffffff" if ink != "#f2f2f2" else "#2b2b2b") + '"'))
         with open(path(root, "scalable/apps/halcyon-search-symbolic.svg"), "w") as f:
             f.write(SEARCH_SVG.replace("INK", ink))
+        with open(path(root, "scalable/apps/halcyon-notification-center-symbolic.svg"), "w") as f:
+            f.write(NOTIFICATION_CENTER_SVG.replace("INK", ink))
         # off = outline only; none = on but not connected (all faint); 0-3 = signal strength
         for name, level in (("off", None), ("none", -1), ("0", 0), ("1", 1), ("2", 2), ("3", 3)):
             with open(path(root, f"scalable/apps/halcyon-wifi-{name}-symbolic.svg"), "w") as f:
@@ -715,12 +726,13 @@ def write_grub(night, logo_white):
     end.crop((h // 2, 0, h, h)).save(f"{theme}/select_e.png")
     Image.new("RGBA", (1, h), pill).save(f"{theme}/select_c.png")
 
-    names = {}
+    names, fonts = {}, {}
     src = FONT or find_font("DejaVuSans.ttf")
     for size in (14, 18):
         fn = os.path.join(out, f"halcyon-{size}.pf2")
         subprocess.run(["grub-mkfont", "-s", str(size), "-o", fn, src], check=True)
         names[size] = pf2_name(fn)
+        fonts[size] = fn
     with open(f"{theme}/theme.txt", "w") as f:
         f.write(f"""# Halcyon GRUB theme (generated)
 title-text: ""
@@ -749,6 +761,115 @@ terminal-font: "{names[14]}"
 
 + label {{
   top = 88%
+  left = 0
+  width = 100%
+  align = "center"
+  id = "__timeout__"
+  text = "Starting in %d seconds"
+  color = "#8a90a8"
+  font = "{names[14]}"
+}}
+""")
+    return fonts
+
+
+def drive_icon(size=96, badge=None):
+    """A plain internal drive, drawn here: a silver slab with a status light. badge: a picture
+    to put on its face (the Halcyon logo for Halcyon's own entries)."""
+    W = size * S
+    im = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    x0, y0, x1, y1 = int(W * 0.06), int(W * 0.30), int(W * 0.94), int(W * 0.74)
+    d.rounded_rectangle([x0, y0 + 3 * S, x1, y1 + 3 * S], radius=int(W * 0.07), fill=(0, 0, 0, 70))  # shadow
+    body = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+    grad = Image.new("RGBA", (1, y1 - y0), (0, 0, 0, 0))
+    for y in range(y1 - y0):
+        grad.putpixel((0, y), lerp(hexrgb("#f4f4f6"), hexrgb("#a9adb4"), y / (y1 - y0)))
+    body.paste(grad.resize((x1 - x0, y1 - y0)), (x0, y0))
+    mask = Image.new("L", (W, W), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([x0, y0, x1, y1], radius=int(W * 0.07), fill=255)
+    im.paste(body, (0, 0), mask)
+    d.rounded_rectangle([x0, y0, x1, y1], radius=int(W * 0.07), outline=(110, 114, 122, 255), width=S * 2)
+    seam = y0 + int((y1 - y0) * 0.72)
+    d.line([x0 + 4 * S, seam, x1 - 4 * S, seam], fill=(120, 124, 132, 160), width=S)
+    r = int(W * 0.022)
+    cx, cy = x1 - int(W * 0.09), seam + (y1 - seam) // 2
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(92, 214, 110, 255))
+    im = im.resize((size, size), Image.LANCZOS)
+    if badge is not None:
+        b = badge.resize((int(size * 0.30), int(size * 0.30)), Image.LANCZOS)
+        im.alpha_composite(b, ((size - b.width) // 2, int(size * 0.33)))
+    return im
+
+
+def write_startup_manager(night, logo, fonts):
+    """The boot menu of an installed Halcyon, in the style of a Mac's Startup Manager: a drive
+    icon for each system it can start (Halcyon, and anything else os-prober finds, such as
+    another Linux or Windows). /etc/default/grub.d/halcyon.cfg points GRUB at it."""
+    theme = os.path.join(ROOT, "usr/share/grub/themes/halcyon")
+    icons = os.path.join(theme, "icons")
+    os.makedirs(icons, exist_ok=True)
+    bg = night.resize((1920, 1200), Image.LANCZOS).convert("RGBA")
+    bg = Image.alpha_composite(bg, Image.new("RGBA", bg.size, (0, 0, 0, 140))).convert("RGB")
+    bg.save(f"{theme}/background.png")
+    for part in ("select_w.png", "select_e.png", "select_c.png"):
+        shutil.copy(os.path.join(OUT, "grub/theme", part), theme)
+    for size, fn in fonts.items():
+        shutil.copy(fn, theme)
+    plain = drive_icon()
+    plain.save(f"{icons}/os.png")
+    for cls in ("gnu-linux", "linux", "windows", "debian", "ubuntu", "osx", "unknown"):
+        shutil.copy(f"{icons}/os.png", f"{icons}/{cls}.png")
+    drive_icon(badge=logo).save(f"{icons}/halcyon.png")
+    # Recovery: the Halcyon drive with a small orange ring (a life preserver) in the corner.
+    rec = drive_icon(badge=logo)
+    ring = Image.new("RGBA", (40 * S, 40 * S), (0, 0, 0, 0))
+    rd = ImageDraw.Draw(ring)
+    rd.ellipse([2 * S, 2 * S, 38 * S, 38 * S], fill=(245, 130, 40, 255))
+    rd.ellipse([12 * S, 12 * S, 28 * S, 28 * S], fill=(0, 0, 0, 0))
+    for a in (45, 135, 225, 315):
+        ax, ay = 20 * S + 13 * S * math.cos(math.radians(a)), 20 * S + 13 * S * math.sin(math.radians(a))
+        rd.ellipse([ax - 4 * S, ay - 4 * S, ax + 4 * S, ay + 4 * S], fill=(255, 255, 255, 255))
+    rec.alpha_composite(ring.resize((40, 40), Image.LANCZOS), (54, 52))
+    rec.save(f"{icons}/halcyon-recovery.png")
+    names = {size: pf2_name(fn) for size, fn in fonts.items()}
+    with open(f"{theme}/theme.txt", "w") as f:
+        f.write(f"""# Halcyon Startup Manager (generated by assets/generate.py)
+title-text: ""
+desktop-image: "background.png"
+desktop-color: "#14161c"
+terminal-font: "GNU Unifont Regular 16"
+
++ boot_menu {{
+  left = 22%
+  width = 56%
+  top = 24%
+  height = 58%
+  item_font = "{names[18]}"
+  item_color = "#c9cddb"
+  selected_item_color = "#ffffff"
+  icon_width = 72
+  icon_height = 72
+  item_icon_space = 18
+  item_height = 84
+  item_padding = 12
+  item_spacing = 10
+  selected_item_pixmap_style = "select_*.png"
+  scrollbar = false
+}}
+
++ label {{
+  top = 86%
+  left = 0
+  width = 100%
+  align = "center"
+  text = "Choose a system with the arrow keys and press Return"
+  color = "#8a90a8"
+  font = "{names[14]}"
+}}
+
++ label {{
+  top = 90%
   left = 0
   width = 100%
   align = "center"
@@ -861,7 +982,8 @@ def main():
     day = Image.open(os.path.join(WALLPAPERS, "half-dome.jpg")).convert("RGB")
     write_xfwm4()
     write_plymouth(logo_white)
-    write_grub(night, logo_white)
+    fonts = write_grub(night, logo_white)
+    write_startup_manager(night, logo, fonts)
     write_calamares(day, logo)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import sounds

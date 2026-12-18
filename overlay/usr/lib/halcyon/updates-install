@@ -1,10 +1,36 @@
 #!/bin/sh
-# Settings > Software Update > Update Now: install every waiting update (Halcyon's and Debian's,
-# security fixes and kernels included). Run as root through pkexec.
-# Progress goes to stdout as apt status lines (pmstatus:/dlstatus:) for the progress bar.
+# Installs the waiting updates (Halcyon's and Debian's, security fixes and kernels included).
+# Run as root.
+#   updates-install            install now; progress on stdout as apt status lines
+#   updates-install --prepare  install at the next restart, like a Mac (halcyon-power update)
+#   updates-install --offline  that install: before the desktop starts, with a progress bar
+#                              (halcyon-offline-update.service), then restart again
 # Settings files you edited yourself are kept (--force-confold).
 export DEBIAN_FRONTEND=noninteractive
+set -- "$@" -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+case "$1" in
+--prepare)
+    [ -d /run/live/medium ] && { echo "Updates install once Halcyon is on this computer."; exit 1; }
+    # systemd sees this link at the next start-up and runs system-update.target instead of
+    # the desktop (systemd.offline-updates(7)).
+    ln -sfn /var/cache/apt/archives /system-update
+    exit 0 ;;
+--offline)
+    shift
+    rm -f /system-update /etc/system-update   # first, so a failed install can't repeat forever
+    plymouth change-mode --updates 2>/dev/null
+    plymouth display-message --text="Installing updates. Your computer will restart when it's done." 2>/dev/null
+    dpkg --configure -a >/var/log/halcyon-update.log 2>&1
+    # Only what was downloaded: no network is needed this early.
+    apt-get full-upgrade -y -q --no-download --ignore-missing "$@" -o APT::Status-Fd=3 \
+        3>&1 >>/var/log/halcyon-update.log 2>&1 |
+        while IFS=: read -r kind _ pct _; do
+            [ "$kind" = pmstatus ] && plymouth system-update --progress="${pct%%.*}" 2>/dev/null
+        done
+    rm -f /var/lib/halcyon/updates-ready
+    plymouth system-update --progress=100 2>/dev/null
+    sync
+    exec systemctl reboot ;;
+esac
 dpkg --configure -a >/dev/null 2>&1   # finish an update a power cut interrupted
-exec apt-get full-upgrade -y -q \
-  -o APT::Status-Fd=1 -o Dpkg::Use-Pty=0 \
-  -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+apt-get full-upgrade -y -q -o APT::Status-Fd=1 "$@" && rm -f /var/lib/halcyon/updates-ready /system-update

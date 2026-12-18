@@ -11,6 +11,11 @@ ACTIONS = {
     "shutdown": ("shut down your computer", "Shut Down", ["xfce4-session-logout", "--halt", "--fast"]),
     "logout": ("log out", "Log Out", ["xfce4-session-logout", "--logout", "--fast"]),
     "recovery": ("restart into Recovery", "Restart", ["pkexec", "/usr/lib/halcyon/reboot-to-recovery"]),
+    # Settings > Software Update and the "Updates Available" notification: the updates install
+    # during the restart, with a progress bar, then the computer restarts again.
+    "update": ("restart and install updates", "Restart",
+               ["sh", "-c", "pkexec /usr/lib/halcyon/updates-install --prepare && "
+                            "exec xfce4-session-logout --reboot --fast"]),
 }
 action = sys.argv[1] if len(sys.argv) > 1 else "shutdown"
 if action == "sleep":

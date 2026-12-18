@@ -22,8 +22,8 @@
       <property name="plugin-ids" type="array">
         <value type="int" value="1"/><value type="int" value="2"/><value type="int" value="3"/>
         <value type="int" value="4"/><value type="int" value="5"/><value type="int" value="6"/>
-        <value type="int" value="7"/><value type="int" value="10"/><value type="int" value="8"/>
-        <value type="int" value="9"/><value type="int" value="11"/>
+        <value type="int" value="7"/><value type="int" value="8"/><value type="int" value="9"/>
+        <value type="int" value="10"/><value type="int" value="11"/>
       </property>
     </property>
   </property>
@@ -76,6 +76,10 @@
       <property name="digital-time-font" type="string" value="Inter 10"/>
       <property name="tooltip-format" type="string" value="%A, %B %-d, %Y"/>
     </property>
-    <property name="plugin-11" type="string" value="notification-plugin"/>
+    <!-- Notification Center at the right end, like the Mac's menu bar -->
+    <property name="plugin-11" type="string" value="launcher">
+      <property name="items" type="array"><value type="string" value="halcyon-notifications.desktop"/></property>
+      <property name="show-label" type="bool" value="false"/>
+    </property>
   </property>
 </channel>

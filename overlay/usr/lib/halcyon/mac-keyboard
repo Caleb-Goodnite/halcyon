@@ -1,0 +1,24 @@
+#!/bin/sh
+# Apple keyboards already have Command and Option where a Mac has them. Before keyd starts, list
+# the ones plugged in (a MacBook's own keyboard included) so keyd gives them apple.conf instead
+# of the PC layout in default.conf.
+conf=/etc/keyd/apple.conf
+ids=$(awk '/^I:/ { v = ""; p = ""; for (i = 1; i <= NF; i++) { if ($i ~ /^Vendor=/) v = substr($i, 8); if ($i ~ /^Product=/) p = substr($i, 9) } }
+           /^B: KEY=/ && v == "05ac" { print v ":" p }' /proc/bus/input/devices | sort -u)
+if [ -z "$ids" ]; then
+    rm -f "$conf"
+    exit 0
+fi
+{
+    echo "# Made at start-up by /usr/lib/halcyon/mac-keyboard: the Apple keyboards plugged in."
+    echo "[ids]"
+    echo "$ids"
+    echo
+    echo "[main]"
+    echo "leftmeta = layer(meta_mac)"
+    echo "rightmeta = layer(meta_mac)"
+    echo "leftalt = layer(option_mac)"
+    echo
+    echo "include halcyon-mac"
+} > "$conf.new"
+if cmp -s "$conf.new" "$conf"; then rm -f "$conf.new"; else mv "$conf.new" "$conf"; fi

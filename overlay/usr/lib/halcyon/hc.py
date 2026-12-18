@@ -263,8 +263,31 @@ def bluetooth_state():
     return "Powered: yes" in run("bluetoothctl", "show")
 
 
+BACKLIGHT_DIR = "/sys/class/backlight"
+BACKLIGHT_ORDER = {"firmware": 0, "platform": 1, "raw": 2}
+
+
+def backlight_devices():
+    """The screen's backlight controls, the one most likely to work first (as GNOME orders them).
+    Many laptops list two, e.g. acpi_video0 and intel_backlight, and often only one of them works."""
+    try:
+        names = os.listdir(BACKLIGHT_DIR)
+    except OSError:
+        return []
+    return sorted(names, key=lambda n: (BACKLIGHT_ORDER.get(read(os.path.join(BACKLIGHT_DIR, n, "type")), 3), n))
+
+
+def set_backlight(percent):
+    """Set every backlight control, so the one that drives this screen changes whichever it is."""
+    for name in backlight_devices():
+        ok("brightnessctl", "-q", "-d", name, "set", f"{percent}%")
+
+
 def backlight():
-    out = run("brightnessctl", "-m", "-c", "backlight", "info")
+    devices = backlight_devices()
+    if not devices:
+        return None
+    out = run("brightnessctl", "-m", "-d", devices[0], "info")
     if not out:
         return None
     try:

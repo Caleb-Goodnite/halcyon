@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Notification Center
+Exec=halcyon-notifications
+Icon=halcyon-notification-center-symbolic
+Comment=Today's date and calendar, and the notifications you've received
+Categories=Utility;
+Terminal=false
+StartupNotify=false

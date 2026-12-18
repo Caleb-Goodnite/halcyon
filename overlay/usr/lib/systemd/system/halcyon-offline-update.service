@@ -1,0 +1,18 @@
+# Installs downloaded updates during a restart, before the desktop starts, with the start-up
+# progress bar on screen; then restarts. Runs only when /system-update exists
+# (updates-install --prepare), through systemd's offline-update mode.
+[Unit]
+Description=Install Halcyon updates
+DefaultDependencies=no
+Requires=sysinit.target dbus.socket
+After=sysinit.target dbus.socket systemd-journald.socket system-update-pre.target
+Before=shutdown.target system-update.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/halcyon/updates-install --offline
+FailureAction=reboot
+TimeoutSec=infinity
+
+[Install]
+WantedBy=system-update.target

@@ -6,4 +6,9 @@
   <property name="do-fadeout" type="bool" value="true"/>
   <property name="do-slideout" type="bool" value="true"/>
   <property name="do-not-disturb" type="bool" value="false"/>
+  <!-- Keep a history for Notification Center (halcyon-notifications). -->
+  <property name="notification-log" type="bool" value="true"/>
+  <property name="log-level" type="string" value="always"/>
+  <property name="log-max-size-enabled" type="bool" value="true"/>
+  <property name="log-max-size" type="uint" value="500"/>
 </channel>

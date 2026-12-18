@@ -7,5 +7,6 @@ icons=Halcyon; [ "$mode" = dark ] && icons=Halcyon-Dark
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/halcyon"
 mkdir -p "$cache"
 cat /usr/share/halcyon/rofi/colors-$mode.rasi /usr/share/halcyon/rofi/$style.rasi > "$cache/$style.rasi"
+# -sort: the best match first, like Spotlight ("Terminal" above apps that only mention terminals)
 exec rofi -show drun -modi drun -show-icons -icon-theme "$icons" -drun-display-format "{name}" \
-    -disable-history -no-lazy-grab -theme "$cache/$style.rasi"
+    -sort -sorting-method fzf -disable-history -no-lazy-grab -theme "$cache/$style.rasi"

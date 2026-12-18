@@ -10,5 +10,8 @@ case "$1 $2" in
     "time-sync off")    timedatectl set-ntp false ;;
     "startup-chime on")  rm -f /etc/halcyon/no-startup-chime ;;
     "startup-chime off") mkdir -p /etc/halcyon && touch /etc/halcyon/no-startup-chime ;;
-    *) echo "usage: $0 firewall|auto-updates|time-sync|startup-chime on|off" >&2; exit 2 ;;
+    # Settings > Keyboard: the Mac keyboard (⌘ beside the space bar, /etc/keyd)
+    "mac-keys on")      systemctl enable --now keyd ;;
+    "mac-keys off")     systemctl disable --now keyd ;;
+    *) echo "usage: $0 firewall|auto-updates|time-sync|startup-chime|mac-keys on|off" >&2; exit 2 ;;
 esac

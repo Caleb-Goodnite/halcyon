@@ -12,6 +12,7 @@ import math
 import os
 import pty
 import pwd
+import re
 import select
 import subprocess
 import sys
@@ -158,9 +159,67 @@ def set_wallpaper(path):
         xfconf("xfce4-desktop", p.replace("last-image", "image-style"), "int", "5")
 
 
+HOT_CORNERS_FILE = os.path.join(hc.CONFIG, "hot-corners.json")
+HOT_CORNER_ACTIONS = [("none", "—"), ("overview", "Overview"), ("apps", "Apps"),
+                      ("notifications", "Notification Center"), ("desktop", "Desktop"),
+                      ("lock", "Lock Screen"), ("display-sleep", "Put Display to Sleep")]
+
+
+def hot_corners(win):
+    """Hot Corners: a picture of the screen with a menu at each corner, like the Mac's sheet.
+    Each change is saved at once; Halcyon's agent picks it up from the file."""
+    try:
+        with open(HOT_CORNERS_FILE) as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except (OSError, ValueError):
+        cfg = {}
+    dlg = Gtk.Dialog(title="Hot Corners", transient_for=win, modal=True)
+    dlg.set_resizable(False)
+    dlg.add_button("OK", Gtk.ResponseType.OK).grab_default()
+    grid = Gtk.Grid(column_spacing=14, row_spacing=14)
+    grid.set_border_width(18)
+    grid.attach(hc.label("Move the pointer into a corner of the screen to start:", "hc-caption"), 0, 0, 3, 1)
+    current = xfconf("xfce4-desktop", monitor_props()[0]) if monitor_props() else ""
+    try:
+        pic = Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(current, 220, 138, False))
+    except (GLib.Error, TypeError):
+        pic = Gtk.Image.new_from_icon_name("preferences-desktop-wallpaper", Gtk.IconSize.DIALOG)
+        pic.set_pixel_size(96)
+    grid.attach(pic, 1, 1, 1, 2)
+
+    def save(combo, corner):
+        choice = combo.get_active_id()
+        if choice == "none":
+            cfg.pop(corner, None)
+        else:
+            cfg[corner] = choice
+        os.makedirs(hc.CONFIG, exist_ok=True)
+        tmp = HOT_CORNERS_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(cfg, f, indent=2)
+        os.replace(tmp, HOT_CORNERS_FILE)
+    for corner, col, row, valign in (("top-left", 0, 1, Gtk.Align.START), ("top-right", 2, 1, Gtk.Align.START),
+                                      ("bottom-left", 0, 2, Gtk.Align.END), ("bottom-right", 2, 2, Gtk.Align.END)):
+        combo = Gtk.ComboBoxText()
+        for key, text in HOT_CORNER_ACTIONS:
+            combo.append(key, text)
+        combo.set_active_id(cfg.get(corner) if cfg.get(corner) in dict(HOT_CORNER_ACTIONS) else "none")
+        combo.set_valign(valign)
+        combo.set_size_request(170, -1)
+        combo.connect("changed", save, corner)
+        grid.attach(combo, col, row, 1, 1)
+    dlg.get_content_area().pack_start(grid, True, True, 0)
+    dlg.show_all()
+    dlg.run()
+    dlg.destroy()
+
+
 def pane_desktop(win):
     flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.SINGLE, max_children_per_line=4,
-                       column_spacing=10, row_spacing=10, homogeneous=True, activate_on_single_click=True)
+                       column_spacing=10, row_spacing=10, homogeneous=True, activate_on_single_click=True,
+                       valign=Gtk.Align.START)  # rows keep their height instead of stretching to fill
     current = xfconf("xfce4-desktop", monitor_props()[0]) if monitor_props() else ""
     files = []
     for d in WALLPAPER_DIRS:
@@ -192,6 +251,8 @@ def pane_desktop(win):
     row = Gtk.Box(spacing=8)
     row.pack_start(button("Choose Picture…", choose), False, False, 0)
     row.pack_end(more("More Options…", "xfdesktop-settings"), False, False, 0)
+    corners = button("Hot Corners…", lambda: hot_corners(win))
+    row.pack_end(corners, False, False, 0)
     return page(hc.label("Halcyon's pictures and the ones in your Pictures folder:", "hc-caption"), scroller, row)
 
 
@@ -245,7 +306,7 @@ def pane_displays(win):
     level = hc.backlight()
     if level is not None:
         rows.append(("Brightness", slider(3, 100, level,
-                                         lambda v: hc.ok("brightnessctl", "-q", "-c", "backlight", "set", f"{v}%"),
+                                         lambda v: hc.set_backlight(v),
                                          marks=[(3, "☼"), (100, "☀")])))
     else:
         rows.append(("Brightness", note("This display's brightness is set with its own buttons.")))
@@ -283,6 +344,44 @@ def pane_battery(win):
                 note("Low Power Mode lowers processor speed, turns off animations and blur, and saves power on "
                      "Wi-Fi, disks and USB. It turns on by itself at 20% and off again when you plug in."),
                 more("Sleep and Lid Options…", "xfce4-power-manager-settings"))
+
+
+MAC_SHORTCUTS = [
+    ("⌘C  ⌘V  ⌘X", "Copy, paste, cut"), ("⌘Z  ⇧⌘Z", "Undo, redo"), ("⌘A", "Select all"),
+    ("⌘S", "Save"), ("⌘W", "Close the window or tab"), ("⌘Q", "Quit the app"),
+    ("⌘Tab", "Switch apps"), ("⌘Space", "Search"), ("⌘H  ⌘M", "Hide, minimize"),
+    ("⌃↑", "Overview of every window"), ("⌥⌘Esc", "Force Quit"), ("⌃⌘Q", "Lock the screen"),
+    ("⇧⌘3  ⇧⌘4  ⇧⌘5", "Screenshot: screen, area, options"), ("⌘←  ⌘→", "Start or end of the line"),
+    ("⌥←  ⌥→", "Move by a word"), ("Space (in Files)", "Quick View"),
+]
+
+
+def pane_keyboard(win):
+    on = hc.run("systemctl", "is-enabled", "keyd") == "enabled"
+
+    def toggle(sw, active):
+        if not hc.ok("pkexec", "/usr/lib/halcyon/system-setting", "mac-keys", "on" if active else "off", timeout=120):
+            sw.handler_block_by_func(changed)
+            sw.set_active(not active)
+            sw.handler_unblock_by_func(changed)
+
+    def changed(sw, _p):
+        toggle(sw, sw.get_active())
+    mac = Gtk.Switch(active=on)
+    mac.set_halign(Gtk.Align.START)
+    mac.connect("notify::active", changed)
+    grid = Gtk.Grid(column_spacing=24, row_spacing=6, halign=Gtk.Align.CENTER)
+    for i, (keys, what) in enumerate(MAC_SHORTCUTS):
+        k = hc.label(keys)
+        k.set_xalign(1)
+        grid.attach(k, (i % 2) * 2, i // 2, 1, 1)
+        grid.attach(hc.label(what, "hc-caption"), (i % 2) * 2 + 1, i // 2, 1, 1)
+    return page(form([("Mac keyboard", mac)]),
+                note("On a PC keyboard, the key beside the space bar (Alt) becomes Command ⌘ and the Windows key "
+                     "becomes Option ⌥, where a Mac has them. Control stays Control. Apple keyboards keep their "
+                     "keys as printed."),
+                grid,
+                more("Layout and Shortcuts…", "xfce4-keyboard-settings"))
 
 
 def pane_sound(win):
@@ -400,6 +499,101 @@ def pane_datetime(win):
     clock = check("Use a 24-hour clock", h24,
                   lambda on: xfconf("xfce4-panel", CLOCK, "string", "%a %H:%M" if on else "%a %-I:%M %p"))
     return page(now, form([("", auto), ("Time zone", zones), ("Menu bar", clock)]))
+
+
+GRUB_CFG = "/boot/grub/grub.cfg"
+STARTUP_HELPER = "/usr/lib/halcyon/startup-disk"
+
+
+def startup_systems():
+    """The systems in the boot menu: [(id, name, where, is_halcyon)], Halcyon first."""
+    text = hc.read(GRUB_CFG)
+    found = []
+    for m in re.finditer(r"^menuentry '((?:[^']|'\\'')*)'([^{]*?)\$menuentry_id_option '([^']+)'", text, re.M):
+        title, opts, entry_id = m.group(1).replace("'\\''", "'"), m.group(2), m.group(3)
+        if "--class os" not in opts and not entry_id.startswith(("gnulinux", "osprober")):
+            continue  # firmware settings, memory test
+        mine = "--class halcyon" in opts
+        where = ""
+        named = re.match(r"(.*?) \(on (/dev/[^)]+)\)$", title)
+        if named:
+            title, where = named.group(1), named.group(2)
+        if mine:
+            title, where = "Halcyon OS", hc.run("findmnt", "-no", "SOURCE", "/")
+        found.append((entry_id, title, where.replace("/dev/", ""), mine))
+    found.sort(key=lambda e: not e[3])
+    return found
+
+
+def saved_startup():
+    for line in hc.read("/boot/grub/grubenv").splitlines():
+        if line.startswith("saved_entry="):
+            return line.split("=", 1)[1]
+    return ""
+
+
+def pane_startup(win):
+    if os.path.isdir("/run/live") or not os.path.exists(GRUB_CFG):
+        return page(note("Startup Disk chooses which system this computer starts up from. It's available once "
+                         "Halcyon is installed on the computer's disk."))
+    systems = startup_systems()
+    if not systems:
+        return page(note("Halcyon couldn't read the list of systems on this computer."))
+    current = saved_startup()
+    if current not in [s[0] for s in systems]:
+        current = systems[0][0]
+    flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.SINGLE, max_children_per_line=5, column_spacing=18,
+                       row_spacing=12, homogeneous=True, activate_on_single_click=True)
+    flow.set_halign(Gtk.Align.START)
+    status = hc.label("", "hc-caption", wrap=True)
+    children = {}
+    for entry_id, name, where, mine in systems:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.set_border_width(6)
+        img = Gtk.Image.new_from_icon_name("halcyon-logo" if mine else "drive-harddisk", Gtk.IconSize.DIALOG)
+        img.set_pixel_size(64)
+        box.pack_start(img, False, False, 0)
+        lbl = hc.label(name, xalign=0.5)
+        lbl.set_max_width_chars(16)
+        lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        box.pack_start(lbl, False, False, 0)
+        box.pack_start(hc.label(where, "hc-caption", xalign=0.5), False, False, 0)
+        child = Gtk.FlowBoxChild()
+        child.add(box)
+        child.entry = (entry_id, name, where)
+        flow.add(child)
+        children[entry_id] = child
+
+    def describe(entry):
+        _id, name, where = entry
+        status.set_text(f"You have selected {name}" + (f" on {where}." if where else "."))
+    chosen = [current]
+
+    def activated(_flow, child):
+        entry_id = child.entry[0]
+        if entry_id == chosen[0]:
+            return
+        if hc.ok("pkexec", STARTUP_HELPER, "set", entry_id, timeout=120):
+            chosen[0] = entry_id
+            describe(child.entry)
+        else:
+            flow.select_child(children[chosen[0]])
+    flow.select_child(children[current])
+    describe(children[current].entry)
+    flow.connect("child-activated", activated)
+
+    def restart():
+        entry = children[chosen[0]].entry
+        answer = hc.alert("Are you sure you want to restart the computer now?",
+                          f"It will start up using {entry[1]}.", ("Cancel", "Restart"), default="Restart",
+                          icon="system-reboot", parent=win)
+        if answer == "Restart":
+            hc.spawn("pkexec", STARTUP_HELPER, "restart", chosen[0])
+    row = Gtk.Box(spacing=8)
+    row.pack_end(button("Restart…", restart), False, False, 0)
+    return page(hc.label("Select the system you want to use to start up your computer:", "hc-caption"), flow, status,
+                note("To choose just this once, hold Option (Alt) while the computer starts: Halcyon shows every "
+                     "system on the computer, and you pick one with the arrow keys and Return."), row)
 
 
 def pane_update(win):
@@ -913,25 +1107,34 @@ class UpdatePane(Gtk.Box):
 
     def check(self):
         self.busy("Checking for updates…")
-        self.run_root("/usr/lib/halcyon/updates-check", lambda _l: self.progress.pulse(), self.checked)
+
+        def line(text):
+            parts = text.split(":")
+            if parts[0] == "dlstatus" and len(parts) >= 4:
+                try:
+                    self.progress.set_fraction(float(parts[2]) / 100)
+                except ValueError:
+                    return
+                self.status.set_text("Downloading updates…")
+            else:
+                self.progress.pulse()
+        self.run_root("/usr/lib/halcyon/updates-check", line, self.checked)
         return False
 
     def checked(self, ok, err):
         self.progress.hide()
         self.action.set_sensitive(True)
+        self.action.set_label("Check Now")
         if not ok:
             self.status.set_text("Couldn't check for updates. Are you connected to the internet?")
-            self.action.set_label("Check Now")
             return
-        self.pending = [l.split("/")[0] for l in hc.run("apt", "list", "--upgradable", timeout=20).splitlines()
-                        if "/" in l and not l.startswith("Listing")]
+        self.pending = hc.read("/var/lib/halcyon/updates-ready").split()
         if not self.pending:
             self.status.set_text("Your computer is up to date.")
             self.details.set_text("")
-            self.action.set_label("Check Now")
             return
         n = len(self.pending)
-        self.status.set_markup(f"<b>{n} update{'s' if n != 1 else ''} available</b>")
+        self.status.set_markup(f"<b>{n} update{'s' if n != 1 else ''} ready to install</b>")
         lines = []
         if "halcyon-desktop" in self.pending:
             notes = [l.strip()[2:] for l in hc.run("apt-cache", "show", "--no-all-versions", "halcyon-desktop").splitlines()
@@ -941,50 +1144,30 @@ class UpdatePane(Gtk.Box):
         others = [p for p in self.pending if p != "halcyon-desktop"]
         if others:
             lines.append(f"Debian updates ({len(others)}): " + ", ".join(others[:12]) + (" …" if len(others) > 12 else ""))
+        if os.path.isdir("/run/live/medium"):
+            lines.append("Updates install once Halcyon is on this computer (Install Halcyon on the desktop).")
+        else:
+            lines.append("They install while your computer restarts, which takes a minute or two.")
+            self.action.set_label("Restart to Update")
         self.details.set_text("\n".join(lines))
-        self.action.set_label("Update Now")
 
     def on_action(self):
-        if self.action.get_label() != "Update Now":
-            self.check()
-            return
-        self.busy("Installing updates…")
-        self.progress.set_fraction(0)
-
-        def line(text):
-            parts = text.split(":")
-            if parts[0] in ("pmstatus", "dlstatus") and len(parts) >= 4:
-                try:
-                    pct = float(parts[2]) / 100
-                except ValueError:
-                    return
-                self.progress.set_fraction(pct * 0.3 if parts[0] == "dlstatus" else 0.3 + pct * 0.7)
-                self.status.set_text(("Downloading" if parts[0] == "dlstatus" else "Installing") + "…  " + parts[3][:60])
-        self.run_root("/usr/lib/halcyon/updates-install", line, self.installed)
-
-    def installed(self, ok, err):
-        self.progress.hide()
-        self.action.set_sensitive(True)
-        self.action.set_label("Check Now")
-        if ok:
-            reboot = os.path.exists("/run/reboot-required") or os.path.exists("/var/run/reboot-required")
-            self.status.set_text("Updates installed." + (" Restart to finish." if reboot else ""))
-            self.details.set_text("")
+        if self.action.get_label() == "Restart to Update":
+            hc.spawn("halcyon-power", "update")
         else:
-            self.status.set_text("Some updates couldn't be installed.")
-            self.details.set_text(err)
+            self.check()
 
 
 # (section, id, title, icon names to try, search words, builder or command)
 PANES = [
     ("personal", "general", "General", ["preferences-system"], "appearance dark light theme effects", pane_general),
-    ("personal", "desktop", "Desktop", ["preferences-desktop-wallpaper"], "wallpaper background picture", pane_desktop),
+    ("personal", "desktop", "Desktop", ["preferences-desktop-wallpaper"], "wallpaper background picture hot corners", pane_desktop),
     ("personal", "dock", "Dock", ["preferences-desktop-theme", "preferences-desktop"], "dock size magnification hide", pane_dock),
     ("personal", "notifications", "Notifications", ["preferences-system-notifications"], "do not disturb alerts", pane_notifications),
     ("personal", "privacy", "Privacy & Security", ["security-high"], "firewall camera microphone permissions", ("halcyon-privacy",)),
     ("hardware", "displays", "Displays", ["preferences-desktop-display"], "brightness resolution monitor screen", pane_displays),
     ("hardware", "battery", "Battery", ["battery", "preferences-system-power"], "energy low power sleep lid", pane_battery),
-    ("hardware", "keyboard", "Keyboard", ["preferences-desktop-keyboard"], "shortcuts layout typing", ("xfce4-keyboard-settings",)),
+    ("hardware", "keyboard", "Keyboard", ["preferences-desktop-keyboard"], "shortcuts layout typing command option mac", pane_keyboard),
     ("hardware", "mouse", "Mouse", ["input-mouse"], "pointer cursor speed", ("xfce4-mouse-settings",)),
     ("hardware", "trackpad", "Trackpad", ["input-touchpad"], "touchpad tap scroll", ("xfce4-mouse-settings",)),
     ("hardware", "sound", "Sound", ["preferences-desktop-sound", "audio-speakers"], "volume speaker microphone output input", pane_sound),
@@ -993,6 +1176,8 @@ PANES = [
     ("system", "users", "Users & Groups", ["system-users", "preferences-system-users", "avatar-default"],
      "accounts people password login picture administrator", pane_users),
     ("system", "datetime", "Date & Time", ["preferences-system-time"], "clock time zone 24-hour", pane_datetime),
+    ("system", "startup", "Startup Disk", ["drive-harddisk-system", "drive-harddisk"],
+     "boot dual glass windows linux restart operating system option", pane_startup),
     ("system", "update", "Software Update", ["system-software-update"], "updates upgrade security", pane_update),
     ("system", "defaults", "Default Apps", ["preferences-desktop-default-applications"], "browser mail open with", ("xfce4-mime-settings",)),
     ("system", "accessibility", "Accessibility", ["preferences-desktop-accessibility"], "zoom contrast keys", ("xfce4-accessibility-settings",)),

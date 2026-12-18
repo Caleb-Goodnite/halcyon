@@ -1,4 +1,5 @@
-"""Halcyon's system sounds, synthesized from scratch (no samples, nothing borrowed).
+"""Halcyon's system sounds, synthesized from scratch (no samples, nothing borrowed), plus the
+startup sound, which is a recording (see RECORDED).
 
 Writes a freedesktop.org sound theme ("Halcyon") of short WAV files named after the standard
 event IDs, so GTK apps, the volume keys, notifications and Halcyon's own tools all find them
@@ -9,6 +10,7 @@ through libcanberra. Run on its own to listen to them:
 import math
 import os
 import random
+import shutil
 import struct
 import sys
 import wave
@@ -187,24 +189,6 @@ def low_battery():
     return normalize(mix((0, glass(880, 0.3, 0.09)), (0.16, glass(880, 0.4, 0.12))), -6)
 
 
-def startup():
-    """The startup chord: a slow, open D-major-ninth bloom with a little shimmer on top.
-    Soft attack and long tail, so it greets rather than announces."""
-    d = 3.4
-    notes = (146.83, 220.0, 293.66, 369.99, 440.0, 659.26)
-    harm = ((1, 1.0), (2, 0.42), (3, 0.18), (4, 0.08), (5, 0.03))
-    tracks = []
-    for k, f in enumerate(notes):
-        for dt in (-0.0018, 0.0018):
-            s = tone(f, d, harm, decay=1.35 - 0.1 * k, attack=0.07, detune=dt, gain=0.55 / (1 + 0.15 * k))
-            tracks.append((0.012 * k, s))
-    tracks.append((0.16, glass(1318.5, 2.2, 0.9, 0.16)))
-    tracks.append((0.22, glass(1760.0, 2.0, 0.8, 0.10)))
-    body = mix(*tracks)
-    body = biquad(body, "lowpass", 5200)
-    return normalize(envelope(body, lambda t: min(1.0, (d - t) / 0.4)), -5)
-
-
 SOUNDS = {
     "bell": alert, "dialog-warning": alert, "dialog-error": alert,
     "dialog-information": notification, "message-new-instant": notification, "message": notification,
@@ -215,8 +199,12 @@ SOUNDS = {
     "device-added": lambda: two_tone(659.26, 987.77), "device-removed": lambda: two_tone(987.77, 659.26),
     "power-plug": lambda: two_tone(783.99, 1174.66), "power-unplug": lambda: two_tone(1174.66, 783.99),
     "battery-low": low_battery, "battery-caution": low_battery,
-    "system-bootup": startup,
 }
+
+# Sounds made outside this file, copied in as they are (relative to this folder).
+# The startup sound is Halcyon's own, made for it (the original is sounds/startup.mp3;
+# startup.wav is that file decoded, with the silence before and after it trimmed).
+RECORDED = {"system-bootup": "sounds/startup.wav"}
 
 INDEX = """[Sound Theme]
 Name=Halcyon
@@ -245,6 +233,12 @@ def write_theme(root):
             continue
         first[fn] = name
         write_wav(target, fn())
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name, rel in RECORDED.items():
+        target = os.path.join(base, "stereo", name + ".wav")
+        if os.path.lexists(target):
+            os.remove(target)
+        shutil.copyfile(os.path.join(here, rel), target)
     return base
 
 

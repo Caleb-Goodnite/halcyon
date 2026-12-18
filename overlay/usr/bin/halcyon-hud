@@ -34,7 +34,7 @@ def change(kind, how):
             return None
         target = now + 100 / STEPS if how == "up" else now - 100 / STEPS
         target = max(1, min(100, round(target)))
-        hc.ok("brightnessctl", "-q", "-c", "backlight", "set", f"{target}%")
+        hc.set_backlight(target)
         level = (hc.backlight() or target) / 100
         return level, "display-brightness-symbolic", False
     vol, muted = hc.volume()

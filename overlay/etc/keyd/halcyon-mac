@@ -1,0 +1,68 @@
+# Halcyon's Mac keyboard: what Command (⌘) and Option (⌥) do. keyd (keyd.rvaiya) reads this
+# through default.conf (PC keyboards) and apple.conf (Apple keyboards), which say which physical
+# keys are Command and Option. Settings > Keyboard turns it off.
+
+# Command: keys act with Control, the way PC apps expect, so ⌘C copies, ⌘S saves, ⌘W closes.
+# The desktop's own shortcuts go to the desktop (Super) instead.
+[meta_mac:C]
+space = M-space
+tab = swapm(app_switch, M-tab)
+grave = M-grave
+q = M-q
+h = M-h
+m = M-m
+# Copy, paste and cut with the keys every app knows, Terminal included
+c = C-insert
+v = S-insert
+x = S-delete
+# Start and end of the line and of the document
+left = home
+right = end
+up = C-home
+down = C-end
+# Back and forward (Horizon, Files)
+leftbrace = A-left
+rightbrace = A-right
+
+# ⌘Tab: the app switcher stays open while ⌘ is held; ` goes back
+[app_switch:M]
+grave = M-S-tab
+
+[option_mac:A]
+# ⌥← ⌥→ move a word; ⌥⌫ deletes one
+left = C-left
+right = C-right
+backspace = C-backspace
+delete = C-delete
+
+[meta_mac+shift]
+# ⇧⌘3 / 4 / 5 screenshots
+3 = M-S-3
+4 = M-S-4
+5 = M-S-5
+left = S-home
+right = S-end
+up = C-S-home
+down = C-S-end
+
+[option_mac+shift]
+left = C-S-left
+right = C-S-right
+
+[meta_mac+control]
+# ⌃⌘Q lock the screen, ⌃⌘F full screen
+q = C-M-q
+f = C-M-f
+# Text consoles, as Control-Alt-F1... would on a PC
+f1 = C-A-f1
+f2 = C-A-f2
+f3 = C-A-f3
+f4 = C-A-f4
+f5 = C-A-f5
+f6 = C-A-f6
+f7 = C-A-f7
+
+[meta_mac+option_mac]
+# ⌥⌘Esc Force Quit, ⌥⌘Space a Files window
+esc = M-A-esc
+space = M-e

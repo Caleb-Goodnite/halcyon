@@ -67,7 +67,9 @@ update_rootfs() {
     mount_chroot
     cp /etc/resolv.conf "$R/etc/resolv.conf"
     local apt="chroot $R env DEBIAN_FRONTEND=noninteractive apt-get -y -o APT::Install-Recommends=false"
-    $apt update -qq
+    # Debian's lists only: the image's own Halcyon update source (from halcyon-desktop) isn't
+    # needed here, and before the first update is published it has nothing to list.
+    $apt update -qq -o Dir::Etc::SourceParts=/nonexistent
     # A customize run that needed packages not installed yet leaves halcyon-desktop half-configured,
     # which makes apt refuse everything. Take it out; the customize stage installs it again.
     if ! chroot "$R" dpkg-query -W -f='${Status}' halcyon-desktop 2>/dev/null | grep -q "ok installed"; then

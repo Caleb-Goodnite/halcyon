@@ -22,6 +22,8 @@ LOGO=halcyon-logo
 HOME_URL="https://github.com/Caleb-Goodnite/halcyon-releases"
 OS
 printf 'Halcyon OS %s \\n \\l\n\n' "$RELEASE" > /etc/issue
+b=/etc/calamares/branding/halcyon/branding.desc
+[ -f "$b" ] && sed -i -E "s/^( *(shortV|v)ersion: ).*/\\1$RELEASE/; s/^( *(shortV|v)ersionedName: .*) [0-9.]+\$/\\1 $RELEASE/" "$b"
 
 # xfdesktop falls back to its own pictures; point them all at Halcyon's wallpaper.
 for f in /usr/share/backgrounds/xfce/*; do
@@ -71,6 +73,14 @@ hide_app org.gnome.Shotwell-Viewer xfce-settings-manager rofi rofi-theme-selecto
     xfce4-mail-reader xfce4-terminal-emulator thunar-bulk-rename xfce4-session-logout nm-applet
 update-desktop-database -q /usr/local/share/applications /usr/share/applications 2>/dev/null || true
 
+# The Mac's Terminal commands: open, pbcopy, pbpaste, caffeinate, sw_vers, afplay, screencapture.
+# Installed as alternatives, so a Debian package with a command of the same name can still take over
+# (open replaces xdg-open's, which only opens files; ours also takes -a App, -e, -t and -R).
+for t in /usr/lib/halcyon/mac/*; do
+    n=$(basename "$t")
+    update-alternatives --quiet --install "/usr/bin/$n" "$n" "$t" 60 >/dev/null 2>&1 || true
+done
+
 # Caches and defaults
 for t in hicolor Halcyon Halcyon-Dark; do gtk-update-icon-cache -q -f "/usr/share/icons/$t" 2>/dev/null || true; done
 dconf update 2>/dev/null || true
@@ -85,11 +95,17 @@ once_enable() {
 once_enable halcyon-startup-chime.service
 once_enable halcyon-user-pictures.service
 once_enable halcyon-shutdown-check.service
+once_enable halcyon-offline-update.service
+once_enable halcyon-updates.timer
+# The Mac keyboard's settings (/etc/keyd) may arrive after keyd started: read them again.
+systemctl try-restart keyd.service >/dev/null 2>&1 || true
 /usr/lib/halcyon/assign-user-pictures || true
-# Recovery (Control-H at start-up) is an entry in the boot menu: rebuild the menu once so an
-# update brings it. Not in an image build or on the live USB, which have their own menus.
+# Recovery (Control-H at start-up) and the Startup Manager (Option at start-up, Halcyon's boot
+# menu theme) live in the boot menu: rebuild the menu once so an update brings them. Not in an
+# image build or on the live USB, which have their own menus.
 if [ -s /boot/grub/grub.cfg ] && [ ! -d /run/live ] && ! systemd-detect-virt --chroot -q 2>/dev/null &&
-   command -v update-grub >/dev/null && ! grep -q halcyon-recovery /boot/grub/grub.cfg; then
+   command -v update-grub >/dev/null &&
+   { ! grep -q halcyon-recovery /boot/grub/grub.cfg || ! grep -q 'keystatus --alt' /boot/grub/grub.cfg; }; then
     update-grub >/dev/null 2>&1 || true
 fi
 # The crash reporter's kernel setting is applied at every boot from /etc/sysctl.d; apply it now

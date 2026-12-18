@@ -11,7 +11,8 @@ case "${1:-full}" in
 esac
 tmp=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/halcyon-shot.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
-xfce4-screenshooter $flag -s "$tmp" >/dev/null 2>&1
+# A file name, not a folder: given a folder, the tool asks where to save instead of saving.
+xfce4-screenshooter $flag -s "$tmp/shot.png" >/dev/null 2>&1
 shot=$(find "$tmp" -type f -name '*.png' | head -n 1)
 [ -n "$shot" ] || exit 0                         # cancelled (Esc while dragging out an area)
 desk=$(xdg-user-dir DESKTOP 2>/dev/null)

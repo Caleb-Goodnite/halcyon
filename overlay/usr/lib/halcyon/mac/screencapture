@@ -1,0 +1,18 @@
+#!/bin/sh
+# screencapture: take a screenshot from Terminal, like the Mac's.
+#   screencapture FILE        the whole screen, saved to FILE
+#   screencapture -i FILE     drag out an area (or click a window) first
+#   screencapture -c          to the clipboard instead of a file
+#   screencapture -T SECONDS  wait first.  -x: no sound
+area=0 clip=0 delay=0 quiet=0
+while getopts "icxT:h" o; do
+    case "$o" in i) area=1 ;; c) clip=1 ;; x) quiet=1 ;; T) delay="$OPTARG" ;;
+        *) sed -n '2,6s/^# \{0,1\}//p' "$0" >&2; exit 1 ;; esac
+done
+shift $((OPTIND - 1))
+[ $# -gt 0 ] || [ "$clip" = 1 ] || { echo "screencapture: give a file name, or -c for the clipboard" >&2; exit 1; }
+set -- ${1:+"$(realpath -m "$1")"}
+args="-d $delay"
+[ "$area" = 1 ] && args="$args -r" || args="$args -f"
+if [ "$clip" = 1 ]; then xfce4-screenshooter $args -c; else xfce4-screenshooter $args -s "$1"; fi
+[ "$quiet" = 1 ] || [ "$clip" = 1 ] || [ ! -e "${1:-}" ] || canberra-gtk-play -i screen-capture 2>/dev/null &

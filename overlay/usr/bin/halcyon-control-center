@@ -177,7 +177,7 @@ class ControlCenter(Gtk.ApplicationWindow):
         self.refresh()
 
     def set_brightness(self, value):
-        hc.ok("brightnessctl", "-q", "-c", "backlight", "set", f"{max(value, 3)}%")
+        hc.set_backlight(max(value, 3))
 
     def set_volume(self, value):
         hc.ok("wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", f"{value / 100:.2f}")

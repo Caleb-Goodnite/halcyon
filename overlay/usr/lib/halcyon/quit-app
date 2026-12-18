@@ -1,0 +1,13 @@
+#!/bin/sh
+# ⌘Q: quit the app in front, every window of it, the way a Mac does. Each window is asked to
+# close (unsaved work still asks first). The desktop, menu bar and Dock can't be quit.
+win=$(xdotool getactivewindow 2>/dev/null) || exit 0
+class=$(xprop -id "$win" WM_CLASS 2>/dev/null | sed -n 's/.*= "\([^"]*\)", "\([^"]*\)"$/\2/p')
+case "$class" in ""|Xfdesktop|Xfce4-panel|Halcyon-dock|halcyon-dock|Wrapper-2.0) exit 0 ;; esac
+pid=$(xdotool getwindowpid "$win" 2>/dev/null)
+if [ -n "$pid" ]; then
+    # every window of the same program
+    wmctrl -lp | awk -v p="$pid" '$3 == p { print $1 }' | while read -r w; do wmctrl -ic "$w"; done
+else
+    wmctrl -ic "$win"
+fi

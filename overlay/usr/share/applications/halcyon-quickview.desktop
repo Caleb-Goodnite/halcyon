@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Quick View
+Exec=halcyon-quickview %F
+Icon=view-reveal-symbolic
+Comment=See what's in a file without opening it
+Categories=Utility;
+NoDisplay=true
+Terminal=false
+StartupNotify=false

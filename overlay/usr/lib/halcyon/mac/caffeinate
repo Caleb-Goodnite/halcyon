@@ -1,0 +1,60 @@
+#!/usr/bin/python3
+"""caffeinate: keep the computer awake, like the Mac's.
+
+    caffeinate                 until you press Control-C
+    caffeinate -t SECONDS      for that long
+    caffeinate COMMAND...      while the command runs
+    caffeinate -w PID          until that process ends
+    -d also keeps the display on. (-i, -m, -s and -u are accepted; the computer always stays awake.)
+"""
+import argparse
+import subprocess
+import sys
+
+from gi.repository import Gio, GLib
+
+p = argparse.ArgumentParser(prog="caffeinate", description="Keep the computer awake.")
+p.add_argument("-d", action="store_true", help="keep the display on too")
+for flag in "imsu":
+    p.add_argument("-" + flag, action="store_true", help=argparse.SUPPRESS)
+p.add_argument("-t", type=float, metavar="SECONDS", help="stay awake this long")
+p.add_argument("-w", type=int, metavar="PID", help="stay awake until this process ends")
+p.add_argument("command", nargs=argparse.REMAINDER, help="stay awake while this runs")
+a = p.parse_args()
+
+if a.command:
+    child, why = a.command, "caffeinate: " + " ".join(a.command)
+elif a.w:
+    child, why = ["sh", "-c", f"while kill -0 {a.w} 2>/dev/null; do sleep 2; done"], f"caffeinate -w {a.w}"
+else:
+    child, why = ["sleep", str(a.t) if a.t else "infinity"], "caffeinate"
+
+# The session's power manager sleeps the computer when it's idle; ask it not to while we run
+# (it lets go by itself when this program ends).
+try:
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    bus.call_sync("org.freedesktop.PowerManagement", "/org/freedesktop/PowerManagement/Inhibit",
+                  "org.freedesktop.PowerManagement.Inhibit", "Inhibit", GLib.Variant("(ss)", ("caffeinate", why)),
+                  GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 2000, None)
+except GLib.Error:
+    pass
+
+restore = None
+if a.d:
+    try:
+        q = subprocess.run(["xset", "q"], capture_output=True, text=True, timeout=3).stdout
+        timeout = next((ln.split()[1] for ln in q.splitlines() if "timeout:" in ln), "600")
+        restore = (timeout, "DPMS is Enabled" in q)
+        subprocess.run(["xset", "s", "off", "-dpms"], timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        restore = None
+
+status = 0
+try:
+    status = subprocess.call(["systemd-inhibit", "--what=idle:sleep", "--who=caffeinate", f"--why={why}"] + child)
+except KeyboardInterrupt:
+    status = 130
+finally:
+    if restore:
+        subprocess.run(["xset", "s", restore[0]] + (["+dpms"] if restore[1] else []), timeout=3)
+sys.exit(status)

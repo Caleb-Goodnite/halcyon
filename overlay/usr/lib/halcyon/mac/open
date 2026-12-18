@@ -1,0 +1,60 @@
+#!/bin/sh
+# open: the Mac's open command. Opens files, folders and web addresses in their usual apps.
+#   open FILE|FOLDER|URL...      in the app that normally opens it
+#   open -a APP [FILE...]        in (or just start) the named app: open -a Horizon, open -a "Text Editor"
+#   open -e FILE...              in the Text Editor
+#   open -t FILE...              in the default text editor
+#   open -R FILE                 show it selected in Files
+usage() { sed -n '2,7s/^# \{0,1\}//p' "$0" >&2; exit 1; }
+app="" mode=""
+while getopts "a:etRh" o; do
+    case "$o" in
+        a) app="$OPTARG" ;; e) mode=edit ;; t) mode=text ;; R) mode=reveal ;; *) usage ;;
+    esac
+done
+shift $((OPTIND - 1))
+[ $# -gt 0 ] || [ -n "$app" ] || usage
+bg() { setsid -f "$@" >/dev/null 2>&1 </dev/null; }
+
+if [ -n "$app" ]; then
+    # Find the app by its name in the app grid, its desktop file or its command, and open the
+    # files (if any) with it.
+    python3 -I - "$app" "$@" <<'PY' && exit 0
+import os, sys
+from gi.repository import Gio, GLib
+want = sys.argv[1].lower().removesuffix(".app")
+files = [a if "://" in a else Gio.File.new_for_path(os.path.abspath(a)).get_uri() for a in sys.argv[2:]]
+for a in Gio.AppInfo.get_all():
+    names = {(a.get_display_name() or "").lower(), (a.get_name() or "").lower(),
+             (a.get_id() or "").lower().removesuffix(".desktop"), (a.get_executable() or "").lower()}
+    if want in names:
+        try:
+            a.launch_uris(files or None, None)
+        except GLib.Error as e:
+            sys.exit(f"open: {e.message}")
+        sys.exit(0)
+sys.exit(3)
+PY
+    [ $? -eq 3 ] || exit 1
+    if command -v "$app" >/dev/null 2>&1; then
+        bg "$app" "$@"; exit 0
+    fi
+    echo "Unable to find application named '$app'" >&2; exit 1
+fi
+
+status=0
+for f in "$@"; do
+    case "$f" in *://*|mailto:*) ;; *)
+        if [ ! -e "$f" ]; then echo "The file $(realpath -m "$f") does not exist." >&2; status=1; continue; fi
+        f=$(realpath "$f") ;;
+    esac
+    case "$mode" in
+        edit) bg mousepad "$f" ;;
+        text) bg exo-open --launch TextEditor "$f" 2>/dev/null || bg mousepad "$f" ;;
+        reveal) dbus-send --session --dest=org.freedesktop.FileManager1 --type=method_call \
+                    /org/freedesktop/FileManager1 org.freedesktop.FileManager1.ShowItems \
+                    "array:string:file://$f" string:"" 2>/dev/null || bg thunar "$(dirname "$f")" ;;
+        *) bg xdg-open "$f" ;;
+    esac
+done
+exit $status

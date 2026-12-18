@@ -1,0 +1,3 @@
+#!/bin/sh
+# pbcopy: put what comes in on standard input on the clipboard (echo hi | pbcopy).
+exec xclip -selection clipboard -in -silent

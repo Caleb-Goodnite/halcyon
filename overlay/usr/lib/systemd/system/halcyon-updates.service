@@ -1,0 +1,12 @@
+# Checks for updates and downloads them in the background (halcyon-updates.timer).
+[Unit]
+Description=Download Halcyon and Debian updates
+Wants=network-online.target
+After=network-online.target
+ConditionPathIsDirectory=!/run/live/medium
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/lib/halcyon/updates-check --background

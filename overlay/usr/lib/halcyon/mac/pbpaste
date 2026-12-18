@@ -1,0 +1,3 @@
+#!/bin/sh
+# pbpaste: write the clipboard's text to standard output (pbpaste > notes.txt).
+exec xclip -selection clipboard -out 2>/dev/null

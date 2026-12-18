@@ -105,7 +105,7 @@ def mute(on=None):
 def brightness(level=None):
     """Get the screen brightness (0-100), or set it: brightness(70)."""
     if level is not None:
-        hc.ok("brightnessctl", "-q", "-c", "backlight", "set", f"{max(1, min(100, int(level)))}%")
+        hc.set_backlight(max(1, min(100, int(level))))
     return hc.backlight()
 
 

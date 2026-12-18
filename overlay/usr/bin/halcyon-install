@@ -1,3 +1,5 @@
 #!/bin/sh
 # Start the graphical installer with administrator rights.
-exec pkexec /usr/bin/calamares "$@"
+# Not exec: pkexec refuses to run once its parent is gone ("dead parents"), and the Welcome
+# window closes as soon as it has started this. This shell stays as pkexec's parent.
+pkexec /usr/bin/calamares "$@"

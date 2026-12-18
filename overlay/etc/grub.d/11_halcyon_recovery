@@ -3,6 +3,9 @@
 # starts and Halcyon opens Recovery instead of your desktop: repair the system, reset a
 # password, manage disks, get help on the web.
 #
+# Also the Startup Manager key: hold Option (Alt) while the computer starts and the menu of
+# every system on the computer stays up until you choose one.
+#
 # Two ways in, because computers report keys differently at start-up:
 #  - "keystatus --ctrl": Control is held down when the boot menu loads (most computers).
 #  - hotkey "backspace": on many computers Control-H arrives as the Backspace character,
@@ -39,8 +42,11 @@ if keystatus --ctrl ; then
   set default="halcyon-recovery"
   set timeout_style=hidden
   set timeout=0
+elif keystatus --alt ; then
+  set timeout_style=menu
+  set timeout=-1
 fi
-menuentry 'Halcyon Recovery' --hotkey=backspace --id halcyon-recovery {
+menuentry 'Halcyon Recovery' --class halcyon-recovery --hotkey=backspace --id halcyon-recovery {
 	load_video
 	set gfxpayload=keep
 	insmod gzio

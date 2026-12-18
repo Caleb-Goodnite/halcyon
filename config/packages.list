@@ -57,6 +57,8 @@ firmware-iwlwifi
 firmware-realtek
 firmware-atheros
 firmware-brcm80211
+# MediaTek Wi-Fi and Bluetooth (MT7921/MT7922: common in newer AMD laptops)
+firmware-mediatek
 firmware-sof-signed
 firmware-intel-sound
 
@@ -213,6 +215,16 @@ gir1.2-gst-plugins-base-1.0
 python3-mutagen
 wmctrl
 xdotool
+# Quick View: PDF pages and video in its window
+gir1.2-poppler-0.18
+gstreamer1.0-gtk3
+# pbcopy / pbpaste in Terminal
+xclip
+# The Mac keyboard: ⌘ beside the space bar, ⌘C/⌘V everywhere (/etc/keyd)
+keyd
 
 # --- Installer ---
 calamares
+# The installer copies the system out of the USB's squashfs with unsquashfs (a Recommends of
+# calamares, so it isn't pulled in by itself)
+squashfs-tools

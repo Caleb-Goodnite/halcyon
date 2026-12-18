@@ -20,6 +20,45 @@ if [ ! -e "$dir/setup-3" ]; then
     touch "$dir/setup-3"
 fi
 
+# Halcyon 1.6: Notification Center replaces the notification bell, at the right end of the menu bar.
+if [ ! -e "$dir/setup-4" ]; then
+    if [ "$(xfconf-query -c xfce4-panel -p /plugins/plugin-11 2>/dev/null)" = notification-plugin ]; then
+        xfconf-query -c xfce4-panel -p /plugins/plugin-11 -s launcher
+        xfconf-query -c xfce4-panel -p /plugins/plugin-11/items -n -a -t string -s halcyon-notifications.desktop
+        xfconf-query -c xfce4-panel -p /plugins/plugin-11/show-label -n -t bool -s false
+        set --
+        for id in $(xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids 2>/dev/null | grep -x '[0-9]*'); do
+            [ "$id" = 11 ] || set -- "$@" -t int -s "$id"
+        done
+        [ $# -gt 0 ] && xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids "$@" -t int -s 11
+        pgrep -x -u "$(id -u)" xfce4-panel >/dev/null && (sleep 2; xfce4-panel -r) &
+    fi
+    touch "$dir/setup-4"
+fi
+
+# Halcyon 1.6: Mac keyboard shortcuts. ⌘ (the key beside the space bar) sends the desktop's
+# shortcuts as Super (see /etc/keyd/halcyon-mac): ⌘Q quits the app, ⌃⌘F is full screen,
+# ⌘` cycles one app's windows, ⌃↑ (and the Mission Control key) opens Overview.
+if [ ! -e "$dir/setup-5" ]; then
+    xfconf-query -c xfce4-keyboard-shortcuts -p "/xfwm4/custom/<Super>q" -r 2>/dev/null
+    cmd "<Super>q" /usr/lib/halcyon/quit-app
+    cmd "<Primary>Up" halcyon-overview
+    cmd XF86LaunchA halcyon-overview
+    cmd XF86LaunchB halcyon-apps
+    wm "<Primary><Super>f" fullscreen_key
+    wm "<Super>grave" switch_window_key
+    touch "$dir/setup-5"
+fi
+
+# Halcyon 1.6: the screenshot shortcuts never fired: with Shift held, 3 4 5 arrive as # $ %.
+if [ ! -e "$dir/setup-6" ]; then
+    for k in 3 4 5; do xfconf-query -c xfce4-keyboard-shortcuts -p "/commands/custom/<Shift><Super>$k" -r 2>/dev/null; done
+    cmd "<Shift><Super>numbersign" "halcyon-screenshot full"
+    cmd "<Shift><Super>dollar" "halcyon-screenshot area"
+    cmd "<Shift><Super>percent" "halcyon-screenshot tool"
+    touch "$dir/setup-6"
+fi
+
 marker="$dir/setup-2"
 [ -e "$marker" ] && exit 0
 xdg-user-dirs-update 2>/dev/null
@@ -30,11 +69,7 @@ cmd "<Super>e" thunar
 cmd "<Super>t" xfce4-terminal
 cmd "<Primary><Super>q" xflock4
 cmd "<Alt><Super>Escape" halcyon-forcequit
-cmd "<Shift><Super>3" "halcyon-screenshot full"
-cmd "<Shift><Super>4" "halcyon-screenshot area"
-cmd "<Shift><Super>5" "halcyon-screenshot tool"
 cmd Print "halcyon-screenshot full"
-wm "<Super>q" close_window_key
 wm "<Super>m" hide_window_key
 wm "<Super>h" hide_window_key
 wm "<Super>Tab" cycle_windows_key

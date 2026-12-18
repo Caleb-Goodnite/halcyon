@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Halcyon's actions in the Files menus. Space is Quick View's shortcut (see accels.scm). -->
+<actions>
+  <action>
+    <icon>view-reveal-symbolic</icon>
+    <name>Quick View</name>
+    <unique-id>halcyon-quickview</unique-id>
+    <command>halcyon-quickview %F</command>
+    <description>See what's in the selected files without opening them (Space)</description>
+    <patterns>*</patterns>
+    <directories/>
+    <audio-files/>
+    <image-files/>
+    <other-files/>
+    <text-files/>
+    <video-files/>
+  </action>
+  <action>
+    <icon>utilities-terminal</icon>
+    <name>New Terminal at Folder</name>
+    <unique-id>halcyon-terminal-here</unique-id>
+    <command>exo-open --working-directory %f --launch TerminalEmulator</command>
+    <description>Open Terminal in this folder</description>
+    <patterns>*</patterns>
+    <startup-notify/>
+    <directories/>
+  </action>
+</actions>

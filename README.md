@@ -23,6 +23,14 @@ via Debian's signed shim). Runs on old hardware: X11, no GPU required, about 720
 | Force Quit | Alt+Super+Esc |
 | Screenshots | Shift+Super+3 / 4 / 5 |
 | Privacy indicators | Orange dot = microphone, green dot = camera, with a notification naming the app |
+| Quick Look | **Quick View**: select a file in Files and press Space (pictures, PDFs, text, songs, video) |
+| Notification Center | List icon at the right end of the menu bar: **Today** (date, calendar, battery) and **Notifications**, grouped by app |
+| Hot corners | Settings > Desktop > Hot Corners… (Overview, Apps, Notification Center, Desktop, Lock Screen, display sleep) |
+| Startup Manager | Hold Option (Alt) at power-on to choose a system; **Settings > Startup Disk** picks the usual one |
+| Startup chime | Halcyon's own startup sound (Settings > Sound to turn it off) |
+| Terminal commands | `open` (-a, -e, -R), `pbcopy`, `pbpaste`, `caffeinate`, `sw_vers`, `afplay`, `screencapture` |
+| Command key | On PC keyboards Alt (beside the space bar) is ⌘ and the Windows key is ⌥, so ⌘C/⌘V/⌘Q/⌘Tab work everywhere, Terminal included (keyd; Settings > Keyboard turns it off). Apple keyboards keep their keys |
+| Software Update | Updates download in the background and install while the computer restarts, with a progress bar |
 
 **Privacy & Security** shows which apps are using the mic, camera, and network right
 now. It explains what each account permission allows, has switches for the firewall
@@ -72,7 +80,9 @@ Disk encryption is optional.
 
 ## Updates
 
-Every change merged into `main` becomes an update. `.github/workflows/updates.yml` builds the
+Every change merged into `main` becomes an update. Installed computers download it in the background
+(halcyon-updates.timer, every six hours), offer **Restart** in a notification, and install it during the
+restart, before the desktop starts (systemd offline updates: `updates-install --offline`). `.github/workflows/updates.yml` builds the
 `halcyon-desktop` package (all of `overlay/` plus the artwork) and publishes it to a signed apt
 repository on GitHub Pages. Installed computers see it in **Settings > Software Update**, next to
 Debian's security updates. Release tags (`v1.1`) feed the `stable` channel; `config/updates.conf`
