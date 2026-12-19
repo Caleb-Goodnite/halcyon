@@ -429,19 +429,23 @@ class TouchScreen:
 
 
 class KeepOnScreen:
-    """A window taller than the room between the menu bar and the Dock gets pushed up past the
-    top of the screen whenever the window manager re-applies the Dock's reserved space (opening
-    another window can do it), and then its title bar, close button included, can't be reached.
-    Put such windows back below the menu bar, shortened to fit."""
+    """Keep every window's visible box (title bar included, the invisible shadow margin of apps
+    that draw their own title bar left out) between the menu bar and the Dock, shortened if it's
+    taller than that room, so its title bar and bottom edge can always be reached.
+
+    A backstop: the Halcyon theme keeps window shadows one size so focus changes don't move
+    windows any more. All in device pixels; the work area from GTK is scaled up to match."""
+    SETTLE_MS = 300
 
     def __init__(self):
         import gi
         gi.require_version("Wnck", "3.0")
         from gi.repository import Wnck
         self.Wnck = Wnck
-        self.pending = set()
+        self.timers, self.sizes, self.recent = {}, {}, {}
         self.screen = Wnck.Screen.get_default()
         self.screen.connect("window-opened", lambda _s, w: self.watch(w))
+        self.screen.connect("window-closed", lambda _s, w: self.forget(w.get_xid()))
         self.screen.force_update()
         for w in self.screen.get_windows():
             self.watch(w)
@@ -451,35 +455,63 @@ class KeepOnScreen:
             win.connect("geometry-changed", self.changed)
             self.changed(win)
 
+    def forget(self, xid):
+        timer = self.timers.pop(xid, None)
+        if timer:
+            GLib.source_remove(timer)
+        self.sizes.pop(xid, None)
+        self.recent.pop(xid, None)
+
     def changed(self, win):
+        # Wait until things are quiet (the window manager or a theme transition may still be
+        # moving it), then look once.
         xid = win.get_xid()
-        if xid not in self.pending:  # wait a moment: the window manager may still be moving it
-            self.pending.add(xid)
-            GLib.timeout_add(250, self.fix, win, xid)
+        if xid in self.timers:
+            GLib.source_remove(self.timers[xid])
+        self.timers[xid] = GLib.timeout_add(self.SETTLE_MS, self.fix, win, xid)
 
     def fix(self, win, xid):
-        self.pending.discard(xid)
+        self.timers.pop(xid, None)
         try:
-            if win.is_maximized() or win.is_fullscreen() or win.is_minimized():
+            if (win.is_maximized() or win.is_maximized_vertically() or win.is_fullscreen()
+                    or win.is_minimized() or win.is_shaded()):
                 return False
-            x, y, w, h = win.get_geometry()
+            x, y, w, h = win.get_geometry()     # the outer box, device pixels
         except Exception:  # noqa: BLE001 - the window has gone
             return False
+        first = xid not in self.sizes
+        resized = not first and self.sizes[xid] != (w, h)
+        self.sizes[xid] = (w, h)
+        m = re.findall(r"\d+", hc.run("xprop", "-id", str(xid), "_GTK_FRAME_EXTENTS").split("=")[-1])
+        st, sb = (int(m[2]), int(m[3])) if len(m) == 4 else (0, 0)
+        vy, vh = y + st, h - st - sb           # what can be seen of it
         display = Gdk.Display.get_default()
-        monitor = display.get_monitor_at_point(x + w // 2, max(y, 0) + 10) or display.get_primary_monitor()
+        k = display.get_monitor(0).get_scale_factor() if display.get_n_monitors() else 1
+        monitor = (display.get_monitor_at_point((x + w // 2) // k, (max(vy, 0) + 10) // k)
+                   or display.get_primary_monitor())
         if monitor is None:
             return False
-        k = monitor.get_scale_factor()
         area = monitor.get_workarea()
         top, bottom = area.y * k, (area.y + area.height) * k
-        # Apps that draw their own title bar have an invisible shadow margin around it.
-        m = re.findall(r"\d+", hc.run("xprop", "-id", str(xid), "_GTK_FRAME_EXTENTS").split("=")[-1])
-        shadow_top, shadow_bottom = (int(m[2]), int(m[3])) if len(m) == 4 else (0, 0)
-        if y + shadow_top >= top - 4:
+        new_vh, new_vy = min(vh, bottom - top), vy
+        if vy < top - 4:
+            new_vy = top
+        # The bottom too, but only for new, resized or too-tall windows: a window someone dragged
+        # partly under the Dock stays where they put it.
+        if (first or resized or new_vh < vh) and new_vy + new_vh > bottom + 4:
+            new_vy = max(top, bottom - new_vh)
+        if (new_vy, new_vh) == (vy, vh):
             return False
-        win.set_geometry(self.Wnck.WindowGravity.CURRENT,
+        now = GLib.get_monotonic_time()
+        recent = [t for t in self.recent.get(xid, []) if now - t < 2_000_000]
+        if len(recent) >= 3:                   # the app keeps undoing it: don't fight
+            return False
+        self.recent[xid] = recent + [now]
+        # STATIC gravity: libwnck already turns the frame's y into the window's own; with the
+        # default gravity xfwm4 added the title bar again and Firefox ended up a title bar too low.
+        win.set_geometry(self.Wnck.WindowGravity.STATIC,
                          self.Wnck.WindowMoveResizeMask.Y | self.Wnck.WindowMoveResizeMask.HEIGHT,
-                         x, top - shadow_top, w, min(h, bottom - top + shadow_top + shadow_bottom))
+                         x, new_vy - st, w, new_vh + st + sb)
         return False
 
 
@@ -661,7 +693,7 @@ class Agent:
             if pref != "always" and not hc.low_power_on():
                 hc.set_low_power(True, reason="auto")
                 self.notify(f"Battery at {round(bat.percent)}%: Low Power Mode is on",
-                            "Effects are reduced and the processor slows down to last longer. "
+                            "The processor slows down and Wi-Fi, disks and USB save power to last longer. "
                             "Turn it off any time in Control Center.", "battery-caution")
         for level in BATTERY_WARNINGS:
             if bat.percent <= level and level not in self.battery_warned:

@@ -83,8 +83,13 @@ headerbar, .titlebar:not(headerbar) {
 headerbar:backdrop, .titlebar:backdrop { background-image: none; background-color: @hc_header_backdrop; }
 headerbar .title { font-weight: 600; color: @hc_title; }
 headerbar:backdrop .title { color: @hc_dim; }
-decoration { border-radius: 10px; box-shadow: 0 16px 40px alpha(black, 0.30), 0 0 0 1px alpha(black, 0.14); }
-decoration:backdrop { box-shadow: 0 6px 20px alpha(black, 0.18), 0 0 0 1px alpha(black, 0.10); }
+/* The same shadow shapes focused and unfocused (only their colours change). GTK makes room for
+   the shadow inside the window, so a shadow that changes size resizes the window around its
+   top-left corner: every window jumped up and left when it lost focus, and back when clicked. */
+decoration { border-radius: 10px;
+  box-shadow: 0 16px 40px alpha(black, 0.30), 0 6px 20px transparent, 0 0 0 1px alpha(black, 0.14); }
+decoration:backdrop {
+  box-shadow: 0 16px 40px transparent, 0 6px 20px alpha(black, 0.18), 0 0 0 1px alpha(black, 0.10); }
 
 /* Traffic-light buttons for apps that draw their own title bar */
 /* :not(.appmenu) matches Adwaita's own selector so these sizes win over its 6px padding */

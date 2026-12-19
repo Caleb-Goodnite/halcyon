@@ -139,8 +139,8 @@ def pane_general(win):
     clicks = check("Open files with a single click", single,
                    lambda on: xfconf("thunar", "/misc-single-click", "bool", "true" if on else "false"))
     return page(form([("Appearance", look), ("Effects", effects), ("Files", clicks)]),
-                note("Turning effects off makes older computers feel faster and saves battery. "
-                     "Low Power Mode turns them off for you."),
+                note("Turning effects off makes older computers feel faster and saves a little battery. "
+                     "The screen flashes once while it switches."),
                 more("Fonts and Themes…", "xfce4-appearance-settings"))
 
 
@@ -383,7 +383,7 @@ def pane_battery(win):
     modes.set_halign(Gtk.Align.START)
     rows.append(("Low Power Mode", modes))
     return page(form(rows),
-                note("Low Power Mode lowers processor speed, turns off animations and blur, and saves power on "
+                note("Low Power Mode lowers processor speed and saves power on "
                      "Wi-Fi, disks and USB. Even when set to Never, it turns on by itself at 20% battery and off "
                      "again when you plug in."),
                 more("Sleep and Lid Options…", "xfce4-power-manager-settings"))

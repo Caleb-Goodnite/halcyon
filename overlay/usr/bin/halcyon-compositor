@@ -2,7 +2,7 @@
 # Starts and looks after the compositor: window shadows, rounded corners, frosted menus, animations.
 #
 #   halcyon-compositor            start (does nothing if one is already being looked after)
-#   halcyon-compositor --restart  re-read the effects setting and Low Power Mode, then start again
+#   halcyon-compositor --restart  re-read the effects setting, then start again
 #
 # picom draws everything when it can: with OpenGL when there is a GPU, otherwise (or if that
 # fails) with XRender. If picom can't start or keeps
@@ -15,7 +15,6 @@ conf=/usr/share/halcyon/picom.conf
 xfwm() { xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s "$1" 2>/dev/null; }
 wants_basic() {
     [ "$(cat "$HOME/.config/halcyon/effects" 2>/dev/null)" = reduced ] && return 0
-    [ "$(cat /run/halcyon/power-mode 2>/dev/null)" = power-saver ] && return 0
     return 1
 }
 basic() { pkill -x picom; xfwm true; }
@@ -35,8 +34,7 @@ raise SystemExit(0 if black > 64 * 40 * 0.95 else 1)
 PY
 }
 
-# Runtime copies of the settings: the full set, a lean one for Low Power Mode and "reduce
-# effects" (no blur, shadows, fades or animations: the GPU work that costs battery), and an
+# Runtime copies of the settings: the full set, a lean one for "reduce effects" (no blur, shadows, fades or animations: the GPU work that costs battery), and an
 # XRender version of whichever applies. picom re-reads them on SIGUSR1, so switching modes
 # never takes the compositor down (which made the Dock and menu bar flash).
 gpu_conf="$run/halcyon-picom.conf"

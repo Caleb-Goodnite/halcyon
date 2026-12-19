@@ -468,7 +468,9 @@ def low_power_on():
 
 
 def set_low_power(on, reason="manual"):
-    """Switch TLP to its power-saver profile (or back to automatic) and drop visual effects.
+    """Switch TLP to its power-saver profile (or back to automatic). The look stays as it is, like
+    on a Mac: changing picom's effects means rebuilding its whole picture, which made the desktop
+    flash. Reduce Effects (Settings > General) is the switch for those.
 
     The root helper is allowed for the signed-in user without a password by a polkit
     policy that only covers this one helper (see org.halcyon.power-mode.policy)."""
@@ -479,5 +481,4 @@ def set_low_power(on, reason="manual"):
         open(marker, "w").close()
     elif os.path.exists(marker):
         os.remove(marker)
-    spawn("halcyon-compositor", "--restart")
 
