@@ -44,10 +44,8 @@ umount_chroot() {
 stage_rootfs() {
     local hash
     hash=$(package_list | sha256sum | cut -c1-16)-$ARCH
-    if [ -f "$R/.halcyon-pkgs" ] && [ "$(cat "$R/.halcyon-pkgs")" = "$hash" ]; then
-        log "rootfs up to date ($hash)"
-        return
-    fi
+    # Same package list: still bring in Debian's latest fixes (update_rootfs with nothing to add),
+    # so a new install doesn't start out dozens of updates behind.
     if [ -f "$R/.halcyon-pkglist" ] && [ "$(cut -d- -f2 "$R/.halcyon-pkgs")" = "$ARCH" ]; then
         update_rootfs
     else
@@ -77,6 +75,13 @@ update_rootfs() {
     fi
     [ -n "$added" ] && $apt install $added
     [ -n "$removed" ] && $apt purge $removed
+    $apt full-upgrade
+    # A kernel update leaves the old kernel installed; the image only needs the newest.
+    local k newest
+    newest=$(ls "$R/boot" | sed -n 's/^vmlinuz-//p' | sort -V | tail -1)
+    for k in $(ls "$R/boot" | sed -n 's/^vmlinuz-//p'); do
+        [ "$k" = "$newest" ] || $apt purge "linux-image-$k"
+    done
     $apt autoremove --purge
     $apt clean
     umount_chroot

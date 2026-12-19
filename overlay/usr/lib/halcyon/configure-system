@@ -28,9 +28,9 @@ b=/etc/calamares/branding/halcyon/branding.desc
 # xfdesktop falls back to its own pictures; point them all at Halcyon's wallpaper.
 for f in /usr/share/backgrounds/xfce/*; do
     case "$f" in *.xfce) continue ;; esac
-    if [ -L "$f" ]; then ln -sf /usr/share/backgrounds/halcyon/half-dome.jpg "$f"; continue; fi
+    if [ -L "$f" ]; then ln -sf /usr/share/backgrounds/halcyon/waves.jpg "$f"; continue; fi
     dpkg-divert --local --rename --divert "$f.xfce" --add "$f" >/dev/null
-    ln -sf /usr/share/backgrounds/halcyon/half-dome.jpg "$f"
+    ln -sf /usr/share/backgrounds/halcyon/waves.jpg "$f"
 done
 
 # Friendly app names, and hide helper programs from the app grid
@@ -105,7 +105,7 @@ systemctl try-restart keyd.service >/dev/null 2>&1 || true
 # image build or on the live USB, which have their own menus.
 if [ -s /boot/grub/grub.cfg ] && [ ! -d /run/live ] && ! systemd-detect-virt --chroot -q 2>/dev/null &&
    command -v update-grub >/dev/null &&
-   { ! grep -q halcyon-recovery /boot/grub/grub.cfg || ! grep -q 'keystatus --alt' /boot/grub/grub.cfg; }; then
+   { ! grep -q halcyon-recovery /boot/grub/grub.cfg || ! grep -q 'keystatus --alt' /boot/grub/grub.cfg || ! grep -q 'insmod keystatus' /boot/grub/grub.cfg; }; then
     update-grub >/dev/null 2>&1 || true
 fi
 # The crash reporter's kernel setting is applied at every boot from /etc/sysctl.d; apply it now
@@ -113,6 +113,12 @@ fi
 if ! systemd-detect-virt --chroot -q 2>/dev/null; then
     sysctl -q -p /etc/sysctl.d/50-halcyon-crash-reporter.conf 2>/dev/null || true
 fi
+
+# Login lockout: after 3 wrong passwords an account waits before it can try again, at the login
+# window, a text console and sudo alike (/usr/share/pam-configs/halcyon-faillock*). The folder
+# must exist first: pam_faillock refuses every login if it can't keep count.
+mkdir -p /var/lib/halcyon/faillock && chmod 700 /var/lib/halcyon/faillock
+pam-auth-update --package >/dev/null 2>&1 || true
 
 # Boot splash pieces borrowed from the spinner theme
 T=/usr/share/plymouth/themes

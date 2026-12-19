@@ -38,6 +38,7 @@ fi
 gettext_printf "Found Halcyon Recovery: %s\n" "$version" >&2
 
 cat <<GRUB
+insmod keystatus
 if keystatus --ctrl ; then
   set default="halcyon-recovery"
   set timeout_style=hidden

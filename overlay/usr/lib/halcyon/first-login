@@ -59,6 +59,12 @@ if [ ! -e "$dir/setup-6" ]; then
     touch "$dir/setup-6"
 fi
 
+# Halcyon 1.6: 4K screens start at sharp 2x scaling instead of tiny 1x.
+if [ ! -e "$dir/setup-7" ]; then
+    /usr/lib/halcyon/display-scale auto
+    touch "$dir/setup-7"
+fi
+
 marker="$dir/setup-2"
 [ -e "$marker" ] && exit 0
 xdg-user-dirs-update 2>/dev/null

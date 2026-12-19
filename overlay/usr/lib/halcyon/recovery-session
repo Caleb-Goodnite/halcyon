@@ -3,8 +3,14 @@
 export XDG_CONFIG_DIRS=/etc/xdg/halcyon:/etc/xdg GTK_THEME=Halcyon XCURSOR_THEME=Adwaita XCURSOR_SIZE=24
 export NO_AT_BRIDGE=1
 export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1  # WebKit's sandbox can't run as root
+# No xfsettingsd here: it runs keyboard shortcuts (Control-Alt-T opens a Terminal), and a
+# shortcut must not get around Recovery's administrator password. Appearance comes from a
+# settings file of Recovery's own instead.
+export XDG_CONFIG_HOME=/run/halcyon-recovery/config
+mkdir -p "$XDG_CONFIG_HOME/gtk-3.0"
+printf '[Settings]\ngtk-theme-name=Halcyon\ngtk-icon-theme-name=Halcyon\ngtk-font-name=Inter 10\ngtk-cursor-theme-name=Adwaita\ngtk-cursor-theme-size=24\n' \
+    > "$XDG_CONFIG_HOME/gtk-3.0/settings.ini"
 xsetroot -cursor_name left_ptr -solid '#1d2430' 2>/dev/null
 setxkbmap -option '' 2>/dev/null
-xfsettingsd --no-daemon --disable-wm-check >/dev/null 2>&1 &
 xfwm4 --compositor=off >/dev/null 2>&1 &
 exec /usr/lib/halcyon/recovery

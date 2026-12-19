@@ -13,14 +13,16 @@ esac
 echo "$mode" > "$state"
 
 if [ "$mode" = dark ]; then
-    gtk=Halcyon-Dark icons=Halcyon-Dark wp=half-dome-night panel="0.17 0.17 0.18 0.82" scheme=prefer-dark
+    gtk=Halcyon-Dark icons=Halcyon-Dark wp=waves-night panel="0.12 0.12 0.13 0.62" scheme=prefer-dark
 else
-    gtk=Halcyon icons=Halcyon wp=half-dome panel="0.965 0.965 0.965 0.80" scheme=default
+    gtk=Halcyon icons=Halcyon wp=waves panel="0.965 0.965 0.965 0.62" scheme=default
 fi
 q() { xfconf-query "$@" 2>/dev/null; }
 q -c xsettings -p /Net/ThemeName -n -t string -s "$gtk"
 q -c xsettings -p /Net/IconThemeName -n -t string -s "$icons"
-q -c xfwm4 -p /general/theme -n -t string -s "$gtk"
+wm=$gtk  # title bars: the 2x art when the screen is scaled 2x (display-scale)
+[ "$(q -c xsettings -p /Gdk/WindowScalingFactor)" = 2 ] && [ -d "/usr/share/themes/$gtk-xhdpi" ] && wm="$gtk-xhdpi"
+q -c xfwm4 -p /general/theme -n -t string -s "$wm"
 set -- $panel
 q -c xfce4-panel -p /panels/panel-1/background-rgba -n -t double -t double -t double -t double -s "$1" -s "$2" -s "$3" -s "$4"
 gsettings set org.gnome.desktop.interface color-scheme "$scheme" 2>/dev/null

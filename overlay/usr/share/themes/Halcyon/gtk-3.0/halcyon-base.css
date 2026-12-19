@@ -1,8 +1,8 @@
 /* Halcyon GTK 3 styling, layered on top of Adwaita.
  * Colours come from gtk.css (light) or Halcyon-Dark/gtk-3.0/gtk.css (dark).
- * Look: classic flat-but-detailed desktop — soft gradients, thin borders, 4-5px corners. */
+ * Look: Big Sur era — flat surfaces, soft shadows instead of borders, 6px controls, 10px windows. */
 
-* { -gtk-outline-radius: 4px; outline-color: alpha(@hc_accent, 0.6); }
+* { -gtk-outline-radius: 6px; outline-color: alpha(@hc_accent, 0.6); }
 
 window, .background, dialog { background-color: @hc_bg; color: @hc_fg; }
 .view, textview text, iconview, treeview.view, list, .content-view { background-color: @hc_view; color: @hc_fg; }
@@ -18,76 +18,78 @@ row:selected label, row:selected image { color: #ffffff; }
 
 /* Buttons */
 button {
-  border-radius: 4px; padding: 2px 10px; min-height: 20px;
-  border: 1px solid @hc_border; border-bottom-color: @hc_border_strong;
-  background-image: linear-gradient(to bottom, @hc_button_top, @hc_button_bottom);
-  box-shadow: 0 1px alpha(black, 0.04); color: @hc_fg; text-shadow: none; -gtk-icon-shadow: none;
+  border-radius: 6px; padding: 2px 10px; min-height: 20px;
+  border: 1px solid alpha(black, 0.10); border-bottom-color: alpha(black, 0.16);
+  background-image: none; background-color: @hc_button_top;
+  box-shadow: 0 1px 1px alpha(black, 0.06); color: @hc_fg; text-shadow: none; -gtk-icon-shadow: none;
 }
-button:hover { background-image: linear-gradient(to bottom, shade(@hc_button_top, 1.02), shade(@hc_button_bottom, 1.02)); }
+button:hover { background-image: none; background-color: shade(@hc_button_top, 1.03); }
 button:active, button:checked { background-image: none; background-color: @hc_button_pressed; box-shadow: inset 0 1px alpha(black, 0.06); }
 button:disabled { opacity: 0.55; }
 button.suggested-action, button.default, button.text-button.default {
-  background-image: linear-gradient(to bottom, shade(@hc_accent, 1.12), @hc_accent);
-  border-color: @hc_accent_dark; color: #ffffff;
+  background-image: linear-gradient(to bottom, shade(@hc_accent, 1.06), @hc_accent);
+  border-color: transparent; color: #ffffff; box-shadow: 0 1px 1px alpha(black, 0.12);
 }
 button.suggested-action label, button.default label { color: #ffffff; }
-button.destructive-action { background-image: linear-gradient(to bottom, #f0706a, #e0453c); border-color: #c4372f; color: #fff; }
+button.destructive-action { background-image: none; background-color: #ff453a; border-color: transparent; color: #fff; }
 button.flat, button.image-button.flat, .toolbar button.flat {
   background-image: none; background-color: transparent; border-color: transparent; box-shadow: none;
 }
-button.flat:hover { background-color: alpha(@hc_fg, 0.07); }
+button.flat:hover { background-color: alpha(@hc_fg, 0.08); }
 
 /* Entries and search fields */
 entry, spinbutton:not(.vertical) {
-  border-radius: 4px; min-height: 22px; border: 1px solid @hc_border; border-top-color: @hc_border_strong;
-  background-color: @hc_view; box-shadow: inset 0 1px alpha(black, 0.04); color: @hc_fg;
+  border-radius: 6px; min-height: 22px; border: 1px solid alpha(black, 0.12);
+  background-color: @hc_view; box-shadow: none; color: @hc_fg;
 }
 entry:focus, spinbutton:focus { border-color: @hc_accent; box-shadow: 0 0 0 3px alpha(@hc_accent, 0.30); }
-entry.search { border-radius: 11px; }
+entry.search { border-radius: 7px; border-color: transparent; background-color: alpha(@hc_fg, 0.07); }
+entry.search:focus { background-color: @hc_view; }
 
 /* Checks, radios, switches, sliders, progress */
 check, radio { border: 1px solid @hc_border_strong; background-image: linear-gradient(to bottom, @hc_button_top, @hc_button_bottom); }
-check { border-radius: 3px; }
+check { border-radius: 4px; }
 check:checked, radio:checked, check:indeterminate {
-  background-image: linear-gradient(to bottom, shade(@hc_accent, 1.12), @hc_accent); border-color: @hc_accent_dark; color: #fff;
+  background-image: none; background-color: @hc_accent; border-color: transparent; color: #fff;
 }
-switch { border-radius: 14px; border: 1px solid @hc_border_strong; background-color: @hc_switch_off; }
-switch:checked { background-color: @hc_accent; border-color: @hc_accent_dark; }
-switch slider { border-radius: 50%; background-image: linear-gradient(to bottom, #ffffff, #f0f0f0); border: 1px solid alpha(black, 0.2); }
+switch { border-radius: 14px; border: 1px solid alpha(black, 0.08); background-color: @hc_switch_off; }
+switch:checked { background-color: @hc_accent; border-color: transparent; }
+switch slider { border-radius: 50%; background-image: none; background-color: #ffffff; border: none; box-shadow: 0 1px 2px alpha(black, 0.30); }
 scale highlight, progressbar progress, levelbar block.filled { background-image: none; background-color: @hc_accent; border-color: @hc_accent; }
-scale slider { background-image: linear-gradient(to bottom, #ffffff, #ececec); border: 1px solid alpha(black, 0.25); border-radius: 50%; }
+scale slider { background-image: none; background-color: #ffffff; border: none; box-shadow: 0 0 0 1px alpha(black, 0.08), 0 1px 3px alpha(black, 0.30); border-radius: 50%; }
 scale trough, progressbar trough { background-color: @hc_trough; border-color: transparent; }
 
 /* Menus and popovers */
 menu, .menu, .context-menu {
-  padding: 4px 0; border-radius: 5px; background-color: @hc_menu_bg;
+  padding: 5px 0; border-radius: 7px; background-color: @hc_menu_bg;
   border: 1px solid @hc_border; color: @hc_fg;
 }
-menuitem { padding: 3px 14px; min-height: 18px; }
+/* Big Sur: the highlight is a rounded pill inset from the menu's edges */
+menuitem { padding: 3px 10px; min-height: 18px; margin: 0 5px; border-radius: 4px; }
 menuitem:hover { background-color: @hc_accent; color: #ffffff; }
 menuitem:hover label, menuitem:hover accelerator, menuitem:hover arrow, menuitem:hover check, menuitem:hover radio { color: #ffffff; }
 menuitem accelerator { color: @hc_dim; }
-menu separator, .menu separator { margin: 4px 0; background-color: alpha(@hc_fg, 0.12); min-height: 1px; }
-popover, popover.background { border-radius: 6px; background-color: @hc_menu_bg; border: 1px solid @hc_border; box-shadow: 0 4px 14px alpha(black, 0.18); }
-tooltip, tooltip.background { border-radius: 4px; background-color: @hc_tooltip; color: @hc_tooltip_fg; border: none; }
+menu separator, .menu separator { margin: 5px 10px; background-color: alpha(@hc_fg, 0.12); min-height: 1px; }
+popover, popover.background { border-radius: 10px; background-color: @hc_menu_bg; border: 1px solid @hc_border; box-shadow: 0 4px 14px alpha(black, 0.18); }
+tooltip, tooltip.background { border-radius: 5px; background-color: @hc_tooltip; color: @hc_tooltip_fg; border: none; }
 tooltip * { color: @hc_tooltip_fg; }
 
 /* Title bars drawn by apps themselves (header bars) */
 headerbar, .titlebar:not(headerbar) {
-  min-height: 34px; padding: 0 8px; border: none; border-bottom: 1px solid @hc_border_strong;
-  background-image: linear-gradient(to bottom, @hc_header_top, @hc_header_bottom);
-  box-shadow: inset 0 1px alpha(white, 0.35); color: @hc_fg;
+  min-height: 38px; padding: 0 10px; border: none; border-bottom: 1px solid @hc_border;
+  background-image: none; background-color: @hc_header_top;
+  box-shadow: none; color: @hc_fg;
 }
 headerbar:backdrop, .titlebar:backdrop { background-image: none; background-color: @hc_header_backdrop; }
-headerbar .title { font-weight: normal; color: @hc_title; }
+headerbar .title { font-weight: 600; color: @hc_title; }
 headerbar:backdrop .title { color: @hc_dim; }
-decoration { border-radius: 5px 5px 0 0; box-shadow: 0 10px 28px alpha(black, 0.30), 0 0 0 1px alpha(black, 0.18); }
-decoration:backdrop { box-shadow: 0 4px 14px alpha(black, 0.18), 0 0 0 1px alpha(black, 0.12); }
+decoration { border-radius: 10px; box-shadow: 0 16px 40px alpha(black, 0.30), 0 0 0 1px alpha(black, 0.14); }
+decoration:backdrop { box-shadow: 0 6px 20px alpha(black, 0.18), 0 0 0 1px alpha(black, 0.10); }
 
 /* Traffic-light buttons for apps that draw their own title bar */
 /* :not(.appmenu) matches Adwaita's own selector so these sizes win over its 6px padding */
 button.titlebutton:not(.appmenu), headerbar button.titlebutton:not(.appmenu), .titlebar button.titlebutton:not(.appmenu) {
-  min-width: 12px; min-height: 12px; padding: 0; margin: 0 3px;
+  min-width: 12px; min-height: 12px; padding: 0; margin: 0 4px;
   border-radius: 50%; border: 1px solid alpha(black, 0.16); background-image: none; box-shadow: none;
 }
 /* the 16px icon would make the button 16px: let it overhang so the light stays 12px */
@@ -103,35 +105,36 @@ headerbar:backdrop button.titlebutton:not(.appmenu), .titlebar:backdrop button.t
 .thunar .sidebar treeview.view, .thunar .shortcuts-pane treeview.view {
   background-color: @hc_sidebar; border: none;
 }
-placessidebar row, .sidebar row { min-height: 26px; border-radius: 4px; margin: 0 6px; }
-.sidebar .view:selected, placessidebar row:selected { background-color: alpha(@hc_accent, 0.85); color: #fff; }
+placessidebar row, .sidebar row { min-height: 28px; border-radius: 6px; margin: 0 10px; }
+.sidebar .view:selected, placessidebar row:selected { background-color: alpha(@hc_fg, 0.12); color: @hc_fg; }
+.sidebar .view:selected:focus, placessidebar row:selected:focus { background-color: @hc_accent; color: #fff; }
 
 /* Files: one toolbar under the title bar with bordered buttons, like the classic Finder */
+/* Big Sur Finder: the toolbar is part of the title bar, with borderless buttons */
 .thunar toolbar, .thunar .toolbar {
-  padding: 4px 8px; border-bottom: 1px solid @hc_border_strong;
-  background-image: linear-gradient(to bottom, shade(@hc_header_bottom, 1.03), shade(@hc_header_bottom, 0.96));
+  padding: 6px 10px; border-bottom: 1px solid @hc_border;
+  background-image: none; background-color: @hc_header_top;
 }
 .thunar toolbar button, .thunar toolbar button.flat, .thunar toolbar .linked button {
-  min-height: 20px; min-width: 24px; padding: 1px 6px; border-radius: 4px;
-  border: 1px solid @hc_border; border-bottom-color: @hc_border_strong;
-  background-image: linear-gradient(to bottom, @hc_button_top, @hc_button_bottom);
-  box-shadow: 0 1px alpha(white, 0.25);
+  min-height: 22px; min-width: 26px; padding: 1px 6px; border-radius: 6px;
+  border: none; background-image: none; background-color: transparent; box-shadow: none;
 }
-.thunar toolbar button:checked, .thunar toolbar button:active { background-image: none; background-color: @hc_button_pressed; }
-.thunar toolbar entry { border-radius: 4px; min-height: 20px; }
+.thunar toolbar button:hover { background-color: alpha(@hc_fg, 0.08); }
+.thunar toolbar button:checked, .thunar toolbar button:active { background-image: none; background-color: alpha(@hc_fg, 0.14); }
+.thunar toolbar entry { border-radius: 6px; min-height: 22px; }
 .thunar .path-bar button, .thunar .location-button { min-width: 0; }
 .thunar .sidebar, .thunar .shortcuts-pane, .thunar .sidebar treeview.view { background-color: @hc_sidebar; font-size: 0.95em; }
-.thunar .sidebar treeview.view:selected { background-color: alpha(@hc_fg, 0.14); color: @hc_fg; }
+.thunar .sidebar treeview.view:selected { background-color: alpha(@hc_fg, 0.12); color: @hc_fg; border-radius: 6px; }
 .thunar .sidebar treeview.view:selected:focus { background-color: @hc_accent; color: #ffffff; }
 .thunar .standard-view, .thunar iconview { background-color: @hc_view; }
 
 /* Settings: toolbar under the title bar, then rows of panes in alternating bands */
 .hc-toolbar {
-  padding: 5px 8px; border-bottom: 1px solid @hc_border_strong;
-  background-image: linear-gradient(to bottom, shade(@hc_header_bottom, 1.03), shade(@hc_header_bottom, 0.96));
+  padding: 6px 10px; border-bottom: 1px solid @hc_border;
+  background-image: none; background-color: @hc_header_top;
 }
 .hc-toolbar button { min-height: 20px; min-width: 22px; padding: 1px 6px; }
-.hc-toolbar entry { min-height: 20px; border-radius: 4px; }
+.hc-toolbar entry { min-height: 22px; border-radius: 6px; }
 .hc-prefs-alt { background-color: alpha(@hc_fg, 0.035); }
 .hc-prefs-plain { background-color: transparent; }
 .hc-prefs-item { padding: 6px 2px; border-radius: 6px; }
@@ -149,14 +152,14 @@ notebook > header tab:checked { background-color: @hc_view; }
 
 /* Top menu bar (xfce4-panel) */
 .xfce4-panel { font-weight: normal; color: @hc_panel_fg; }
-.xfce4-panel button { border: none; background-image: none; background-color: transparent; box-shadow: none; border-radius: 4px; padding: 0 7px; color: @hc_panel_fg; }
+.xfce4-panel button { border: none; background-image: none; background-color: transparent; box-shadow: none; border-radius: 5px; padding: 0 8px; color: @hc_panel_fg; }
 .xfce4-panel button:hover, .xfce4-panel button:checked { background-color: alpha(@hc_panel_fg, 0.10); }
 .xfce4-panel label { color: @hc_panel_fg; }
 /* Global menu: the app's name in bold, then its menus, like the Mac menu bar */
 .xfce4-panel menubar.-vala-panel-appmenu-private > menuitem:first-child > label { font-weight: bold; }
 
 /* Notification bubbles */
-#XfceNotifyWindow { border-radius: 10px; background-color: @hc_menu_bg; border: 1px solid @hc_border; color: @hc_fg; }
+#XfceNotifyWindow { border-radius: 14px; background-color: @hc_menu_bg; border: 1px solid @hc_border; color: @hc_fg; }
 #XfceNotifyWindow label#summary { font-weight: 600; }
 
 /* Halcyon's own apps */

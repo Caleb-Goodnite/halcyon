@@ -1,0 +1,9 @@
+Name: Halcyon: wait after too many wrong passwords (check)
+Default: yes
+Priority: 1024
+Auth-Type: Primary
+Auth:
+	requisite	pam_faillock.so preauth deny=3 unlock_time=60 fail_interval=900 dir=/var/lib/halcyon/faillock
+Account-Type: Additional
+Account:
+	required	pam_faillock.so dir=/var/lib/halcyon/faillock

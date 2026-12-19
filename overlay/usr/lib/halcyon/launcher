@@ -37,8 +37,8 @@ def wallpaper_path():
         path = hc.run("xfconf-query", "-c", "xfce4-desktop", "-p", prop).strip()
         if path and os.path.exists(path):
             return path
-    return ("/usr/share/backgrounds/halcyon/half-dome-night.jpg" if hc.appearance() == "dark"
-            else "/usr/share/backgrounds/halcyon/half-dome.jpg")
+    return ("/usr/share/backgrounds/halcyon/waves-night.jpg" if hc.appearance() == "dark"
+            else "/usr/share/backgrounds/halcyon/waves.jpg")
 
 
 class Launcher(Gtk.Window):

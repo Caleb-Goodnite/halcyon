@@ -1,0 +1,6 @@
+Name: Halcyon: wait after too many wrong passwords (count)
+Default: yes
+Priority: 0
+Auth-Type: Primary
+Auth:
+	[default=die]	pam_faillock.so authfail deny=3 unlock_time=60 fail_interval=900 dir=/var/lib/halcyon/faillock

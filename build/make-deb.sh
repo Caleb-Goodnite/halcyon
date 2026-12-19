@@ -77,7 +77,7 @@ mkdir -p "$R/DEBIAN"
 } > "$R/DEBIAN/control"
 # Files in /etc are settings: an update replaces them unless you edited them yourself.
 (cd "$R" && find etc -type f -printf '/%p\n' | sort) > "$R/DEBIAN/conffiles"
-install -m755 "$SRC/build/deb/preinst" "$SRC/build/deb/postinst" "$SRC/build/deb/postrm" "$R/DEBIAN/"
+install -m755 "$SRC/build/deb/preinst" "$SRC/build/deb/postinst" "$SRC/build/deb/prerm" "$SRC/build/deb/postrm" "$R/DEBIAN/"
 
 mkdir -p "$OUT"
 deb="$OUT/halcyon-desktop_${VERSION#*:}_${ARCH}.deb"

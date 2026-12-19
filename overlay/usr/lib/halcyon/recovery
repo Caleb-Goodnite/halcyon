@@ -3,15 +3,19 @@
 
 Repair the system, reset a password, check or erase disks, get help on the web, or open a
 Terminal. It runs as the administrator (root) in its own small session, with no login window,
-so it also works when your account or the desktop doesn't. It asks for no password of its own:
-an encrypted disk already asked for its password before Recovery could start, and anyone who can
-start an unencrypted computer from a USB drive could reach these tools anyway.
+so it also works when your account or the desktop doesn't. Like a Mac's Recovery, it first asks
+for the password of an administrator on this computer, so restarting into Recovery is no way
+around anyone's password. Wrong passwords make you wait longer and longer before trying again.
 
   --window   run as an ordinary window inside a desktop session (for trying it out)
 """
+import ctypes
+import ctypes.util
+import grp
 import os
 import pwd
 import re
+import time
 import subprocess
 import sys
 import threading
@@ -25,7 +29,7 @@ from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 WINDOWED = "--window" in sys.argv
 LIVE = os.path.isdir("/run/live")
-WALLPAPER = "/usr/share/backgrounds/halcyon/half-dome-night.jpg"
+WALLPAPER = "/usr/share/backgrounds/halcyon/waves-night.jpg"
 ENV = dict(os.environ, DEBIAN_FRONTEND="noninteractive", LC_ALL="C.UTF-8",
            APT_LISTCHANGES_FRONTEND="none", NEEDRESTART_MODE="a")
 CSS = b"""
@@ -58,6 +62,50 @@ def people():
         if 1000 <= p.pw_uid < 60000 and not p.pw_shell.endswith(("nologin", "false")):
             out.append((p.pw_name, p.pw_gecos.split(",")[0] or p.pw_name))
     return sorted(out, key=lambda u: u[1].lower())
+
+
+def administrators():
+    """People who may unlock Recovery: members of the sudo group with a usable password."""
+    try:
+        members = set(grp.getgrnam("sudo").gr_mem)
+    except KeyError:
+        members = set()
+    hashes = shadow_hashes()
+    return [(login, name) for login, name in people() if login in members and usable(hashes.get(login, ""))]
+
+
+def shadow_hashes():
+    out = {}
+    try:
+        with open("/etc/shadow") as f:
+            for line in f:
+                parts = line.split(":")
+                if len(parts) > 1:
+                    out[parts[0]] = parts[1]
+    except OSError:
+        pass
+    return out
+
+
+def usable(h):
+    return bool(h) and not h.startswith(("!", "*"))
+
+
+_libcrypt = None
+
+
+def password_ok(login, password):
+    """Check a password against /etc/shadow with the system's crypt() (yescrypt, SHA-512...)."""
+    global _libcrypt
+    h = shadow_hashes().get(login, "")
+    if not usable(h):
+        return False
+    if _libcrypt is None:
+        _libcrypt = ctypes.CDLL(ctypes.util.find_library("crypt") or "libcrypt.so.1")
+        _libcrypt.crypt.restype = ctypes.c_char_p
+        _libcrypt.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    out = _libcrypt.crypt(password.encode(), h.encode())
+    return out is not None and out.decode() == h
 
 
 def online():
@@ -124,12 +172,16 @@ class Recovery(Gtk.Window):
         bar.pack_end(wifi)
 
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=150)
+        self.failures, self.wait_until = 0, 0.0
+        self.stack.add_named(self.unlock_page(), "unlock")
         self.stack.add_named(self.tools_page(), "tools")
         self.stack.add_named(self.password_page(), "password")
         self.stack.add_named(self.repair_page(), "repair")
         self.add(self.stack)
         self.show_all()
-        self.show_page("tools")
+        # On the live USB there are no accounts to protect; with no administrator at all there is
+        # nobody who could unlock it, so the tools are open (reinstalling is the way out then).
+        self.show_page("unlock" if self.admins and not LIVE else "tools")
 
     # ---- pages
     def tools_page(self):
@@ -178,6 +230,70 @@ class Recovery(Gtk.Window):
         self.continue_button = go
         box.set_size_request(520, -1)
         return box
+
+    def unlock_page(self):
+        self.admins = administrators()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_border_width(20)
+        box.pack_start(hc.label("<b><big>Unlock Recovery</big></b>", markup=True), False, False, 0)
+        box.pack_start(hc.label("Choose an administrator and enter their password.", "hc-caption"), False, False, 0)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, margin_top=8)
+        self.admin = Gtk.ComboBoxText(hexpand=True)
+        for login, name in self.admins:
+            self.admin.append(login, f"{name} ({login})" if name != login else login)
+        self.admin.set_active(0)
+        self.admin_pw = Gtk.Entry(visibility=False, activates_default=True, hexpand=True)
+        for r, (text, w) in enumerate((("Administrator:", self.admin), ("Password:", self.admin_pw))):
+            grid.attach(hc.label(text, xalign=1.0), 0, r, 1, 1)
+            grid.attach(w, 1, r, 1, 1)
+        box.pack_start(grid, False, False, 0)
+        self.unlock_message = hc.label("", "hc-caption", wrap=True)
+        box.pack_start(self.unlock_message, False, False, 0)
+        box.pack_start(hc.label("Forgot every administrator password? Start up from a Halcyon USB drive "
+                                "and reinstall. Your files can't be recovered without a password.",
+                                "hc-caption", wrap=True), False, False, 0)
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        self.unlock_button = hc.add_class(Gtk.Button(label="Continue"), "suggested-action")
+        self.unlock_button.set_can_default(True)
+        self.unlock_button.connect("clicked", lambda *_: self.unlock())
+        buttons.pack_end(self.unlock_button, False, False, 0)
+        box.pack_start(buttons, False, False, 0)
+        return box
+
+    def unlock(self):
+        left = self.wait_until - time.monotonic()
+        if left > 0:
+            return
+        login, pw = self.admin.get_active_id(), self.admin_pw.get_text()
+        self.admin_pw.set_text("")
+        if login and password_ok(login, pw):
+            self.failures = 0
+            self.show_page("tools")
+            return
+        self.failures += 1
+        if self.failures < 3:
+            self.unlock_message.set_text("That password is incorrect.")
+            return
+        # 1 minute after the third wrong try, then 5, 15 and 60 minutes
+        delay = (60, 300, 900, 3600)[min(self.failures - 3, 3)]
+        self.wait_until = time.monotonic() + delay
+        self.admin_pw.set_sensitive(False)
+        self.unlock_button.set_sensitive(False)
+        GLib.timeout_add_seconds(1, self.countdown)
+        self.countdown()
+
+    def countdown(self):
+        left = int(self.wait_until - time.monotonic() + 0.999)
+        if left <= 0:
+            self.unlock_message.set_text("Try again.")
+            self.admin_pw.set_sensitive(True)
+            self.unlock_button.set_sensitive(True)
+            self.admin_pw.grab_focus()
+            return False
+        mins = (left + 59) // 60
+        self.unlock_message.set_text(
+            f"Too many wrong passwords. Try again in {mins} minute{'s' if mins != 1 else ''}.")
+        return True
 
     def password_page(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -233,7 +349,10 @@ class Recovery(Gtk.Window):
     def show_page(self, name):
         self.stack.set_visible_child_name(name)
         self.back.set_visible(name == "password")
-        if name == "tools":
+        if name == "unlock":
+            self.unlock_button.grab_default()
+            self.admin_pw.grab_focus()
+        elif name == "tools":
             self.continue_button.grab_default()
             self.list.grab_focus()
         elif name == "password":

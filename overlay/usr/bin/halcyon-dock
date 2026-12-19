@@ -590,12 +590,18 @@ class DockView(Gtk.Window):
         return {
             "top": max(3, round(s * 0.085)), "bottom": max(5, round(s * 0.135)),
             "gap": max(3, round(s * 0.11)), "side": max(6, round(s * 0.16)),
-            "sep": max(14, round(s * 0.42)), "radius": 4.5,
+            "sep": max(14, round(s * 0.42)),
+            # Big Sur style: a rounded bar that floats a little above the bottom edge
+            "radius": max(8, round(s * 0.30)), "float": max(3, round(s * 0.08)),
         }
 
     def bar_height(self):
         m = self.metrics()
         return m["top"] + self.size + m["bottom"]
+
+    def reserved(self):
+        """The bar plus the gap under it: the space the Dock takes at the bottom of the screen."""
+        return self.bar_height() + self.metrics()["float"]
 
     def headroom(self):
         if not self.get_screen().is_composited():
@@ -606,7 +612,7 @@ class DockView(Gtk.Window):
 
     def place(self):
         geo = self.monitor_geo()
-        h = self.bar_height() + self.headroom()
+        h = self.reserved() + self.headroom()
         self.win_w, self.win_h = geo.width, h
         self.set_size_request(geo.width, h)
         self.resize(geo.width, h)
@@ -640,11 +646,11 @@ class DockView(Gtk.Window):
         for i, w, sc in zip(items, final, scales):
             out.append((i, x, w, s * sc if i.kind != "sep" else 0))
             x += w + m["gap"]
-        bar_y = self.win_h - self.bar_height()
+        bar_y = self.win_h - self.reserved()
         return out, (x0, bar_y, total, self.bar_height())
 
     def slide_offset(self):
-        return self.hidden * (self.bar_height() + 2)
+        return self.hidden * (self.reserved() + 2)
 
     # ---- backdrop: a blurred copy of the wallpaper behind the bar, so it looks frosted
     def load_backdrop(self):
@@ -656,8 +662,8 @@ class DockView(Gtk.Window):
             if path and os.path.exists(path):
                 break
         if not path or not os.path.exists(path):
-            path = "/usr/share/backgrounds/halcyon/half-dome-night.jpg" if hc.appearance() == "dark" else \
-                "/usr/share/backgrounds/halcyon/half-dome.jpg"
+            path = "/usr/share/backgrounds/halcyon/waves-night.jpg" if hc.appearance() == "dark" else \
+                "/usr/share/backgrounds/halcyon/waves.jpg"
         try:
             pb = GdkPixbuf.Pixbuf.new_from_file(path)
         except GLib.Error:
@@ -704,7 +710,7 @@ class DockView(Gtk.Window):
         if gw is None:
             return
         root_h = self.get_screen().get_root_window().get_height()
-        bottom = 0 if self.dock.config["autohide"] else self.bar_height() + root_h - (self.geo.y + self.geo.height)
+        bottom = 0 if self.dock.config["autohide"] else self.reserved() + root_h - (self.geo.y + self.geo.height)
         strut = (bottom, self.geo.x, self.geo.x + self.geo.width - 1)
         if strut == self.strut:
             return
@@ -890,13 +896,14 @@ class DockView(Gtk.Window):
         GLib.timeout_add_seconds(secs, tick)
 
     def bar_path(self, cr, x, y, w, h, r):
+        """A rectangle with all four corners rounded."""
+        r = min(r, h / 2, w / 2)
         cr.new_path()
-        cr.move_to(x, y + h)
-        cr.line_to(x, y + r)
         cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
-        cr.line_to(x + w - r, y)
         cr.arc(x + w - r, y + r, r, 1.5 * math.pi, 2 * math.pi)
-        cr.line_to(x + w, y + h)
+        cr.arc(x + w - r, y + h - r, r, 0, 0.5 * math.pi)
+        cr.arc(x + r, y + h - r, r, 0.5 * math.pi, math.pi)
+        cr.close_path()
 
     def on_draw(self, _w, cr):
         dark = hc.appearance() == "dark"
@@ -919,7 +926,7 @@ class DockView(Gtk.Window):
         x0, by, bw, bh = bar
         x0, bw = round(x0) + 0.5, round(bw) - 1
         # bar: frosted wallpaper, tint, hairline border, soft inner highlight
-        self.bar_path(cr, x0, by + 0.5, bw, bh, m["radius"])
+        self.bar_path(cr, x0, by + 0.5, bw, bh - 1, m["radius"])
         cr.close_path()
         cr.save()
         cr.clip_preserve()
@@ -932,11 +939,11 @@ class DockView(Gtk.Window):
         cr.paint()
         cr.restore()
         cr.new_path()
-        self.bar_path(cr, x0 + 1, by + 1.5, bw - 2, bh, m["radius"] - 1)
+        self.bar_path(cr, x0 + 1, by + 1.5, bw - 2, bh - 3, m["radius"] - 1)
         cr.set_source_rgba(1, 1, 1, 0.10 if dark else 0.55)
         cr.set_line_width(1)
         cr.stroke()
-        self.bar_path(cr, x0, by + 0.5, bw, bh, m["radius"])
+        self.bar_path(cr, x0, by + 0.5, bw, bh - 1, m["radius"])
         cr.set_source_rgba(0, 0, 0, 0.55 if dark else 0.16)
         cr.stroke()
 
@@ -1106,7 +1113,7 @@ class DockView(Gtk.Window):
     # ---- reordering by dragging
     def drag_moved(self, event):
         self.drag_x = event.x
-        bar_top = self.win_h - self.bar_height()
+        bar_top = self.win_h - self.reserved()
         self.drag_lift = max(0, bar_top - event.y)
         self.drag_off = self.dragging.pinned and event.y < bar_top - self.size * 1.3
         if not self.drag_off:

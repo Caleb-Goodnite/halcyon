@@ -410,8 +410,7 @@ def write_icons():
             f.write(CONTROL_CENTER_SVG)
         with open(path(icons, f"{d}/halcyon-notification-center-symbolic.svg"), "w") as f:
             f.write(NOTIFICATION_CENTER_SVG.replace("INK", "#2e3436"))
-    for size in (48, 128, 256):
-        render_svg(logo_svg(), size, path(icons, f"{size}x{size}/apps/halcyon-logo.png"))
+    # No fixed-size PNGs: GTK would pick one and stretch it on a scaled (HiDPI) screen.
     # Small icon themes layered on elementary: they hold the menu-bar glyphs, dark for the
     # light appearance and white for dark, so switching appearance swaps them automatically.
     for theme, ink, base in (("Halcyon", "#1a1a1a", "elementary-xfce"), ("Halcyon-Dark", "#f2f2f2", "elementary-xfce-dark")):
@@ -551,8 +550,54 @@ def wallpaper(kind, w=2560, h=1600, seed=11):
 WALLPAPERS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wallpapers")
 
 
+WAVE_PALETTES = {
+    # (top of sky, bottom of sky), then the bands from back to front, each (top colour, bottom colour)
+    "day": (("#3d7bd9", "#a9c8f5"), [("#7fa6ef", "#4f6fd8"), ("#8a6fe0", "#5a4cc7"),
+                                     ("#e98bb8", "#b45fbf"), ("#ffb37a", "#f0708a"), ("#ffd29a", "#ff9a6b")]),
+    "night": (("#0b1230", "#26316b"), [("#2c3f8f", "#1a2766"), ("#3e2f86", "#241d5e"),
+                                       ("#6a2f78", "#3d1f5c"), ("#a2456e", "#5b2556"), ("#d0706e", "#7a3352")]),
+}
+
+
+def wave_wallpaper(kind, w=3840, h=2160, seed=7):
+    """Original abstract art: soft overlapping waves of colour, lit from above (the default)."""
+    rnd = random.Random(seed)
+    sky, bands = WAVE_PALETTES[kind]
+    top, bottom = hexrgb(sky[0])[:3], hexrgb(sky[1])[:3]
+    col = Image.new("RGB", (1, h))
+    for y in range(h):
+        col.putpixel((0, y), lerp(top, bottom, y / (h - 1)))
+    img = col.resize((w, h)).convert("RGBA")
+    n = len(bands)
+    for i, (c1, c2) in enumerate(bands):
+        base = h * (0.42 + 0.11 * i)
+        amp = h * (0.10 - 0.012 * i)
+        f1, f2 = rnd.uniform(0.6, 1.1), rnd.uniform(1.4, 2.2)
+        p1, p2 = rnd.uniform(0, math.tau), rnd.uniform(0, math.tau)
+        pts = [(x, base + amp * math.sin(f1 * math.tau * x / w + p1) + amp * 0.35 * math.sin(f2 * math.tau * x / w + p2))
+               for x in range(0, w + 16, 16)]
+        mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(mask).polygon(pts + [(w, h), (0, h)], fill=255)
+        mask = mask.filter(ImageFilter.GaussianBlur(h * 0.004))
+        a, b = hexrgb(c1)[:3], hexrgb(c2)[:3]
+        g = Image.new("RGB", (1, h))
+        y0 = int(min(p[1] for p in pts))
+        for y in range(h):
+            g.putpixel((0, y), lerp(a, b, max(0.0, min(1.0, (y - y0) / max(1, h - y0)))))
+        layer = g.resize((w, h)).convert("RGBA")
+        # a soft shadow above each band separates it from the one behind
+        shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        shadow.putalpha(mask.point(lambda v: v * 0.22).filter(ImageFilter.GaussianBlur(h * 0.02)))
+        img.alpha_composite(shadow, (0, -int(h * 0.006)))
+        layer.putalpha(mask)
+        img.alpha_composite(layer)
+    return img.convert("RGB")
+
+
 def write_wallpapers():
-    """The Half Dome photos are the defaults; the drawn ridges stay as extra choices."""
+    """The drawn waves are the defaults; the Half Dome photos and drawn ridges stay as choices."""
+    for kind, name in (("day", "waves"), ("night", "waves-night")):
+        wave_wallpaper(kind).save(path(ROOT, f"usr/share/backgrounds/halcyon/{name}.jpg"), quality=92)
     for kind, name in (("day", "ridge-day"), ("night", "ridge-night")):
         wallpaper(kind).save(path(ROOT, f"usr/share/backgrounds/halcyon/{name}.jpg"), quality=90)
     for name in ("half-dome.jpg", "half-dome-night.jpg", "CREDITS"):
@@ -562,22 +607,23 @@ def write_wallpapers():
 
 # ---------------------------------------------------------------- window decorations (xfwm4)
 
-TITLE_H = 22
-RADIUS = 5
+TITLE_H = 28
+RADIUS = 10
 BTN_W = 20
 DOT = 12
 
 XFWM_STYLES = {
     "Halcyon": {
-        "active": ((237, 237, 237), (214, 214, 214)), "inactive": ((246, 246, 246), (246, 246, 246)),
-        "outline": (0, 0, 0, 64), "outline_inactive": (0, 0, 0, 40), "sep": (0, 0, 0, 40),
-        "highlight": (255, 255, 255, 190), "dot_inactive": (220, 220, 220),
+        # Big Sur: flat title bars, a hairline under them, no shine
+        "active": ((232, 232, 232), (232, 232, 232)), "inactive": ((246, 246, 246), (246, 246, 246)),
+        "outline": (0, 0, 0, 46), "outline_inactive": (0, 0, 0, 30), "sep": (0, 0, 0, 26),
+        "highlight": (255, 255, 255, 0), "dot_inactive": (221, 221, 221),
         "text": "#4d4d4d", "text_inactive": "#b2b2b2",
     },
     "Halcyon-Dark": {
-        "active": ((66, 66, 68), (52, 52, 54)), "inactive": ((46, 46, 48), (46, 46, 48)),
-        "outline": (0, 0, 0, 170), "outline_inactive": (0, 0, 0, 140), "sep": (0, 0, 0, 120),
-        "highlight": (255, 255, 255, 22), "dot_inactive": (86, 86, 92),
+        "active": ((58, 58, 60), (58, 58, 60)), "inactive": ((44, 44, 46), (44, 44, 46)),
+        "outline": (0, 0, 0, 170), "outline_inactive": (0, 0, 0, 140), "sep": (0, 0, 0, 110),
+        "highlight": (255, 255, 255, 18), "dot_inactive": (82, 82, 86),
         "text": "#e6e6ea", "text_inactive": "#7c7c84",
     },
 }
@@ -623,18 +669,19 @@ def draw_button(bg_column, color, glyph, kind):
     d = ImageDraw.Draw(layer)
     cx, cy, r = W / 2, H / 2, DOT * S / 2
     ring = tuple(max(0, int(c * 0.82)) for c in color)
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=color + (255,), outline=ring + (255,), width=max(1, S // 2))
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=color + (255,), outline=ring + (255,), width=max(1, S * DOT // 24))
     sheen = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     ImageDraw.Draw(sheen).ellipse([cx - r * 0.8, cy - r * 0.95, cx + r * 0.8, cy + r * 0.1], fill=(255, 255, 255, 34))
     layer.alpha_composite(sheen)
     if glyph:
         g = (60, 20, 10, 165) if kind != "maximize" else (10, 60, 20, 165)
-        lw, a = round(1.3 * S), 2.6 * S
+        k = DOT / 12  # 2 for the 2x (-xhdpi) theme
+        lw, a = round(1.3 * S * k), 2.6 * S * k
         if kind == "close":
             d.line([cx - a, cy - a, cx + a, cy + a], fill=g, width=lw)
             d.line([cx - a, cy + a, cx + a, cy - a], fill=g, width=lw)
         elif kind == "hide":
-            d.line([cx - a - S * 0.4, cy, cx + a + S * 0.4, cy], fill=g, width=lw)
+            d.line([cx - a - S * 0.4 * k, cy, cx + a + S * 0.4 * k, cy], fill=g, width=lw)
         else:
             d.line([cx - a, cy, cx + a, cy], fill=g, width=lw)
             d.line([cx, cy - a, cx, cy + a], fill=g, width=lw)
@@ -644,15 +691,26 @@ def draw_button(bg_column, color, glyph, kind):
 
 
 def write_xfwm4():
+    """Write each frame theme at 1x, and a "-xhdpi" copy at 2x that xfwm4 picks by itself when
+    the screen is scaled 2x, so title bars and buttons stay sharp on 4K displays."""
+    global TITLE_H, RADIUS, BTN_W, DOT
+    base = TITLE_H, RADIUS, BTN_W, DOT
+    for k, suffix in ((1, ""), (2, "-xhdpi")):
+        TITLE_H, RADIUS, BTN_W, DOT = (v * k for v in base)
+        write_xfwm4_at(k, suffix)
+    TITLE_H, RADIUS, BTN_W, DOT = base
+
+
+def write_xfwm4_at(k, suffix):
     for name, st in XFWM_STYLES.items():
-        out = os.path.join(ROOT, "usr/share/themes", name, "xfwm4")
+        out = os.path.join(ROOT, "usr/share/themes", name + suffix, "xfwm4")
         os.makedirs(out, exist_ok=True)
         for state in ("active", "inactive"):
             t = title_template(st, state)
             w = t.width
             t.crop((0, 0, RADIUS, TITLE_H)).save(f"{out}/top-left-{state}.png")
             t.crop((w - RADIUS, 0, w, TITLE_H)).save(f"{out}/top-right-{state}.png")
-            mid = t.crop((RADIUS, 0, RADIUS + 8, TITLE_H))
+            mid = t.crop((RADIUS, 0, RADIUS + 8 * k, TITLE_H))
             for i in range(1, 6):
                 mid.save(f"{out}/title-{i}-{state}.png")
             line = solid(st["outline" if state == "active" else "outline_inactive"], st[state][1])
@@ -679,7 +737,7 @@ def write_xfwm4():
                     blank.save(f"{out}/{extra}-{s}.png")
         with open(f"{out}/themerc", "w") as f:
             f.write(f"""# Halcyon window decorations (generated)
-button_offset=6
+button_offset={8 * k}
 button_spacing=0
 full_width_title=true
 title_horizontal_offset=0
@@ -884,7 +942,7 @@ terminal-font: "GNU Unifont Regular 16"
 def write_calamares(day, logo):
     out = os.path.join(ROOT, "etc/calamares/branding/halcyon")
     os.makedirs(out, exist_ok=True)
-    logo.resize((128, 128), Image.LANCZOS).save(f"{out}/logo.png")
+    logo.resize((256, 256), Image.LANCZOS).save(f"{out}/logo.png")
     slides = [
         ("Welcome to Halcyon OS", "A calm, familiar desktop that stays out of your way."),
         ("Nothing is collected", "No accounts, no tracking. Privacy & Security shows what talks to the internet."),

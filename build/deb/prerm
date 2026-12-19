@@ -1,0 +1,6 @@
+#!/bin/sh
+# Take the login lockout out of the PAM settings while its profiles are still on disk.
+set -e
+if [ "$1" = remove ]; then
+  pam-auth-update --package --remove halcyon-faillock halcyon-faillock-count >/dev/null 2>&1 || true
+fi

@@ -1,0 +1,40 @@
+#!/bin/sh
+# display-scale 1|2|auto: draw everything at 1x or 2x (sharp HiDPI, like a 4K laptop should look).
+# "auto" picks 2x for screens 3000+ pixels wide and leaves others alone (used at first login).
+# Also undoes the stretch-type scaling from the Resolution dialog, which makes everything blurry.
+set -u
+f=${1:-auto}
+outputs=$(xrandr --current | awk '/ connected/{print $1}')
+if [ "$f" = auto ]; then
+    w=$(xrandr --current | grep -oE ' connected( primary)? [0-9]+x' | grep -oE '[0-9]+' | sort -n | tail -1)
+    [ "${w:-0}" -ge 3000 ] || exit 0
+    f=2
+fi
+case "$f" in 1|2) ;; *) echo "usage: display-scale 1|2|auto" >&2; exit 2 ;; esac
+
+for o in $outputs; do xrandr --output "$o" --scale 1x1 2>/dev/null; done
+for p in $(xfconf-query -c displays -l 2>/dev/null | grep -E '/Scale/[XY]$'); do
+    xfconf-query -c displays -p "$p" -s 1.0 2>/dev/null
+done
+xfconf-query -c xsettings -p /Gdk/WindowScalingFactor -n -t int -s "$f"
+# Title bars: xfwm4 doesn't pick its 2x ("-xhdpi") art by itself, so name it.
+theme=$(xfconf-query -c xfwm4 -p /general/theme 2>/dev/null)
+base=${theme%-xhdpi}
+if [ "$f" = 2 ] && [ -d "/usr/share/themes/$base-xhdpi/xfwm4" ]; then
+    xfconf-query -c xfwm4 -p /general/theme -n -t string -s "$base-xhdpi"
+elif [ -n "$base" ]; then
+    xfconf-query -c xfwm4 -p /general/theme -n -t string -s "$base"
+fi
+
+# The window manager picks the sharp "-xhdpi" title bars only when it starts, and the panel and
+# Dock lay themselves out at start, so restart whichever are running (none are at first login).
+if pgrep -x -u "$(id -u)" xfwm4 >/dev/null; then
+    setsid -f xfwm4 --replace >/dev/null 2>&1
+    xfce4-panel -r >/dev/null 2>&1 &
+    # The session restarts the Dock when it exits; start it only if that didn't happen.
+    if pkill -f /usr/bin/halcyon-dock; then
+        sleep 3
+        pgrep -f /usr/bin/halcyon-dock >/dev/null || setsid -f halcyon-dock >/dev/null 2>&1
+    fi
+fi
+exit 0

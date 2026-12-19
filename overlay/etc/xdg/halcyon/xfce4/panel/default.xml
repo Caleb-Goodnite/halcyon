@@ -15,7 +15,7 @@
       <property name="background-style" type="uint" value="1"/>
       <property name="background-rgba" type="array">
         <value type="double" value="0.965"/><value type="double" value="0.965"/>
-        <value type="double" value="0.965"/><value type="double" value="0.80"/>
+        <value type="double" value="0.965"/><value type="double" value="0.62"/>
       </property>
       <property name="enter-opacity" type="uint" value="100"/>
       <property name="leave-opacity" type="uint" value="100"/>

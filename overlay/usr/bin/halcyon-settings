@@ -310,6 +310,16 @@ def pane_displays(win):
                                          marks=[(3, "☼"), (100, "☀")])))
     else:
         rows.append(("Brightness", note("This display's brightness is set with its own buttons.")))
+    scaling = Gtk.ComboBoxText()
+    scaling.append("1", "Default")
+    scaling.append("2", "Larger and sharp (2×, for 4K screens)")
+    now = hc.run("xfconf-query", "-c", "xsettings", "-p", "/Gdk/WindowScalingFactor")
+    scaling.set_active_id("2" if now == "2" else "1")
+    scaling.set_halign(Gtk.Align.START)
+    scaling.connect("changed", lambda c: hc.spawn("/usr/lib/halcyon/display-scale", c.get_active_id()))
+    rows.append(("Scaling", scaling))
+    rows.append(("", note("Use this instead of Scale under Resolution and Arrangement, which "
+                          "stretches the picture and makes text and icons blurry.")))
     return page(form(rows), more("Resolution and Arrangement…", "xfce4-display-settings"))
 
 
