@@ -1,0 +1,24 @@
+Package: halcyon-desktop
+Architecture: amd64
+Version: 1:8+1.6
+Priority: optional
+Section: misc
+Maintainer: Halcyon OS <https://github.com/Caleb-Goodnite/halcyon-releases>
+Installed-Size: 8040
+Depends: adwaita-icon-theme, alsa-utils, amd64-microcode, apparmor, appmenu-gtk3-module, appmenu-registrar, at-spi2-core, atril, bash-completion, blueman, bluez, brightnessctl, btrfs-progs, ca-certificates, console-setup, cryptsetup, cryptsetup-initramfs, cups, cups-filters, cups-pk-helper, dbus, dbus-user-session, dconf-cli, dconf-gsettings-backend, dosfstools, e2fsprogs, earlyoom, efibootmgr, elementary-xfce-icon-theme, exfatprogs, file, firefox-esr, firmware-amd-graphics, firmware-atheros, firmware-brcm80211, firmware-intel-graphics, firmware-intel-sound, firmware-iwlwifi, firmware-linux-free, firmware-mediatek, firmware-realtek, firmware-sof-signed, fonts-dejavu-core, fonts-inter, fonts-liberation2, fonts-noto-color-emoji, geary, gir1.2-gst-plugins-base-1.0, gir1.2-gstreamer-1.0, gir1.2-gtk-3.0, gir1.2-gtksource-4, gir1.2-lightdm-1, gir1.2-nm-1.0, gir1.2-polkit-1.0, gir1.2-poppler-0.18, gir1.2-webkit2-4.1, gir1.2-wnck-3.0, gnome-calendar, gnome-contacts, gnome-session-canberra, grub-efi-amd64-bin, grub-efi-amd64-signed, grub-pc-bin, grub2-common, gsettings-desktop-schemas, gstreamer1.0-gl, gstreamer1.0-gtk3, gstreamer1.0-libav, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-good, gstreamer1.0-plugins-ugly, gvfs, gvfs-backends, gvfs-fuse, i965-va-driver, initramfs-tools, intel-media-va-driver, intel-microcode, ipp-usb, iproute2, iputils-ping, iw, kbd, keyboard-configuration, keyd, less, libcanberra-gtk3-module, libgl1-mesa-dri, libglx-mesa0, libnotify-bin, light-locker, lightdm, linux-image-amd64, locales, lxpolkit, mesa-va-drivers, mousepad, nano, network-manager, network-manager-applet, ntfs-3g, openssl, os-prober, p11-kit-modules, parole, parted, pavucontrol, pci.ids, pciutils, picom, pipewire, pipewire-alsa, pipewire-pulse, pkexec, plymouth, plymouth-themes, polkitd, procps, psmisc, python3-dbus, python3-gi, python3-gi-cairo, python3-mutagen, python3-psutil, ristretto, rofi, rsync, shim-signed, shotwell, slick-greeter, sudo, system-config-printer, systemd-sysv, systemd-timesyncd, thermald, thunar, thunar-archive-plugin, thunar-volman, tlp, tlp-rdw, tumbler, tzdata, udev, udisks2, ufw, unattended-upgrades, unzip, upower, usbutils, user-setup, wget, wireless-regdb, wireplumber, wmctrl, wpasupplicant, x11-utils, x11-xserver-utils, xarchiver, xclip, xdg-user-dirs, xdg-user-dirs-gtk, xdg-utils, xdotool, xfce4-appmenu-plugin, xfce4-notifyd, xfce4-panel, xfce4-power-manager, xfce4-power-manager-plugins, xfce4-pulseaudio-plugin, xfce4-screenshooter, xfce4-session, xfce4-settings, xfce4-taskmanager, xfce4-terminal, xfce4-weather-plugin, xfconf, xfdesktop4, xfsprogs, xfwm4, xinit, xserver-xorg-core, xserver-xorg-input-libinput, xserver-xorg-legacy, xserver-xorg-video-all, xz-utils, zram-tools, zstd
+Filename: pool/main/dev/halcyon-desktop_8+1.6_amd64.deb
+Size: 4491348
+MD5sum: 01ab6f6453594f662e920c1bc37eab40
+SHA1: ee750ec5d87eb29dcd027272b1a9437c9f5580bf
+SHA256: 9c014745ac20916fd8cc70c79c91e429d39365805f606bc07913ed8bab868465
+SHA512: e9fb5461cf481c2b0721d59e044e79ce26a808c0f7a6957f5aa07f4f12be5aeac5d035bd62ed9b5e31eab8aa95000f9b299c311f4c202a7a6f2c328961c8aa93
+Description: Halcyon OS 1.6 desktop
+ * Laptop feedback fixes: brightness, Low Power Mode, certificates, history
+ * Login lockout, locked Recovery, sharp 4K scaling, Big Sur look
+ * Halcyon 1.6: Mac keyboard, restart-to-update, laptop fixes
+ * Halcyon 1.5: Horizon browser, Ctrl-H Recovery, system tools, menu bar fixes
+ * picom: match app-drawn title bars on the client window, so Settings gets no grey rectangle
+ * picom: turn off damage tracking; with blur it left stale blurred rectangles on screen
+ * Halcyon 1.0: login window, accounts, sounds, crash alerts, DMS, Apps page
+ * Halcyon OS: initial build system, themes, and apps
+

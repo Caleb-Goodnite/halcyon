@@ -1,0 +1,42 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: amd64 arm64
+Codename: dev
+Components: main
+Date: Sat, 19 Dec 2026 04:20:31 +0000
+Description: Halcyon updates (dev)
+Label: Halcyon
+Origin: Halcyon
+Suite: dev
+MD5Sum:
+ 64129a6baf2d7698bcd9e8a87417990e             2391 Release
+ 7d0abaa767efe2ed826fab3723d2406d             3939 main/binary-amd64/Packages
+ a487338316ae6446e155712a7259e4e4             1957 main/binary-amd64/Packages.gz
+ ccac3aeb30c49882cf9e1a5b9939d721             3843 main/binary-arm64/Packages
+ a10b949068924be78046a3ee0bd6c5c3             1928 main/binary-arm64/Packages.gz
+SHA1:
+ 722470c4d5ed0e61e6338b495b32768ce47014de             2391 Release
+ 20495b90129360cfe252991431485b3ec22e206c             3939 main/binary-amd64/Packages
+ 8732572ff696831002c6ab4412a456e7cd90a3cc             1957 main/binary-amd64/Packages.gz
+ d739c2f29d19f593ca50a5c28f8367c40c160e12             3843 main/binary-arm64/Packages
+ 5c243a21eab44a0fefb7377574e2f767a779e047             1928 main/binary-arm64/Packages.gz
+SHA256:
+ 6f602ce6c8c686854243ed21780eb18bf35810d36cba1de401fc35be41260c7c             2391 Release
+ c89b3aeda9aeebbb4254ebad40f57a6eca7b3fac82475440858a300eea36ede5             3939 main/binary-amd64/Packages
+ b292e2f5fc7dd741a70d5f3e1d51662bc5309a67c41c8729376e6c5938eb5602             1957 main/binary-amd64/Packages.gz
+ 8228ce2379e3be0f2a4bd8e6f7e805b07457f03ed28b33eb32b96e24026d6fa8             3843 main/binary-arm64/Packages
+ af2a821b52f2d8aa83e112f92dbfca5f3245d83839a62d6b0e1f2551a9e23bc2             1928 main/binary-arm64/Packages.gz
+SHA512:
+ cbee98c78bddcc19e2897da6b0180e38b7168a0732a03d885742da85325591cb2082489f9f11bb41641e382bac89e15aeedfa474ae2cb7c0709f9be3cadf7685             2391 Release
+ 28efed15a6c3b824fddf4b2a391dcf0c3244b14c7e9f01119a7e43f42302c288244aa8b37469dc2b66583f11dde0b206606d78b09c332e9d6caeb8919a28a3bd             3939 main/binary-amd64/Packages
+ dd8d830ca7d10bf9c7301644101249197bb2ba618fc9be859abae2ca4b8a0e20518b0a58cb86378f88ce34d27b8ed28534041bdf730ef38746f8d8d17c1223a9             1957 main/binary-amd64/Packages.gz
+ 2f5258088d611cee74ecac03c84ff32185783badf3f49783640b7e4266becb64c40b809fd50b2c91c015d137775fcf28ca5f2b39d81d39115aed34a19627376f             3843 main/binary-arm64/Packages
+ bb2bc6d7c8d8635df29e2ab88a966c2f232fc8e4429e95d84dd1a3d03eedf2db44300f78965cd404f1a370ac47a8104ed8fda0586fb8935c3e5879e117e0fd21             1928 main/binary-arm64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQS6IMpA5it9hDpWbjgZAof7s6m2vQUCayYGDwAKCRAZAof7s6m2
+veg3AP42ApAdl3o9iRfRRIYiF/rJDu4ZmSN+XkgEWbePnZr5MAEAwYAjOLiRL1iL
+qP/b1coYNQ9meTkPSW2P1OqKFysGYwQ=
+=nXCL
+-----END PGP SIGNATURE-----
