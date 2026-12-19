@@ -63,14 +63,20 @@ class Overview(Gtk.ApplicationWindow):
 
         events = Gtk.EventBox()
         events.set_visible_window(False)
-        events.connect("button-press-event", lambda *_: self.close())
+        # Close on a click on empty space only (released there), never on a press on a window
+        # card: that would close Mission Control before the card's click or drag registered.
+        events.add_events(Gdk.EventMask.BUTTON_RELEASE_MASK)
+        events.connect("button-release-event", self.on_background_release)
+        self.background = {self, events}
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.pack_start(self.spaces_bar(), False, False, 0)
         outer.pack_start(events, True, True, 0)
         self.add(outer)
 
         if not windows:
-            events.add(hc.label("No open windows", xalign=0.5))
+            empty = hc.label("No open windows", xalign=0.5)
+            events.add(empty)
+            self.background.add(empty)
         else:
             cols = max(1, min(len(windows), math.ceil(math.sqrt(len(windows) * geo.width / geo.height))))
             flow = Gtk.FlowBox(homogeneous=True, max_children_per_line=cols, min_children_per_line=cols,
@@ -102,6 +108,7 @@ class Overview(Gtk.ApplicationWindow):
                 flow.add(child)
             flow.connect("child-activated", self.on_pick)
             events.add(flow)
+            self.background.add(flow)
         self.connect("key-press-event", lambda _w, e: e.keyval == Gdk.KEY_Escape and self.close())
         self.show_all()
         self.present()
@@ -134,6 +141,11 @@ class Overview(Gtk.ApplicationWindow):
             plus.connect("clicked", lambda *_: self.resize_spaces(1))
             bar.pack_start(plus, False, False, 0)
         return bar
+
+    def on_background_release(self, _w, event):
+        if event.button == 1 and Gtk.get_event_widget(event) in self.background:
+            self.close()
+        return False
 
     def go_to(self, ws):
         ws.activate(Gtk.get_current_event_time())

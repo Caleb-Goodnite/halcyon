@@ -1,0 +1,74 @@
+#!/bin/sh
+# wallpaper set PATH|default | apply | get
+# The desktop picture someone chose, kept in ~/.config/halcyon/wallpaper so it survives restarts,
+# updates, new displays and new desktops (Spaces). "apply" puts it on every display at login
+# (halcyon-appearance) and when a display is plugged in (halcyon-agent). Halcyon's pictures that
+# come in a day and a night version follow Light and Dark; any other picture stays as it is.
+set -u
+dir=/usr/share/backgrounds/halcyon
+state="$HOME/.config/halcyon/wallpaper"
+mkdir -p "$HOME/.config/halcyon"
+q() { xfconf-query -c xfce4-desktop "$@" 2>/dev/null; }
+
+# Halcyon's day picture for a night one (waves-night.jpg -> waves.jpg): what gets remembered.
+day_of() {
+    case "$1" in "$dir"/*-night.*)
+        d=$(printf '%s' "$1" | sed 's/-night\(\.[^.]*\)$/\1/')
+        [ -f "$d" ] && { printf '%s' "$d"; return; } ;;
+    esac
+    printf '%s' "$1"
+}
+
+# What to show now for the remembered choice, in the current appearance.
+shown() {
+    choice=$(cat "$state" 2>/dev/null)
+    [ -n "$choice" ] && [ "$choice" != default ] && [ -f "$choice" ] || choice="$dir/waves.jpg"
+    mode=$(cat "$HOME/.config/halcyon/appearance" 2>/dev/null || echo light)
+    case "$choice" in "$dir"/*)
+        night=$(printf '%s' "$choice" | sed 's/\(\.[^.]*\)$/-night\1/')
+        [ "$mode" = dark ] && [ -f "$night" ] && { printf '%s' "$night"; return; } ;;
+    esac
+    printf '%s' "$choice"
+}
+
+# Every picture setting xfdesktop has, plus one for each connected display (first run, or a
+# display seen for the first time). Desktops (Spaces) share workspace0 (single-workspace-mode).
+props() {
+    {
+        q -l | grep '/last-image$'
+        for mon in $(xrandr --listmonitors 2>/dev/null | awk 'NR>1 {print $NF}'); do
+            echo "/backdrop/screen0/monitor$mon/workspace0/last-image"
+        done
+    } | sort -u
+}
+
+put() {
+    q -p /backdrop/single-workspace-mode -n -t bool -s true
+    for p in $(props); do
+        [ "$(q -p "$p")" = "$1" ] || q -p "$p" -n -t string -s "$1"
+        q -p "${p%last-image}image-style" -n -t int -s 5
+    done
+}
+
+case "${1:-apply}" in
+    get) cat "$state" 2>/dev/null || echo default ;;
+    set)
+        [ $# -ge 2 ] || { echo "usage: wallpaper set PATH|default" >&2; exit 2; }
+        if [ "$2" = default ]; then echo default > "$state"
+        else day_of "$(readlink -f "$2" 2>/dev/null || echo "$2")" > "$state"; fi
+        put "$(shown)" ;;
+    apply)
+        # Picked with another tool (Desktop Settings' More Options): remember that instead.
+        # Xfce's own stock pictures, or a file that's gone, mean xfdesktop reset it: not a choice.
+        cur=$(for p in $(q -l | grep '/last-image$'); do q -p "$p"; break; done)
+        if [ -n "$cur" ] && [ -f "$cur" ] && [ "$cur" != "$(shown)" ]; then
+            case "$cur" in
+                /usr/share/backgrounds/xfce/*|/usr/share/images/desktop-base/*) ;;
+                "$dir"/waves.jpg|"$dir"/waves-night.jpg) [ -e "$state" ] || echo default > "$state" ;;
+                *) day_of "$cur" > "$state" ;;
+            esac
+        fi
+        put "$(shown)" ;;
+    *) echo "usage: wallpaper set PATH|default | apply | get" >&2; exit 2 ;;
+esac
+exit 0

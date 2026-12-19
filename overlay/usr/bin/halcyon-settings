@@ -144,19 +144,9 @@ def pane_general(win):
                 more("Fonts and Themes…", "xfce4-appearance-settings"))
 
 
-def monitor_props():
-    props = hc.run("xfconf-query", "-c", "xfce4-desktop", "-l").splitlines()
-    return [p for p in props if p.endswith("/last-image")]
-
-
 def set_wallpaper(path):
-    props = monitor_props()
-    if not props:  # first run: xfdesktop hasn't written per-monitor keys yet
-        for mon in hc.run("xrandr", "--listmonitors").splitlines()[1:]:
-            props.append(f"/backdrop/screen0/monitor{mon.split()[-1]}/workspace0/last-image")
-    for p in props:
-        xfconf("xfce4-desktop", p, "string", path)
-        xfconf("xfce4-desktop", p.replace("last-image", "image-style"), "int", "5")
+    """Show the picture on every display and remember it (it survives restarts and updates)."""
+    hc.spawn("/usr/lib/halcyon/wallpaper", "set", path)
 
 
 HOT_CORNERS_FILE = os.path.join(hc.CONFIG, "hot-corners.json")
@@ -181,7 +171,9 @@ def hot_corners(win):
     grid = Gtk.Grid(column_spacing=14, row_spacing=14)
     grid.set_border_width(18)
     grid.attach(hc.label("Move the pointer into a corner of the screen to start:", "hc-caption"), 0, 0, 3, 1)
-    current = xfconf("xfce4-desktop", monitor_props()[0]) if monitor_props() else ""
+    current = hc.run("/usr/lib/halcyon/wallpaper", "get")
+    if current == "default":
+        current = "/usr/share/backgrounds/halcyon/waves.jpg"
     try:
         pic = Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(current, 220, 138, False))
     except (GLib.Error, TypeError):
@@ -220,7 +212,9 @@ def pane_desktop(win):
     flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.SINGLE, max_children_per_line=4,
                        column_spacing=10, row_spacing=10, homogeneous=True, activate_on_single_click=True,
                        valign=Gtk.Align.START)  # rows keep their height instead of stretching to fill
-    current = xfconf("xfce4-desktop", monitor_props()[0]) if monitor_props() else ""
+    current = hc.run("/usr/lib/halcyon/wallpaper", "get")
+    if current == "default":
+        current = "/usr/share/backgrounds/halcyon/waves.jpg"
     files = []
     for d in WALLPAPER_DIRS:
         files += sorted(f for f in glob.glob(os.path.join(d, "*")) if f.lower().endswith(IMAGE_TYPES))
@@ -393,6 +387,17 @@ def pane_battery(win):
                      "Wi-Fi, disks and USB. Even when set to Never, it turns on by itself at 20% battery and off "
                      "again when you plug in."),
                 more("Sleep and Lid Options…", "xfce4-power-manager-settings"))
+
+
+def pane_trackpad(win):
+    # Slider: slow on the left, fast on the right. Under it, finger travel per scroll step
+    # (libinput's "Scrolling Pixel Distance"): 50 is slowest, 10 fastest.
+    speed = slider(10, 50, 60 - hc.scroll_distance(), lambda v: hc.set_scroll_distance(60 - int(v)),
+                   marks=[(10, "Slow"), (30, ""), (50, "Fast")])
+    return page(form([("Scrolling speed", speed)]),
+                note("Two-finger scrolling in every app. Halcyon starts in the middle, half the "
+                     "speed of most Linux systems."),
+                more("Tap to Click, Natural Scrolling and More…", "xfce4-mouse-settings"))
 
 
 MAC_SHORTCUTS = [
@@ -1223,7 +1228,7 @@ PANES = [
     ("hardware", "battery", "Battery", ["battery", "preferences-system-power"], "energy low power mode saver sleep lid battery health", pane_battery),
     ("hardware", "keyboard", "Keyboard", ["preferences-desktop-keyboard"], "shortcuts layout typing command option mac", pane_keyboard),
     ("hardware", "mouse", "Mouse", ["input-mouse"], "pointer cursor speed", ("xfce4-mouse-settings",)),
-    ("hardware", "trackpad", "Trackpad", ["input-touchpad"], "touchpad tap scroll", ("xfce4-mouse-settings",)),
+    ("hardware", "trackpad", "Trackpad", ["input-touchpad"], "touchpad tap scroll scrolling speed fast slow", pane_trackpad),
     ("hardware", "sound", "Sound", ["preferences-desktop-sound", "audio-speakers"], "volume speaker microphone output input", pane_sound),
     ("internet", "network", "Network", ["preferences-system-network", "network-wireless"], "wifi wi-fi ethernet vpn internet", pane_network),
     ("internet", "bluetooth", "Bluetooth", ["bluetooth"], "devices headphones pair", ("blueman-manager",)),

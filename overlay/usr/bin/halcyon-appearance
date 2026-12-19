@@ -13,9 +13,9 @@ esac
 echo "$mode" > "$state"
 
 if [ "$mode" = dark ]; then
-    gtk=Halcyon-Dark icons=Halcyon-Dark wp=waves-night panel="0.12 0.12 0.13 0.62" scheme=prefer-dark
+    gtk=Halcyon-Dark icons=Halcyon-Dark panel="0.12 0.12 0.13 0.62" scheme=prefer-dark
 else
-    gtk=Halcyon icons=Halcyon wp=waves panel="0.965 0.965 0.965 0.62" scheme=default
+    gtk=Halcyon icons=Halcyon panel="0.965 0.965 0.965 0.62" scheme=default
 fi
 q() { xfconf-query "$@" 2>/dev/null; }
 q -c xsettings -p /Net/ThemeName -n -t string -s "$gtk"
@@ -28,13 +28,7 @@ q -c xfce4-panel -p /panels/panel-1/background-rgba -n -t double -t double -t do
 gsettings set org.gnome.desktop.interface color-scheme "$scheme" 2>/dev/null
 gsettings set org.gnome.desktop.interface gtk-theme "$gtk" 2>/dev/null
 
-# Swap the wallpaper only if it's still one of Halcyon's (don't override the user's own picture).
-for mon in $(xrandr --listmonitors 2>/dev/null | awk 'NR>1 {print $NF}'); do
-    p="/backdrop/screen0/monitor$mon/workspace0/last-image"
-    cur=$(q -c xfce4-desktop -p "$p")
-    case "$cur" in ""|/usr/share/backgrounds/halcyon/*|/usr/share/backgrounds/xfce/*)
-        q -c xfce4-desktop -p "$p" -n -t string -s "/usr/share/backgrounds/halcyon/$wp.jpg"
-        q -c xfce4-desktop -p "/backdrop/screen0/monitor$mon/workspace0/image-style" -n -t int -s 5 ;;
-    esac
-done
+# The desktop picture: the person's own choice, kept across restarts and updates (a picture
+# with a night version follows Light and Dark). See /usr/lib/halcyon/wallpaper.
+/usr/lib/halcyon/wallpaper apply
 exit 0

@@ -372,6 +372,9 @@ class ExternalDisplays:
         names = sorted(o[0] for o in outs)
         if names == self.seen and not force:
             return False
+        if self.seen is not None:
+            # A display seen for the first time gets the chosen picture, not Xfce's stock one.
+            hc.spawn("/usr/lib/halcyon/wallpaper", "apply")
         self.seen = names
         try:
             session = int(hc.run("xfconf-query", "-c", "xsettings", "-p", "/Gdk/WindowScalingFactor") or 1)
@@ -503,6 +506,9 @@ class Agent:
             self.keep_on_screen = KeepOnScreen()
         except Exception as e:  # noqa: BLE001
             print("halcyon-agent: keep-on-screen unavailable:", e, file=sys.stderr)
+        # Settings > Trackpad > Scrolling speed, once the session's touchpads are set up.
+        if os.path.exists(hc.SCROLL_FILE):
+            GLib.timeout_add_seconds(2, lambda: hc.set_scroll_distance(hc.scroll_distance(), save=False) and False)
         try:
             self.touch = TouchScreen()
         except Exception as e:  # noqa: BLE001

@@ -2,6 +2,7 @@
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -422,6 +423,44 @@ def power_draw():
         except ValueError:
             continue
     return None
+
+
+SCROLL_PROP = "libinput Scrolling Pixel Distance"
+SCROLL_FILE = os.path.join(CONFIG, "scroll-distance")
+
+
+def touchpads():
+    """xinput ids of touchpads (devices with libinput's tapping and scroll-distance settings)."""
+    ids = []
+    for dev in run("xinput", "list", "--id-only").split():
+        props = run("xinput", "list-props", dev)
+        if SCROLL_PROP in props and "libinput Tapping Enabled (" in props:
+            ids.append(dev)
+    return ids
+
+
+def scroll_distance():
+    """Finger travel per scroll step (10 fast ... 50 slow): the person's choice, else the
+    touchpad's current value, else Halcyon's default."""
+    try:
+        return max(10, min(50, int(read(SCROLL_FILE))))
+    except (TypeError, ValueError):
+        pass
+    for dev in touchpads():
+        m = re.search(re.escape(SCROLL_PROP) + r" \(\d+\):\s*(\d+)", run("xinput", "list-props", dev))
+        if m:
+            return int(m.group(1))
+    return 30
+
+
+def set_scroll_distance(value, save=True):
+    value = max(10, min(50, int(value)))
+    if save:
+        os.makedirs(CONFIG, exist_ok=True)
+        with open(SCROLL_FILE, "w") as f:
+            f.write(f"{value}\n")
+    for dev in touchpads():
+        ok("xinput", "set-prop", dev, SCROLL_PROP, str(value))
 
 
 def low_power_on():

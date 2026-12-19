@@ -60,8 +60,13 @@ class Launcher(Gtk.Window):
         self.set_app_paintable(True)
         self.connect("draw", self.paint)
         self.connect("key-press-event", self.on_key)
-        self.connect("button-press-event", lambda *_: self.close_soon())
-        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        # A click on the background closes the page. Only on release, and only when the click
+        # was on empty space: a press on an app tile used to close the page before the tile's
+        # click registered, so the app never opened (slow clicks, touchscreen taps).
+        self.connect("button-release-event", self.on_background_release)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+        self.launching = 0
+        self.quit_ready = False
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=26)
         box.set_margin_top(int(geo.height * 0.06))
@@ -96,6 +101,7 @@ class Launcher(Gtk.Window):
         box.pack_start(scroller, True, True, 0)
         box.pack_start(self.empty, False, False, 0)
         self.add(box)
+        self.background = {self, box, scroller, scroller.get_child(), self.flow, self.empty}
 
         self.set_opacity(0.0)
         self.show_all()
@@ -105,8 +111,7 @@ class Launcher(Gtk.Window):
         self.fade(0.0, 1.0)
 
     # ---- apps
-    @staticmethod
-    def apps():
+    def apps(self):
         seen, out = set(), []
         for info in Gio.AppInfo.get_all():
             if not info.should_show() or info.get_id() in HIDDEN or self.duplicate(info.get_id() or ""):
@@ -165,12 +170,42 @@ class Launcher(Gtk.Window):
                 self.launch(info)
                 return
 
+    def on_background_release(self, _w, event):
+        if event.button == 1 and Gtk.get_event_widget(event) in self.background:
+            self.close_soon()
+        return False
+
     def launch(self, info):
+        """Start the app, and don't quit until it has really been started (an app started over
+        D-Bus would otherwise be lost when this page quits a moment later)."""
+        if self.launching:
+            return
+        self.launching += 1
+        ctx = Gdk.Display.get_default().get_app_launch_context()
+        ctx.set_timestamp(Gtk.get_current_event_time())
+
+        def done(app_info, result):
+            try:
+                app_info.launch_uris_finish(result)
+            except GLib.Error as e:
+                hc.alert(f"“{info.get_display_name()}” couldn't be opened.", e.message, icon="dialog-warning")
+            self.launching -= 1
+            if self.quit_ready:
+                self.app.quit()
         try:
-            info.launch([], Gdk.Display.get_default().get_app_launch_context())
-        except GLib.Error as e:
-            hc.alert(f"“{info.get_display_name()}” couldn't be opened.", e.message, icon="dialog-warning")
+            info.launch_uris_async([], ctx, None, done)
+        except (GLib.Error, AttributeError, TypeError):
+            self.launching -= 1     # old GLib without the async call: start it the plain way
+            try:
+                info.launch([], ctx)
+            except GLib.Error as e:
+                hc.alert(f"“{info.get_display_name()}” couldn't be opened.", e.message, icon="dialog-warning")
         self.close_soon()
+
+    def quit_when_ready(self):
+        self.quit_ready = True
+        if not self.launching:
+            self.app.quit()
 
     # ---- look and feel
     def paint(self, _w, cr):
@@ -201,7 +236,7 @@ class Launcher(Gtk.Window):
         if self.closing:
             return
         self.closing = True
-        self.fade(self.get_opacity(), 0.0, self.app.quit)
+        self.fade(self.get_opacity(), 0.0, self.quit_when_ready)
 
     def on_key(self, _w, event):
         if event.keyval == Gdk.KEY_Escape:
