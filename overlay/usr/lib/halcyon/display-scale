@@ -1,26 +1,42 @@
 #!/bin/sh
-# display-scale 1|2|auto: draw everything at 1x or 2x (sharp HiDPI, like a 4K laptop should look).
-# "auto" picks 2x for screens 3000+ pixels wide and leaves others alone (used at first login).
-# Also undoes the stretch-type scaling from the Resolution dialog, which makes everything blurry.
+# display-scale PERCENT|auto: make everything on screen bigger or smaller, staying sharp.
+#   PERCENT is 85 (more space), 100, 125, 150, 175 or 200. "auto" picks 200 for screens 3000+
+#   pixels wide and leaves others alone (used at first login). 1 and 2 still mean 100 and 200.
+# 200 and 175 draw apps at 2x (GTK's sharp HiDPI mode, with 2x title bar art); the in-between
+# sizes scale text and the controls built around it through the font DPI. Unlike the Resolution
+# dialog's Scale option (which this resets), nothing gets stretched, so nothing goes blurry.
 set -u
 f=${1:-auto}
 outputs=$(xrandr --current | awk '/ connected/{print $1}')
 if [ "$f" = auto ]; then
-    w=$(xrandr --current | grep -oE ' connected( primary)? [0-9]+x' | grep -oE '[0-9]+' | sort -n | tail -1)
-    [ "${w:-0}" -ge 3000 ] || exit 0
-    f=2
+    # Judge by each screen's native ("+" preferred) mode and physical width, not the mode that
+    # happens to be on at login (a virtual machine can briefly report a huge one): 2x only for
+    # screens 3000+ pixels wide that are also dense (over 170 pixels per inch), like 4K laptops.
+    big=$(xrandr | awk '
+        / connected/ { want = 1; mm = 0; for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+mm$/) { mm = $i + 0; break }; next }
+        want && /\+/ { split($1, r, "x"); w = r[1] + 0; want = 0
+                       if (w >= 3000 && (mm == 0 || w / (mm / 25.4) >= 170)) print "yes" }
+        /^[^ ]/ { want = 0 }' | head -1)
+    [ "$big" = yes ] || exit 0
+    f=200
 fi
-case "$f" in 1|2) ;; *) echo "usage: display-scale 1|2|auto" >&2; exit 2 ;; esac
+case "$f" in 1) f=100 ;; 2) f=200 ;; esac
+case "$f" in 85|100|125|150|175|200) ;; *) echo "usage: display-scale 85|100|125|150|175|200|auto" >&2; exit 2 ;; esac
+if [ "$f" -ge 175 ]; then scale=2; else scale=1; fi
+dpi=$(( 96 * f / (100 * scale) ))
+old_scale=$(xfconf-query -c xsettings -p /Gdk/WindowScalingFactor 2>/dev/null || echo 1)
 
 for o in $outputs; do xrandr --output "$o" --scale 1x1 2>/dev/null; done
 for p in $(xfconf-query -c displays -l 2>/dev/null | grep -E '/Scale/[XY]$'); do
     xfconf-query -c displays -p "$p" -s 1.0 2>/dev/null
 done
-xfconf-query -c xsettings -p /Gdk/WindowScalingFactor -n -t int -s "$f"
+xfconf-query -c xsettings -p /Gdk/WindowScalingFactor -n -t int -s "$scale"
+xfconf-query -c xsettings -p /Xft/DPI -n -t int -s "$dpi"
+mkdir -p "$HOME/.config/halcyon" && echo "$f" > "$HOME/.config/halcyon/display-scale"
 # Title bars: xfwm4 doesn't pick its 2x ("-xhdpi") art by itself, so name it.
 theme=$(xfconf-query -c xfwm4 -p /general/theme 2>/dev/null)
 base=${theme%-xhdpi}
-if [ "$f" = 2 ] && [ -d "/usr/share/themes/$base-xhdpi/xfwm4" ]; then
+if [ "$scale" = 2 ] && [ -d "/usr/share/themes/$base-xhdpi/xfwm4" ]; then
     xfconf-query -c xfwm4 -p /general/theme -n -t string -s "$base-xhdpi"
 elif [ -n "$base" ]; then
     xfconf-query -c xfwm4 -p /general/theme -n -t string -s "$base"
@@ -28,7 +44,8 @@ fi
 
 # The window manager picks the sharp "-xhdpi" title bars only when it starts, and the panel and
 # Dock lay themselves out at start, so restart whichever are running (none are at first login).
-if pgrep -x -u "$(id -u)" xfwm4 >/dev/null; then
+# Text-only changes (100 to 125 and so on) apply live and need none of this.
+if [ "$scale" != "$old_scale" ] && pgrep -x -u "$(id -u)" xfwm4 >/dev/null; then
     setsid -f xfwm4 --replace >/dev/null 2>&1
     xfce4-panel -r >/dev/null 2>&1 &
     # The session restarts the Dock when it exits; start it only if that didn't happen.

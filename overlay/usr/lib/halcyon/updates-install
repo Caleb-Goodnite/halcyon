@@ -19,7 +19,7 @@ case "$1" in
     shift
     rm -f /system-update /etc/system-update   # first, so a failed install can't repeat forever
     plymouth change-mode --updates 2>/dev/null
-    plymouth display-message --text="Installing updates. Your computer will restart when it's done." 2>/dev/null
+    # Logo and progress bar only, like a Mac (the boot screen has no font for text this early).
     dpkg --configure -a >/var/log/halcyon-update.log 2>&1
     # Only what was downloaded: no network is needed this early.
     apt-get full-upgrade -y -q --no-download --ignore-missing "$@" -o APT::Status-Fd=3 \

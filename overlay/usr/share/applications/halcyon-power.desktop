@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Halcyon
+Comment=Restart, shut down and log out confirmations
+Exec=halcyon-power
+Icon=system-shutdown
+NoDisplay=true
+Terminal=false

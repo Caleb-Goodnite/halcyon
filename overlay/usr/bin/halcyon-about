@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, "/usr/lib/halcyon")
 import hc  # noqa: E402
-from gi.repository import Gtk  # noqa: E402
+from gi.repository import GLib, Gtk  # noqa: E402
 
 try:
     import psutil
@@ -22,18 +22,23 @@ def osrel(key):
 
 
 def cpu():
+    name = ""
     for line in hc.read("/proc/cpuinfo").splitlines():
-        if line.lower().startswith(("model name", "hardware", "model\t")):
+        key = line.split(":", 1)[0].strip().lower()
+        if key in ("model name", "hardware", "cpu model") or (key == "model" and not line.split(":", 1)[1].strip().isdigit()):
             name = " ".join(line.split(":", 1)[1].split())
-            return f"{name} ({os.cpu_count()} cores)"
-    return f"{platform.machine()} ({os.cpu_count()} cores)"
+            break
+    threads = os.cpu_count() or 1
+    cores = psutil.cpu_count(logical=False) if psutil else None
+    count = (f"{cores} cores, {threads} threads" if cores and cores != threads
+             else f"{threads} core" + ("s" if threads != 1 else ""))
+    return f"{name or platform.machine()} ({count})"
 
 
 def graphics():
-    for line in hc.run("lspci").splitlines():
-        if " VGA " in line or "3D controller" in line or "Display controller" in line:
-            return line.split(": ", 1)[-1]
-    return "Unknown"
+    found = [line.split(": ", 1)[-1] for line in hc.run("lspci").splitlines()
+             if " VGA " in line or "3D controller" in line or "Display controller" in line]
+    return "\n".join(found) or "Unknown"
 
 
 def gib(n):
@@ -60,16 +65,20 @@ box.pack_start(logo, False, False, 0)
 info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
 info.pack_start(hc.label('<span size="xx-large">Halcyon OS</span>', markup=True), False, False, 0)
 info.pack_start(hc.label(f"Version {osrel('VERSION') or osrel('VERSION_ID')}", "hc-caption"), False, False, 8)
-rows = [("Computer", computer()), ("Processor", cpu()), ("Graphics", graphics())]
+rows = [("Computer", computer()), ("Processor", cpu()), ("Graphics", "…")]
 if psutil:
     rows.append(("Memory", gib(psutil.virtual_memory().total)))
     d = psutil.disk_usage("/")
     rows.append(("Storage", f"{gib(d.free)} available of {gib(d.total)}"))
 rows.append(("Kernel", f"Linux {platform.release()} ({platform.machine()})"))
 grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+values = {}
 for i, (k, v) in enumerate(rows):
-    grid.attach(hc.label(k, "hc-heading", xalign=1.0), 0, i, 1, 1)
-    grid.attach(hc.label(v), 1, i, 1, 1)
+    key = hc.label(k, "hc-heading", xalign=1.0)
+    key.set_valign(Gtk.Align.START)
+    grid.attach(key, 0, i, 1, 1)
+    values[k] = hc.label(v)
+    grid.attach(values[k], 1, i, 1, 1)
 info.pack_start(grid, False, False, 0)
 buttons = Gtk.Box(spacing=8)
 for text, cmd in (("System Report…", "halcyon-sysinfo"), ("Privacy & Security…", "halcyon-privacy"),
@@ -79,10 +88,12 @@ for text, cmd in (("System Report…", "halcyon-sysinfo"), ("Privacy & Security�
     buttons.pack_start(b, False, False, 0)
 info.pack_start(buttons, False, False, 14)
 info.pack_start(hc.label("Built on Debian and Linux.", "hc-caption"), False, False, 0)
-info.pack_start(hc.label("Half Dome wallpaper based on a photo by MichaelDPhotos (CC BY-SA 4.0).", "hc-caption"),
-                False, False, 0)
+info.pack_start(hc.label("The Half Dome wallpaper is based on a photo by MichaelDPhotos (CC BY-SA 4.0).",
+                         "hc-caption"), False, False, 0)
 box.pack_start(info, True, True, 0)
 win.add(box)
 win.connect("destroy", Gtk.main_quit)
 win.show_all()
+# lspci is the slow part: show the window first, then fill in the graphics.
+GLib.idle_add(lambda: values["Graphics"].set_text(graphics()) and False)
 Gtk.main()

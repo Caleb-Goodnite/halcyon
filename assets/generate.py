@@ -419,7 +419,7 @@ def write_icons():
             f.write(f"""[Icon Theme]
 Name={theme}
 Comment=Halcyon menu bar icons on top of {base}
-Inherits={base},hicolor
+Inherits={base},Adwaita,hicolor
 Directories=scalable/apps,scalable/places
 
 [scalable/apps]

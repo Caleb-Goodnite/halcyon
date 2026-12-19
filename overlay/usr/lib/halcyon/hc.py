@@ -278,22 +278,37 @@ def backlight_devices():
 
 
 def set_backlight(percent):
-    """Set every backlight control, so the one that drives this screen changes whichever it is."""
+    """Set every backlight control, so the one that drives this screen changes whichever it is.
+    Writes the setting directly (allowed for the video group by 90-halcyon-backlight.rules) and
+    otherwise asks systemd-logind, which lets the person at the computer set it without a password."""
     for name in backlight_devices():
-        ok("brightnessctl", "-q", "-d", name, "set", f"{percent}%")
+        base = os.path.join(BACKLIGHT_DIR, name)
+        try:
+            top = int(read(os.path.join(base, "max_brightness"), "0"))
+        except ValueError:
+            continue
+        if top <= 0:
+            continue
+        value = max(1, round(top * percent / 100))
+        try:
+            with open(os.path.join(base, "brightness"), "w") as f:
+                f.write(str(value))
+        except OSError:
+            ok("busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1/session/auto",
+               "org.freedesktop.login1.Session", "SetBrightness", "ssu", "backlight", name, str(value))
 
 
 def backlight():
     devices = backlight_devices()
     if not devices:
         return None
-    out = run("brightnessctl", "-m", "-d", devices[0], "info")
-    if not out:
-        return None
+    base = os.path.join(BACKLIGHT_DIR, devices[0])
     try:
-        return int(out.split(",")[3].rstrip("%"))
-    except (IndexError, ValueError):
+        top = int(read(os.path.join(base, "max_brightness"), "0"))
+        now = int(read(os.path.join(base, "brightness"), "0"))
+    except ValueError:
         return None
+    return round(100 * now / top) if top > 0 else None
 
 
 def volume():

@@ -311,15 +311,25 @@ def pane_displays(win):
     else:
         rows.append(("Brightness", note("This display's brightness is set with its own buttons.")))
     scaling = Gtk.ComboBoxText()
-    scaling.append("1", "Default")
-    scaling.append("2", "Larger and sharp (2×, for 4K screens)")
-    now = hc.run("xfconf-query", "-c", "xsettings", "-p", "/Gdk/WindowScalingFactor")
-    scaling.set_active_id("2" if now == "2" else "1")
+    for pct, text in (("85", "More space (85%)"), ("100", "Default (100%)"), ("125", "Larger (125%)"),
+                      ("150", "Larger (150%)"), ("175", "Larger (175%)"), ("200", "Largest (200%, sharp on 4K)")):
+        scaling.append(pct, text)
+    now = hc.read(os.path.join(hc.CONFIG, "display-scale"), "")
+    if not now:
+        now = "200" if hc.run("xfconf-query", "-c", "xsettings", "-p", "/Gdk/WindowScalingFactor") == "2" else "100"
+    scaling.set_active_id(now if now in ("85", "100", "125", "150", "175", "200") else "100")
     scaling.set_halign(Gtk.Align.START)
     scaling.connect("changed", lambda c: hc.spawn("/usr/lib/halcyon/display-scale", c.get_active_id()))
     rows.append(("Scaling", scaling))
     rows.append(("", note("Use this instead of Scale under Resolution and Arrangement, which "
                           "stretches the picture and makes text and icons blurry.")))
+    appearance = Gtk.ComboBoxText()
+    appearance.append("light", "Light")
+    appearance.append("dark", "Dark")
+    appearance.set_active_id("dark" if hc.appearance() == "dark" else "light")
+    appearance.set_halign(Gtk.Align.START)
+    appearance.connect("changed", lambda c: hc.spawn("halcyon-appearance", c.get_active_id()))
+    rows.append(("Appearance", appearance))
     return page(form(rows), more("Resolution and Arrangement…", "xfce4-display-settings"))
 
 
@@ -548,7 +558,10 @@ def pane_startup(win):
                          "Halcyon is installed on the computer's disk."))
     systems = startup_systems()
     if not systems:
-        return page(note("Halcyon couldn't read the list of systems on this computer."))
+        if not os.access(GRUB_CFG, os.R_OK):
+            return page(note("Startup Disk can't read this computer's boot menu yet. Install the latest "
+                             "Software Update, or restart, and try again."))
+        return page(note("Halcyon couldn't find any systems in this computer's boot menu."))
     current = saved_startup()
     if current not in [s[0] for s in systems]:
         current = systems[0][0]
@@ -1170,13 +1183,13 @@ class UpdatePane(Gtk.Box):
 
 # (section, id, title, icon names to try, search words, builder or command)
 PANES = [
-    ("personal", "general", "General", ["preferences-system"], "appearance dark light theme effects", pane_general),
+    ("personal", "general", "General", ["preferences-system"], "appearance dark mode light night theme accent color effects transparency animations", pane_general),
     ("personal", "desktop", "Desktop", ["preferences-desktop-wallpaper"], "wallpaper background picture hot corners", pane_desktop),
     ("personal", "dock", "Dock", ["preferences-desktop-theme", "preferences-desktop"], "dock size magnification hide", pane_dock),
     ("personal", "notifications", "Notifications", ["preferences-system-notifications"], "do not disturb alerts", pane_notifications),
-    ("personal", "privacy", "Privacy & Security", ["security-high"], "firewall camera microphone permissions", ("halcyon-privacy",)),
-    ("hardware", "displays", "Displays", ["preferences-desktop-display"], "brightness resolution monitor screen", pane_displays),
-    ("hardware", "battery", "Battery", ["battery", "preferences-system-power"], "energy low power sleep lid", pane_battery),
+    ("personal", "privacy", "Privacy & Security", ["security-high"], "firewall camera microphone permissions certificates certificate ssl", ("halcyon-privacy",)),
+    ("hardware", "displays", "Displays", ["preferences-desktop-display"], "brightness resolution monitor screen scaling scale size text larger hidpi 4k dark mode night", pane_displays),
+    ("hardware", "battery", "Battery", ["battery", "preferences-system-power"], "energy low power mode saver sleep lid battery health", pane_battery),
     ("hardware", "keyboard", "Keyboard", ["preferences-desktop-keyboard"], "shortcuts layout typing command option mac", pane_keyboard),
     ("hardware", "mouse", "Mouse", ["input-mouse"], "pointer cursor speed", ("xfce4-mouse-settings",)),
     ("hardware", "trackpad", "Trackpad", ["input-touchpad"], "touchpad tap scroll", ("xfce4-mouse-settings",)),
@@ -1294,7 +1307,7 @@ class Settings(Gtk.ApplicationWindow):
                 hc.spawn(*p[5])
                 return
             if self.stack.get_child_by_name(pid) is None:
-                content = p[5](self)
+                content = self.scrolled(p[5](self))
                 content.show_all()
                 self.stack.add_named(content, pid)
             self.set_title(p[2])
@@ -1308,7 +1321,29 @@ class Settings(Gtk.ApplicationWindow):
         self.current = pid
         self.stack.set_visible_child_name(pid)
         self.resize(680, 1)  # shrink to fit the new pane
+        GLib.idle_add(self.keep_on_screen)
         self.update_nav()
+
+    def max_pane_height(self):
+        geo = hc.pointer_monitor_geometry()
+        return max(300, geo.height - 30 - 110)  # menu bar, title bar, a margin, the Dock
+
+    def scrolled(self, content):
+        """A pane taller than the screen scrolls inside the window instead of growing it past
+        the top of the screen (where its close button could no longer be reached)."""
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
+        sw.set_max_content_height(self.max_pane_height())
+        sw.add(content)
+        return sw
+
+    def keep_on_screen(self):
+        geo = hc.pointer_monitor_geometry()
+        x, y = self.get_position()
+        _w, h = self.get_size()
+        top = geo.y + 30
+        if y < top or y + h > geo.y + geo.height:
+            self.move(x, max(top, geo.y + (geo.height - h) // 2))
+        return False
 
     def go_back(self):
         if self.history:
@@ -1325,7 +1360,8 @@ class Settings(Gtk.ApplicationWindow):
         self.fwd.set_sensitive(bool(self.ahead))
 
     def matches(self, p, text):
-        return text in p[2].lower() or any(w.startswith(text) for w in p[4].split())
+        words = (p[2].lower() + " " + p[4]).replace("&", " ").split()
+        return text in p[2].lower() or all(any(w.startswith(t) for w in words) for t in text.split())
 
     def filter(self):
         text = self.search.get_text().strip().lower()

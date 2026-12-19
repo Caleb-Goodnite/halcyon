@@ -207,6 +207,20 @@ class Window(Gtk.ApplicationWindow):
                 "Set time automatically", "Uses internet time servers.", self.ntp_switch, "time-sync")),
         ), "security", "Security")
 
+        self.certs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        install = Gtk.Button(label="Install Certificate…")
+        install.set_halign(Gtk.Align.START)
+        install.connect("clicked", lambda *_: self.install_cert())
+        stack.add_titled(page(
+            hc.label("Install a certificate authority your school, work or home network uses (for example for "
+                     "a router, printer or company website). Horizon, Firefox and every other app then trust "
+                     "websites it signed. Only install certificates from people you trust: a certificate "
+                     "lets its owner see and change your secure connections.", "hc-caption", wrap=True),
+            section("Certificates you installed", self.certs),
+            install,
+        ), "certs", "Certificates")
+        self.fill_certs()
+
         stack.add_titled(page(
             hc.label("Halcyon itself collects nothing: no account, no analytics, no crash reports sent anywhere. "
                      "These are the only parts of the system that contact the internet on their own:",
@@ -221,6 +235,48 @@ class Window(Gtk.ApplicationWindow):
         self.add(paned)
         GLib.timeout_add_seconds(3, lambda: (self.devices.update(), self.network.update()) and True)
         self.show_all()
+
+    def fill_certs(self):
+        for child in self.certs.get_children():
+            child.destroy()
+        folder = "/usr/local/share/ca-certificates/halcyon"
+        names = sorted(f[:-4] for f in (os.listdir(folder) if os.path.isdir(folder) else []) if f.endswith(".crt"))
+        if not names:
+            self.certs.pack_start(hc.label("None. Halcyon trusts the usual public certificate authorities.",
+                                           "hc-caption"), False, False, 0)
+        for name in names:
+            row = Gtk.Box(spacing=12)
+            row.pack_start(Gtk.Image.new_from_icon_name("application-certificate", Gtk.IconSize.MENU), False, False, 0)
+            row.pack_start(hc.label(name), True, True, 0)
+            remove = Gtk.Button(label="Remove")
+            remove.connect("clicked", lambda _b, n=name: self.remove_cert(n))
+            row.pack_end(remove, False, False, 0)
+            self.certs.pack_start(row, False, False, 0)
+        self.certs.show_all()
+
+    def install_cert(self):
+        dlg = Gtk.FileChooserDialog(title="Install Certificate", transient_for=self, action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Install", Gtk.ResponseType.OK)
+        filt = Gtk.FileFilter()
+        filt.set_name("Certificates")
+        for pattern in ("*.crt", "*.pem", "*.cer", "*.der"):
+            filt.add_pattern(pattern)
+        dlg.add_filter(filt)
+        path = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if not path:
+            return
+        name = "".join(c if c.isalnum() or c in "._- " else "-" for c in os.path.splitext(os.path.basename(path))[0])
+        if hc.ok("pkexec", "/usr/lib/halcyon/certificates", "install", path, name or "certificate", timeout=120):
+            self.fill_certs()
+            hc.alert("Certificate installed.", "Restart your browser for it to take effect.", parent=self)
+        else:
+            hc.alert("The certificate wasn't installed.",
+                     "The file may not be a certificate, or the password was cancelled.", parent=self)
+
+    def remove_cert(self, name):
+        if hc.ok("pkexec", "/usr/lib/halcyon/certificates", "remove", name, timeout=120):
+            self.fill_certs()
 
     def switch_row(self, title, caption, switch, setting):
         row = Gtk.Box(spacing=12)

@@ -5,12 +5,37 @@
     "DisablePocket": true,
     "DontCheckDefaultBrowser": true,
     "OverrideFirstRunPage": "",
-    "FirefoxHome": { "SponsoredTopSites": false, "SponsoredPocket": false, "Pocket": false, "Locked": false },
-    "UserMessaging": { "ExtensionRecommendations": false, "FeatureRecommendations": false, "SkipOnboarding": true, "MoreFromMozilla": false },
-    "EnableTrackingProtection": { "Value": true, "Cryptomining": true, "Fingerprinting": true },
+    "FirefoxHome": {
+      "SponsoredTopSites": false,
+      "SponsoredPocket": false,
+      "Pocket": false,
+      "Locked": false
+    },
+    "UserMessaging": {
+      "ExtensionRecommendations": false,
+      "FeatureRecommendations": false,
+      "SkipOnboarding": true,
+      "MoreFromMozilla": false
+    },
+    "EnableTrackingProtection": {
+      "Value": true,
+      "Cryptomining": true,
+      "Fingerprinting": true
+    },
     "Preferences": {
-      "media.ffmpeg.vaapi.enabled": { "Value": true, "Status": "default" },
-      "browser.tabs.inTitlebar": { "Value": 0, "Status": "default" }
+      "media.ffmpeg.vaapi.enabled": {
+        "Value": true,
+        "Status": "default"
+      },
+      "browser.tabs.inTitlebar": {
+        "Value": 0,
+        "Status": "default"
+      }
+    },
+    "SecurityDevices": {
+      "Add": {
+        "System certificates": "/usr/lib/x86_64-linux-gnu/pkcs11/p11-kit-trust.so"
+      }
     }
   }
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Halcyon Control Center: quick toggles under the menu bar. Click the icon again to close."""
 import sys
+import threading
 
 sys.path.insert(0, "/usr/lib/halcyon")
 import hc  # noqa: E402
@@ -30,6 +31,9 @@ class Toggle(Gtk.Box):
         texts.set_valign(Gtk.Align.CENTER)
         self.title = hc.label(title, "hc-small-title" if square else "hc-heading", xalign=0.5 if square else 0.0)
         self.caption = hc.label("", "hc-caption")
+        # A long caption must never widen the panel (Do Not Disturb used to).
+        self.caption.set_ellipsize(3)  # Pango.EllipsizeMode.END
+        self.caption.set_max_width_chars(1)
         texts.pack_start(self.title, False, False, 0)
         if not square:
             texts.pack_start(self.caption, False, False, 0)
@@ -69,6 +73,9 @@ class ControlCenter(Gtk.ApplicationWindow):
         self.set_app_paintable(False)  # let the theme draw the rounded, see-through panel
         hc.add_class(self, "hc-popup", "hc-control-center")
         self.busy = False
+        self.reading = False
+        self.lowpower_pending = self.dnd_pending = 0
+        self.lowpower_switching = False
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         root.set_border_width(12)
@@ -80,7 +87,7 @@ class ControlCenter(Gtk.ApplicationWindow):
         self.bt = Toggle("bluetooth-active-symbolic", "Bluetooth", self.toggle_bt)
         self.dnd = Toggle("notifications-disabled-symbolic", "Do Not Disturb", self.toggle_dnd)
         self.dark = Toggle("weather-clear-night-symbolic", "Dark Mode", self.toggle_dark, square=True)
-        self.lowpower = Toggle("battery-caution-symbolic", "Low Power", self.toggle_lowpower, square=True)
+        self.lowpower = Toggle("power-profile-power-saver-symbolic", "Low Power", self.toggle_lowpower, square=True)
         net = tile(self.wifi, self.bt, spacing=14)
         net.set_valign(Gtk.Align.FILL)
         top = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
@@ -168,13 +175,27 @@ class ControlCenter(Gtk.ApplicationWindow):
         self.refresh()
 
     def toggle_lowpower(self):
-        hc.set_low_power(not hc.low_power_on())
-        self.refresh()
+        # Show the new state at once; switching runs in the background (it takes a moment).
+        if self.lowpower_switching:
+            return  # still switching: a quick second click shouldn't switch straight back
+        on = "on" not in self.lowpower.button.get_style_context().list_classes()
+        self.lowpower.set(on, "On" if on else "Off")
+        self.lowpower_switching = True
+        self.lowpower_pending = GLib.get_monotonic_time() + 4_000_000
+
+        def work():
+            try:
+                hc.set_low_power(on)
+            finally:
+                GLib.idle_add(lambda: setattr(self, "lowpower_switching", False))
+        threading.Thread(target=work, daemon=True).start()
 
     def toggle_dnd(self):
-        on = hc.run("xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb") == "true"
-        hc.ok("xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb", "-n", "-t", "bool", "-s", "false" if on else "true")
-        self.refresh()
+        on = "on" not in self.dnd.button.get_style_context().list_classes()
+        self.dnd.set(on, "On" if on else "Off")
+        self.dnd_pending = GLib.get_monotonic_time() + 3_000_000
+        hc.spawn("xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb", "-n", "-t", "bool", "-s",
+                 "true" if on else "false")
 
     def set_brightness(self, value):
         hc.set_backlight(max(value, 3))
@@ -184,35 +205,58 @@ class ControlCenter(Gtk.ApplicationWindow):
 
     # ---- state
     def refresh(self):
+        """Read the state in the background (nmcli, bluetoothctl and friends each take a moment)
+        so the panel never freezes, then show it."""
+        if not self.reading:
+            self.reading = True
+            threading.Thread(target=self.read_state, daemon=True).start()
+        return True
+
+    def read_state(self):
+        st = {}
+        try:
+            st["wifi"] = hc.wifi_state()
+            st["bt"] = hc.bluetooth_state()
+            st["dark"] = hc.appearance() == "dark"
+            st["lp"] = hc.low_power_on()
+            st["dnd"] = hc.run("xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb") == "true"
+            st["bright"] = hc.backlight() if self.brightness is not None else None
+            st["vol"] = hc.volume()
+            st["bat"] = psutil.sensors_battery() if psutil else None
+        finally:
+            GLib.idle_add(self.show_state, st)
+
+    def show_state(self, st):
+        self.reading = False
+        if "bat" not in st:
+            return False
         self.busy = True
-        on, ssid = hc.wifi_state()
+        on, ssid = st["wifi"]
         self.wifi.set(on, (ssid or "Not connected") if on else "Off")
-        bt = hc.bluetooth_state()
+        bt = st["bt"]
         self.bt.set(bool(bt), "Not available" if bt is None else ("On" if bt else "Off"))
         self.bt.button.set_sensitive(bt is not None)
-        self.dark.set(hc.appearance() == "dark", "On" if hc.appearance() == "dark" else "Off")
-        lp = hc.low_power_on()
-        self.lowpower.set(lp, "Saving battery" if lp else "Off")
-        dnd = hc.run("xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb") == "true"
-        self.dnd.set(dnd, "Notifications silenced" if dnd else "Off")
-        if self.brightness is not None:
-            b = hc.backlight()
-            if b is not None and not self.brightness._timer:
-                self.brightness.set_value(b)
-        vol, muted = hc.volume()
+        self.dark.set(st["dark"], "On" if st["dark"] else "Off")
+        if GLib.get_monotonic_time() > self.lowpower_pending:
+            self.lowpower.set(st["lp"], "On" if st["lp"] else "Off")
+        if GLib.get_monotonic_time() > self.dnd_pending:
+            self.dnd.set(st["dnd"], "On" if st["dnd"] else "Off")
+        if self.brightness is not None and st["bright"] is not None and not self.brightness._timer:
+            self.brightness.set_value(st["bright"])
+        vol, muted = st["vol"]
         self.volume.set_sensitive(vol is not None)
         if vol is not None and not self.volume._timer:
             self.volume.set_value(round(vol * 100))
         icon = "audio-volume-muted-symbolic" if muted else "audio-volume-high-symbolic"
         self.mute.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU))
-        bat = psutil.sensors_battery() if psutil else None
+        bat = st["bat"]
         if bat:
             state = "charging" if bat.power_plugged else "on battery"
             self.battery.set_text(f"Battery {round(bat.percent)}% · {state}")
         else:
             self.battery.set_text("")
         self.busy = False
-        return True
+        return False
 
 
 class App(Gtk.Application):

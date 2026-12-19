@@ -1,10 +1,36 @@
 #!/bin/sh
 # Root helper for Low Power Mode. Only accepts the two modes below.
-set -e
+#
+# Low Power Mode, like on a phone: the processor stops boosting and prefers saving energy, the
+# firmware's quiet/low-power profile is chosen, and (in the session) the compositor drops blur,
+# shadows and animations. TLP does most of it; the same settings are also written directly so
+# the mode still works if TLP is missing or refuses.
 mkdir -p /run/halcyon
+
+cpu() {  # cpu EPP BOOST PROFILE
+    for f in /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference; do
+        [ -w "$f" ] && echo "$1" > "$f" 2>/dev/null
+    done
+    [ -w /sys/devices/system/cpu/intel_pstate/no_turbo ] &&
+        echo $((1 - $2)) > /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null
+    [ -w /sys/devices/system/cpu/cpufreq/boost ] &&
+        echo "$2" > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null
+    [ -w /sys/firmware/acpi/platform_profile ] &&
+        grep -qw "$3" /sys/firmware/acpi/platform_profile_choices 2>/dev/null &&
+        echo "$3" > /sys/firmware/acpi/platform_profile 2>/dev/null
+    return 0
+}
+
 case "$1" in
-    power-saver) tlp power-saver >/dev/null; echo power-saver > /run/halcyon/power-mode ;;
-    auto)        tlp start >/dev/null; echo auto > /run/halcyon/power-mode ;;
+    power-saver)
+        tlp power-saver >/dev/null 2>&1
+        cpu power 0 low-power
+        echo power-saver > /run/halcyon/power-mode ;;
+    auto)
+        if ! tlp start >/dev/null 2>&1; then
+            cpu balance_performance 1 balanced
+        fi
+        echo auto > /run/halcyon/power-mode ;;
     *) echo "usage: $0 power-saver|auto" >&2; exit 2 ;;
 esac
 chmod 644 /run/halcyon/power-mode

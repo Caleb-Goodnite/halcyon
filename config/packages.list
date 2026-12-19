@@ -29,6 +29,9 @@ iproute2
 iputils-ping
 wget
 ca-certificates
+openssl
+p11-kit-modules
+pci.ids
 pciutils
 usbutils
 rsync

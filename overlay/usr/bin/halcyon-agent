@@ -328,6 +328,61 @@ class AppKeys:
             hc.spawn("keyd.rvaiya", "bind", "reset", *(binds or ()))
 
 
+class KeepOnScreen:
+    """A window taller than the room between the menu bar and the Dock gets pushed up past the
+    top of the screen whenever the window manager re-applies the Dock's reserved space (opening
+    another window can do it), and then its title bar, close button included, can't be reached.
+    Put such windows back below the menu bar, shortened to fit."""
+
+    def __init__(self):
+        import gi
+        gi.require_version("Wnck", "3.0")
+        from gi.repository import Wnck
+        self.Wnck = Wnck
+        self.pending = set()
+        self.screen = Wnck.Screen.get_default()
+        self.screen.connect("window-opened", lambda _s, w: self.watch(w))
+        self.screen.force_update()
+        for w in self.screen.get_windows():
+            self.watch(w)
+
+    def watch(self, win):
+        if win.get_window_type() in (self.Wnck.WindowType.NORMAL, self.Wnck.WindowType.DIALOG):
+            win.connect("geometry-changed", self.changed)
+            self.changed(win)
+
+    def changed(self, win):
+        xid = win.get_xid()
+        if xid not in self.pending:  # wait a moment: the window manager may still be moving it
+            self.pending.add(xid)
+            GLib.timeout_add(250, self.fix, win, xid)
+
+    def fix(self, win, xid):
+        self.pending.discard(xid)
+        try:
+            if win.is_maximized() or win.is_fullscreen() or win.is_minimized():
+                return False
+            x, y, w, h = win.get_geometry()
+        except Exception:  # noqa: BLE001 - the window has gone
+            return False
+        display = Gdk.Display.get_default()
+        monitor = display.get_monitor_at_point(x + w // 2, max(y, 0) + 10) or display.get_primary_monitor()
+        if monitor is None:
+            return False
+        k = monitor.get_scale_factor()
+        area = monitor.get_workarea()
+        top, bottom = area.y * k, (area.y + area.height) * k
+        # Apps that draw their own title bar have an invisible shadow margin around it.
+        m = re.findall(r"\d+", hc.run("xprop", "-id", str(xid), "_GTK_FRAME_EXTENTS").split("=")[-1])
+        shadow_top, shadow_bottom = (int(m[2]), int(m[3])) if len(m) == 4 else (0, 0)
+        if y + shadow_top >= top - 4:
+            return False
+        win.set_geometry(self.Wnck.WindowGravity.CURRENT,
+                         self.Wnck.WindowMoveResizeMask.Y | self.Wnck.WindowMoveResizeMask.HEIGHT,
+                         x, top - shadow_top, w, min(h, bottom - top + shadow_top + shadow_bottom))
+        return False
+
+
 class Agent:
     def __init__(self):
         self.icon = Gtk.StatusIcon()
@@ -347,6 +402,10 @@ class Agent:
             self.corners = HotCorners()
         except Exception as e:  # noqa: BLE001 - the agent's other jobs matter more than corners
             print("halcyon-agent: hot corners unavailable:", e, file=sys.stderr)
+        try:
+            self.keep_on_screen = KeepOnScreen()
+        except Exception as e:  # noqa: BLE001
+            print("halcyon-agent: keep-on-screen unavailable:", e, file=sys.stderr)
         try:
             self.app_keys = AppKeys()
         except Exception as e:  # noqa: BLE001
@@ -371,7 +430,12 @@ class Agent:
     def check_window_manager(self):
         """Without xfwm4 windows lose their title bars and the menu bar goes blank. It can crash at
         login on slow machines (an X error), and the session does not restart it, so do that here."""
-        if hc.run("pgrep", "-x", "-u", str(os.getuid()), "xfwm4"):
+        running = hc.run("pgrep", "-x", "-u", str(os.getuid()), "xfwm4")
+        # It can also stay running without managing the screen (seen after the same X error):
+        # windows then have no title bars and the desktop stays black. A working one announces
+        # itself on the root window.
+        working = running and "window id" in hc.run("xprop", "-root", "_NET_SUPPORTING_WM_CHECK")
+        if working:
             self.wm_missing = 0
             return
         # Missing on two checks in a row, so a logout (which stops xfwm4 first) is left alone.
@@ -379,7 +443,9 @@ class Agent:
         if self.wm_missing < 2:
             return
         self.wm_missing = 0
-        print("halcyon-agent: window manager not running, restarting it", file=sys.stderr)
+        print("halcyon-agent: window manager not working, restarting it", file=sys.stderr)
+        if running:
+            hc.ok("pkill", "-x", "-u", str(os.getuid()), "xfwm4")
         hc.spawn("xfwm4", "--replace")
 
     def check_updates(self):

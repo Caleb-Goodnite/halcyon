@@ -35,15 +35,36 @@ raise SystemExit(0 if black > 64 * 40 * 0.95 else 1)
 PY
 }
 
-if [ "$1" = "--restart" ]; then
-    # The watcher (if running) notices picom going away and re-reads the settings itself.
-    pkill -x picom
-    sleep 0.5
-fi
+# Runtime copies of the settings: the full set, a lean one for Low Power Mode and "reduce
+# effects" (no blur, shadows, fades or animations: the GPU work that costs battery), and an
+# XRender version of whichever applies. picom re-reads them on SIGUSR1, so switching modes
+# never takes the compositor down (which made the Dock and menu bar flash).
+gpu_conf="$run/halcyon-picom.conf"
+xr_conf="$run/halcyon-picom-xrender.conf"
+make_confs() {
+    if wants_basic; then
+        sed -e 's/^shadow = true;/shadow = false;/' -e 's/^fading = true;/fading = false;/' \
+            -e 's/^blur-method = .*/blur-method = "none";/' -e 's/blur-background = true/blur-background = false/g' \
+            -e 's/shadow = true;/shadow = false;/g' -e 's/^use-damage = false;/use-damage = true;/' \
+            -e '/^animations = (/,/^);/d' "$conf" > "$gpu_conf.new"
+    else
+        cp "$conf" "$gpu_conf.new"
+    fi
+    # picom 12.5 on the XRender backend segfaults with rounded corners, and as soon as any window
+    # asks for background blur (the menu bar, every menu and tooltip), so that one runs without both.
+    sed -e 's/^corner-radius = [0-9]*;/corner-radius = 0;/' -e 's/ corner-radius = [0-9]*;//g' \
+        -e 's/^blur-method = .*/blur-method = "none";/' -e 's/blur-background = true/blur-background = false/g' \
+        "$gpu_conf.new" > "$xr_conf.new"
+    mv "$gpu_conf.new" "$gpu_conf"; mv "$xr_conf.new" "$xr_conf"
+}
 
-if wants_basic; then
-    basic
-    exit 0
+if [ "$1" = "--restart" ]; then
+    make_confs
+    if pgrep -x -u "$(id -u)" picom >/dev/null; then
+        pkill -USR1 -x -u "$(id -u)" picom
+        exit 0
+    fi
+    # Not running (it had failed or was never started): start the watcher below.
 fi
 
 # One watcher per session.
@@ -52,12 +73,7 @@ flock -n 9 || exit 0
 pkill -x picom   # a stray one (e.g. a distro autostart) would block ours
 sleep 0.3
 
-# picom 12.5 on the XRender backend segfaults with rounded corners, and as soon as any window
-# asks for background blur (the menu bar, every menu and tooltip), so that one runs without both.
-xr_conf="$run/halcyon-picom-xrender.conf"
-sed -e 's/^corner-radius = [0-9]*;/corner-radius = 0;/' -e 's/ corner-radius = [0-9]*;//g' \
-    -e 's/^blur-method = .*/blur-method = "none";/' -e 's/blur-background = true/blur-background = false/g' \
-    "$conf" > "$xr_conf"
+make_confs
 
 # The black-screen test only means something once the desktop has drawn. On a slow computer
 # the wallpaper can take a minute to appear, and a screen that is black before picom starts
@@ -72,11 +88,15 @@ backends=xrender
 ls /dev/dri/renderD* >/dev/null 2>&1 && backends="glx xrender"
 crashes=0
 for b in $backends; do
-    c=$conf; [ "$b" = xrender ] && c=$xr_conf
+    c=$gpu_conf; [ "$b" = xrender ] && c=$xr_conf
     tries=0
     while :; do
-        xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1 || exit 0   # the session has ended
-        wants_basic && { basic; exit 0; }
+        # No window manager: the session has ended, or xfwm4 is restarting (the agent restarts it
+        # if it crashes), so wait for it rather than leaving the desktop without effects.
+        if ! xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1; then
+            pgrep -x -u "$(id -u)" xfce4-session >/dev/null || exit 0
+            sleep 2; continue
+        fi
         xfwm false
         sleep 0.3
         start=$(date +%s)
@@ -91,7 +111,7 @@ for b in $backends; do
         wait "$pid"
         rc=$?
         lived=$(( $(date +%s) - start ))
-        # Stopped on purpose (--restart, logout, Low Power Mode): re-check the settings and go again.
+        # Stopped on purpose (logout, or killed by hand): re-check the settings and go again.
         if [ "$rc" -eq 143 ] || [ "$rc" -eq 0 ]; then
             sleep 0.5
             continue

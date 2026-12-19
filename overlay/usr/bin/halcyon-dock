@@ -716,7 +716,10 @@ class DockView(Gtk.Window):
             return
         self.strut = strut
         xid = str(GdkX11.X11Window.get_xid(gw))
-        vals = [0, 0, 0, bottom, 0, 0, 0, 0, 0, 0, strut[1], strut[2]]
+        # GTK works in scaled ("logical") pixels; the window manager wants real screen pixels.
+        k = self.get_scale_factor()
+        bottom = bottom * k
+        vals = [0, 0, 0, bottom, 0, 0, 0, 0, 0, 0, strut[1] * k, (strut[2] + 1) * k - 1]
         hc.ok("xprop", "-id", xid, "-f", "_NET_WM_STRUT_PARTIAL", "32c", "-set", "_NET_WM_STRUT_PARTIAL",
               ",".join(map(str, vals)))
         hc.ok("xprop", "-id", xid, "-f", "_NET_WM_STRUT", "32c", "-set", "_NET_WM_STRUT", f"0,0,0,{bottom}")

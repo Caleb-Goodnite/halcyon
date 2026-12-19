@@ -109,7 +109,7 @@ class Launcher(Gtk.Window):
     def apps():
         seen, out = set(), []
         for info in Gio.AppInfo.get_all():
-            if not info.should_show() or info.get_id() in HIDDEN:
+            if not info.should_show() or info.get_id() in HIDDEN or self.duplicate(info.get_id() or ""):
                 continue
             name = info.get_display_name() or info.get_name()
             if name.lower() in seen:
@@ -117,6 +117,12 @@ class Launcher(Gtk.Window):
             seen.add(name.lower())
             out.append(info)
         return sorted(out, key=lambda i: (i.get_display_name() or i.get_name()).lower())
+
+    @staticmethod
+    def duplicate(app_id):
+        """Xfce's own settings tools (Power Manager, Mouse, Display...): Settings covers them and
+        opens them where needed, so they only clutter the app grid."""
+        return app_id.startswith(("xfce4-", "xfce-")) and ("settings" in app_id or "power-manager" in app_id)
 
     def tile(self, info):
         b = Gtk.Button(relief=Gtk.ReliefStyle.NONE)

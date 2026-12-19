@@ -1,0 +1,25 @@
+#!/bin/sh
+# Root helper for Privacy & Security > Certificates (run through pkexec, which asks for a password).
+#   certificates install FILE NAME   trust the certificate authority in FILE (PEM or DER) system-wide
+#   certificates remove NAME         stop trusting one installed that way
+# Everything that uses the system's list trusts it after a restart of the app: Horizon, Firefox
+# (through p11-kit, see its policies.json), Python, curl, apt.
+set -e
+dir=/usr/local/share/ca-certificates/halcyon
+if [ "$1" = install ]; then name=${3:-}; else name=${2:-}; fi
+case "$name" in ""|*[!A-Za-z0-9._\ -]*) echo "usage: $0 install FILE NAME | remove NAME" >&2; exit 2 ;; esac
+case "$1" in
+    install)
+        tmp=$(mktemp)
+        trap 'rm -f "$tmp"' EXIT
+        if ! openssl x509 -in "$2" -out "$tmp" 2>/dev/null &&
+           ! openssl x509 -inform DER -in "$2" -out "$tmp" 2>/dev/null; then
+            echo "That file isn't a certificate." >&2; exit 3
+        fi
+        mkdir -p "$dir"
+        install -m 644 "$tmp" "$dir/$name.crt" ;;
+    remove)
+        rm -f "$dir/$name.crt" ;;
+    *) echo "usage: $0 install FILE NAME | remove NAME" >&2; exit 2 ;;
+esac
+update-ca-certificates --fresh >/dev/null 2>&1

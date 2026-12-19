@@ -215,8 +215,10 @@ h2 {{ font-size: 15px; font-weight: 600; margin: 28px auto 12px; max-width: 760p
 </body></html>"""
 
 
-def message_page(title, text, retry=None):
+def message_page(title, text, retry=None, extra=None):
     button = (f'<p><a class="b" href="{escape(retry, True)}">Try Again</a></p>' if retry else "")
+    if extra:  # more explanation, folded away
+        button += f'<details><summary>Show Details</summary><p>{escape(extra)}</p></details>'
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>{escape(title)}</title><style>
 :root {{ color-scheme: light dark; }}
 body {{ font: 13px sans-serif; display: flex; align-items: center; justify-content: center; height: 90vh;
@@ -225,6 +227,7 @@ body {{ font: 13px sans-serif; display: flex; align-items: center; justify-conte
 div {{ max-width: 460px; text-align: center; }} h1 {{ font-size: 20px; font-weight: 600; }}
 .b {{ display: inline-block; padding: 4px 14px; border-radius: 5px; background: #2d7ff9; color: #fff;
   text-decoration: none; }}
+details {{ margin-top: 18px; }} summary {{ cursor: pointer; color: #2d7ff9; }} a {{ color: #2d7ff9; }}
 </style></head><body><div><h1>{escape(title)}</h1><p>{escape(text)}</p>{button}</div></body></html>"""
 
 
@@ -311,7 +314,8 @@ class Browser(Gtk.Application):
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
         for name, cb in (("new-window", lambda: self.new_window()), ("new-private", lambda: self.new_window(private=True)),
-                         ("about", self.about), ("clear-history", self.clear_history), ("quit", self.quit)):
+                         ("about", self.about), ("clear-history", self.clear_history),
+                         ("show-history", self.show_history), ("quit", self.quit)):
             a = Gio.SimpleAction.new(name, None)
             a.connect("activate", lambda _a, _p, f=cb: f())
             self.add_action(a)
@@ -320,7 +324,7 @@ class Browser(Gtk.Application):
         engine.connect("activate", lambda a, v: (a.set_state(v), self.store.set("engine", v.get_string())))
         self.add_action(engine)
         accels = {
-            "app.new-window": ["<Control>n"], "app.new-private": ["<Control><Shift>n"], "app.quit": ["<Control>q"],
+            "app.new-window": ["<Control>n"], "app.show-history": ["<Control>y", "<Control>h"], "app.new-private": ["<Control><Shift>n"], "app.quit": ["<Control>q"],
             "win.new-tab": ["<Control>t"], "win.close-tab": ["<Control>w"], "win.location": ["<Control>l", "F6"],
             "win.reload": ["<Control>r", "F5"], "win.stop": ["<Control>period"], "win.back": ["<Alt>Left", "<Control>bracketleft"],
             "win.forward": ["<Alt>Right", "<Control>bracketright"], "win.home": ["<Control><Shift>h"],
@@ -371,6 +375,7 @@ class Browser(Gtk.Application):
         bar.append_submenu("View", view)
         history = Gio.Menu()
         section(history, [("Back", "win.back"), ("Forward", "win.forward"), ("Home", "win.home")])
+        section(history, [("Show All History", "app.show-history")])
         section(history, [("Clear History…", "app.clear-history")])
         bar.append_submenu("History", history)
         marks = Gio.Menu()
@@ -414,18 +419,139 @@ class Browser(Gtk.Application):
         dlg.run()
         dlg.destroy()
 
-    def clear_history(self):
-        answer = hc.alert("Clear all browsing history?", "This removes the list of pages you've visited and "
-                          "everything websites have stored, like cookies and cached files. You'll be "
-                          "logged out of most websites. Bookmarks are kept.",
-                          buttons=("Cancel", "Clear History"), default="Clear History",
-                          icon="halcyon-horizon", parent=self.get_active_window())
-        if answer != "Clear History":
+    def show_history(self):
+        if getattr(self, "history_window", None) is not None:
+            self.history_window.present()
             return
-        self.store.clear_history()
+        self.history_window = HistoryWindow(self)
+        self.history_window.connect("destroy", lambda *_: setattr(self, "history_window", None))
+        self.history_window.present()
+
+    def clear_history(self):
+        """Clear history for a chosen period, like Safari: the last hour, today, today and
+        yesterday, or all of it. Clearing everything also removes cookies and caches."""
+        dlg = Gtk.Dialog(title="Clear History", transient_for=self.get_active_window(), modal=True)
+        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Clear History", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        box = dlg.get_content_area()
+        box.set_border_width(18)
+        box.set_spacing(10)
+        box.pack_start(hc.label("Clearing history removes the pages you visited and what websites stored "
+                                "in that time, like cookies and cached files. Bookmarks are kept.", wrap=True),
+                       False, False, 0)
+        period = Gtk.ComboBoxText()
+        for key, text in (("hour", "the last hour"), ("today", "today"), ("yesterday", "today and yesterday"),
+                          ("all", "all history")):
+            period.append(key, text)
+        period.set_active_id("all")
+        row = Gtk.Box(spacing=8)
+        row.pack_start(hc.label("Clear"), False, False, 0)
+        row.pack_start(period, False, False, 0)
+        box.pack_start(row, False, False, 0)
+        dlg.show_all()
+        answer = dlg.run()
+        key = period.get_active_id()
+        dlg.destroy()
+        if answer != Gtk.ResponseType.OK:
+            return
+        now = time.time()
+        midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+        since = {"hour": now - 3600, "today": midnight, "yesterday": midnight - 86400, "all": 0}[key]
+        self.store.history = [h for h in self.store.history if h["last"] < since] if since else []
+        self.store.save_history()
         ctx = self.contexts.get(False)
         if ctx is not None:
-            ctx.get_website_data_manager().clear(WebKit2.WebsiteDataTypes.ALL, 0, None, None, None)
+            # WebKit clears "data modified within the last N microseconds"; 0 means everything.
+            span = 0 if not since else int((now - since) * 1_000_000)
+            ctx.get_website_data_manager().clear(WebKit2.WebsiteDataTypes.ALL, span, None, None, None)
+        if getattr(self, "history_window", None) is not None:
+            self.history_window.fill()
+
+
+class HistoryWindow(Gtk.Window):
+    """Show All History: every page visited, newest first, grouped by day. Search it, open a
+    page with a double-click, delete pages with the Delete key."""
+
+    def __init__(self, app):
+        super().__init__(title="History", transient_for=app.get_active_window())
+        self.app = app
+        self.set_default_size(720, 520)
+        bar = hc.titlebar(self, "History")
+        self.search = Gtk.SearchEntry(placeholder_text="Search History")
+        self.search.connect("search-changed", lambda *_: self.fill())
+        bar.pack_end(self.search)
+        delete = Gtk.Button(label="Delete")
+        delete.connect("clicked", lambda *_: self.delete_selected())
+        clear = Gtk.Button(label="Clear History…")
+        clear.connect("clicked", lambda *_: app.clear_history())
+        bar.pack_start(clear)
+        bar.pack_start(delete)
+        self.model = Gtk.TreeStore(str, str, str, float)  # title, url, when, last
+        self.tree = Gtk.TreeView(model=self.model, headers_visible=True, enable_search=False)
+        self.tree.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        for i, (name, expand) in enumerate((("Website", True), ("Address", True), ("Time", False))):
+            cell = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
+            col = Gtk.TreeViewColumn(name, cell, text=i)
+            col.set_expand(expand)
+            col.set_resizable(True)
+            self.tree.append_column(col)
+        self.tree.connect("row-activated", self.activated)
+        self.tree.connect("key-press-event", self.key)
+        sw = Gtk.ScrolledWindow()
+        sw.add(self.tree)
+        self.add(sw)
+        self.fill()
+        self.show_all()
+
+    def fill(self):
+        text = self.search.get_text().strip().lower()
+        self.model.clear()
+        today = time.strftime("%Y-%m-%d")
+        yesterday = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+        days = {}
+        for h in sorted(self.app.store.history, key=lambda h: -h["last"]):
+            if text and text not in (h.get("title") or "").lower() and text not in h["url"].lower():
+                continue
+            day = time.strftime("%Y-%m-%d", time.localtime(h["last"]))
+            if day not in days:
+                name = ("Today" if day == today else "Yesterday" if day == yesterday
+                        else time.strftime("%A, %B %-d, %Y", time.localtime(h["last"])))
+                days[day] = self.model.append(None, [name, "", "", -1.0])
+            self.model.append(days[day], [h.get("title") or host_of(h["url"]) or h["url"], h["url"],
+                                          time.strftime("%-I:%M %p", time.localtime(h["last"])), h["last"]])
+        self.tree.expand_all()
+
+    def activated(self, _tree, path, _col):
+        url = self.model[path][1]
+        if url:
+            win = next((w for w in self.app.get_windows() if isinstance(w, Window) and not w.private), None)
+            win = win or self.app.new_window(blank=True)
+            win.new_tab(url)
+            win.present()
+
+    def key(self, _w, event):
+        if event.keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace):
+            self.delete_selected()
+            return True
+        return False
+
+    def delete_selected(self):
+        model, paths = self.tree.get_selection().get_selected_rows()
+        urls, days = set(), []
+        for path in paths:
+            it = model.get_iter(path)
+            if model[it][1]:
+                urls.add((model[it][1], model[it][3]))
+            else:  # a whole day
+                child = model.iter_children(it)
+                while child:
+                    urls.add((model[child][1], model[child][3]))
+                    child = model.iter_next(child)
+        if not urls:
+            return
+        self.app.store.history = [h for h in self.app.store.history if (h["url"], h["last"]) not in urls]
+        self.app.store.save_history()
+        self.fill()
 
 
 class Tab(Gtk.Overlay):
@@ -508,6 +634,9 @@ class Tab(Gtk.Overlay):
     def load_changed(self, view, event):
         if event == WebKit2.LoadEvent.STARTED:
             self.crashes = 0 if self.crashes > 1 else self.crashes
+            bar = getattr(self, "tls_bar", None)
+            if bar is not None and host_of(view.get_uri() or "") != bar.host:
+                self.hide_tls_bar()  # went somewhere else
         if event == WebKit2.LoadEvent.FINISHED and not self.win.private:
             self.win.app.store.visit(view.get_uri(), view.get_title())
         self.win.tab_changed(self)
@@ -523,12 +652,51 @@ class Tab(Gtk.Overlay):
                                  uri, None)
         return True
 
-    def tls_failed(self, view, uri, _cert, _errors):
+    def tls_failed(self, view, uri, cert, errors):
+        host = host_of(uri)
+        why = []
+        for flag, text in ((Gio.TlsCertificateFlags.UNKNOWN_CA, "it's signed by an authority this computer doesn't trust"),
+                           (Gio.TlsCertificateFlags.BAD_IDENTITY, f"it isn't for {host}"),
+                           (Gio.TlsCertificateFlags.EXPIRED, "it has expired"),
+                           (Gio.TlsCertificateFlags.NOT_ACTIVATED, "it isn't valid yet"),
+                           (Gio.TlsCertificateFlags.REVOKED, "it has been revoked")):
+            if errors & flag:
+                why.append(text)
+        detail = ("The website's certificate can't be trusted: " + (", ".join(why) or "it isn't valid") + ". "
+                  "If this is your own device or your organization's website, you can install its certificate "
+                  "in Settings > Privacy & Security > Certificates, or choose Visit Anyway above.")
         view.load_alternate_html(message_page("This connection isn't private.",
-                                              f"“{host_of(uri)}” may be pretending to be a website you trust, to "
-                                              "steal personal or financial information. Horizon stopped loading it."),
+                                              f"“{host}” may be pretending to be a website you trust, to "
+                                              "steal personal or financial information. Horizon stopped loading it.",
+                                              extra=detail),
                                  uri, None)
+        self.show_tls_bar(view, cert, host, uri)
         return True
+
+    def show_tls_bar(self, view, cert, host, uri):
+        """A bar above the warning: "Visit Anyway" trusts this site's certificate until Horizon
+        quits. (A native button: WebKit won't follow links out of the warning page.)"""
+        self.hide_tls_bar()
+        bar = Gtk.InfoBar(message_type=Gtk.MessageType.WARNING, show_close_button=True)
+        bar.set_valign(Gtk.Align.START)
+        bar.get_content_area().add(hc.label(f"The certificate for {host} isn't trusted.", wrap=True))
+        bar.add_button("Visit Anyway", 1)
+
+        def respond(_bar, response):
+            self.hide_tls_bar()
+            if response == 1:
+                view.get_context().allow_tls_certificate_for_host(cert, host)
+                view.load_uri(uri)
+        bar.connect("response", respond)
+        self.tls_bar = bar
+        bar.host = host
+        self.add_overlay(bar)
+        bar.show_all()
+
+    def hide_tls_bar(self):
+        if getattr(self, "tls_bar", None) is not None:
+            self.tls_bar.destroy()
+            self.tls_bar = None
 
     def crashed(self, view, reason):
         if reason == WebKit2.WebProcessTerminationReason.TERMINATED_BY_API:

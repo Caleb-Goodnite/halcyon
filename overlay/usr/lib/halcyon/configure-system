@@ -108,6 +108,10 @@ if [ -s /boot/grub/grub.cfg ] && [ ! -d /run/live ] && ! systemd-detect-virt --c
    { ! grep -q halcyon-recovery /boot/grub/grub.cfg || ! grep -q 'keystatus --alt' /boot/grub/grub.cfg || ! grep -q 'insmod keystatus' /boot/grub/grub.cfg; }; then
     update-grub >/dev/null 2>&1 || true
 fi
+# Settings > Startup Disk reads the boot menu as the signed-in user. The installer can leave it
+# readable by root only (it holds no secrets: Halcyon sets no boot menu password), and every
+# later update-grub keeps the file's mode.
+[ -f /boot/grub/grub.cfg ] && chmod a+r /boot/grub/grub.cfg 2>/dev/null || true
 # The crash reporter's kernel setting is applied at every boot from /etc/sysctl.d; apply it now
 # too (but not inside an image build, where it would change the build machine).
 if ! systemd-detect-virt --chroot -q 2>/dev/null; then
