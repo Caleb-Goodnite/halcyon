@@ -36,9 +36,29 @@ def cpu():
 
 
 def graphics():
-    found = [line.split(": ", 1)[-1] for line in hc.run("lspci").splitlines()
-             if " VGA " in line or "3D controller" in line or "Display controller" in line]
-    return "\n".join(found) or "Unknown"
+    """Each graphics chip, and what it's doing: drawing the screen, asleep (saving power) or
+    awake (an app is using it). Laptops with two run everything on the built-in one; the other
+    wakes only for apps started on it."""
+    out = []
+    for line in hc.run("lspci", "-D").splitlines():
+        if not (" VGA " in line or "3D controller" in line or "Display controller" in line):
+            continue
+        addr, name = line.split(" ", 1)[0], line.split(": ", 1)[-1]
+        dev = f"/sys/bus/pci/devices/{addr}"
+        driver = os.path.basename(os.path.realpath(f"{dev}/driver")) if os.path.exists(f"{dev}/driver") else ""
+        power = hc.read(f"{dev}/power/runtime_status")
+        if hc.read(f"{dev}/boot_vga") == "1":
+            state = "draws the screen"
+        elif not driver:
+            state = "off (no driver)"
+        elif power == "suspended":
+            state = "asleep, saving power"
+        elif power == "active":
+            state = "awake (in use, or kept on while plugged in)"
+        else:
+            state = ""
+        out.append(f"{name}" + (f" — {state}" if state else ""))
+    return "\n".join(out) or "Unknown"
 
 
 def gib(n):

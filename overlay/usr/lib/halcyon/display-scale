@@ -38,6 +38,9 @@ for p in $(xfconf-query -c displays -l 2>/dev/null | grep -E '/Scale/[XY]$'); do
 done
 xfconf-query -c xsettings -p /Gdk/WindowScalingFactor -n -t int -s "$scale"
 xfconf-query -c xsettings -p /Xft/DPI -n -t int -s "$dpi"
+# The pointer: GTK and the browsers don't double the cursor at 2x by themselves (they use the
+# size as given), so at 2x it was half size over apps. 24 per 1x step; the desktop matches.
+xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s $((24 * scale))
 mkdir -p "$HOME/.config/halcyon" && echo "$f" > "$HOME/.config/halcyon/display-scale"
 # Title bars: xfwm4 doesn't pick its 2x ("-xhdpi") art by itself, so name it.
 theme=$(xfconf-query -c xfwm4 -p /general/theme 2>/dev/null)

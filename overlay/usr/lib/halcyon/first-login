@@ -92,6 +92,15 @@ if [ ! -e "$dir/setup-9" ]; then
     touch "$dir/setup-9"
 fi
 
+# Halcyon 1.7: at 2x scaling the pointer was half size over apps (the browser above all): the
+# cursor size wasn't doubled with everything else.
+if [ ! -e "$dir/setup-10" ]; then
+    if [ "$(xfconf-query -c xsettings -p /Gdk/WindowScalingFactor 2>/dev/null)" = 2 ]; then
+        xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s 48
+    fi
+    touch "$dir/setup-10"
+fi
+
 marker="$dir/setup-2"
 [ -e "$marker" ] && exit 0
 xdg-user-dirs-update 2>/dev/null
