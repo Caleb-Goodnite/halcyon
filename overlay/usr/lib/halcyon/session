@@ -15,6 +15,8 @@ halcyon-compositor &
 keep() { n=0; while [ $n -lt 5 ]; do "$@" >/dev/null 2>&1 && return; n=$((n + 1)); sleep 1; done; }
 keep halcyon-dock &
 keep halcyon-agent &
+# Trackpad gestures (3-finger swipe up: Mission Control, 4-finger pinch: Launchpad, ...).
+keep /usr/lib/halcyon/gestures &
 halcyon-wifi >/dev/null 2>&1 &
 # Password prompts for admin tasks: Halcyon's own, or lxpolkit if that one can't start.
 (/usr/lib/halcyon/auth-agent >/dev/null 2>&1 || exec lxpolkit >/dev/null 2>&1) &

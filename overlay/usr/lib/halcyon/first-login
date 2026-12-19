@@ -78,6 +78,20 @@ if [ ! -e "$dir/setup-8" ]; then
     touch "$dir/setup-8"
 fi
 
+# Halcyon 1.7: Spaces. Three desktops (more from Mission Control's +), ⌃← ⌃→ and ⌃1-⌃9 to
+# move between them (keyd turns those into Ctrl-Alt, see /etc/keyd/halcyon-mac), and going to a
+# window on another desktop goes to that desktop.
+if [ ! -e "$dir/setup-9" ]; then
+    n=$(xfconf-query -c xfwm4 -p /general/workspace_count 2>/dev/null || echo 1)
+    [ "$n" -lt 2 ] 2>/dev/null && xfconf-query -c xfwm4 -p /general/workspace_count -n -t int -s 3
+    xfconf-query -c xfwm4 -p /general/activate_action -n -t string -s switch
+    xfconf-query -c xfwm4 -p /general/scroll_workspaces -n -t bool -s false
+    wm "<Primary><Alt>Left" left_workspace_key
+    wm "<Primary><Alt>Right" right_workspace_key
+    for i in 1 2 3 4 5 6 7 8 9; do wm "<Primary><Alt>$i" "workspace_${i}_key"; done
+    touch "$dir/setup-9"
+fi
+
 marker="$dir/setup-2"
 [ -e "$marker" ] && exit 0
 xdg-user-dirs-update 2>/dev/null

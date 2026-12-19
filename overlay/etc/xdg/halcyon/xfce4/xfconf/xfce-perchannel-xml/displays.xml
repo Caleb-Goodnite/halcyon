@@ -1,0 +1,7 @@
+<?xml version="1.1" encoding="UTF-8"?>
+<!-- A display that's plugged in extends the desktop to the right (no dialog, like a Mac), and an
+     arrangement saved in Resolution and Arrangement comes back by itself next time. -->
+<channel name="displays" version="1.0">
+  <property name="Notify" type="int" value="3"/>
+  <property name="AutoEnableProfiles" type="int" value="3"/>
+</channel>

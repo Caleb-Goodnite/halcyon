@@ -195,9 +195,12 @@ picom
 # TLP: PCIe/SATA/USB/Wi-Fi/audio power saving, CPU energy hints, power profiles.
 tlp
 tlp-rdw
+thermald
 zram-tools
 earlyoom
 mesa-va-drivers
+i965-va-driver
+intel-media-va-driver
 brightnessctl
 xfce4-weather-plugin
 
@@ -220,6 +223,7 @@ gir1.2-gst-plugins-base-1.0
 python3-mutagen
 wmctrl
 xdotool
+xinput
 # Quick View: PDF pages and video in its window
 gir1.2-poppler-0.18
 gstreamer1.0-gtk3

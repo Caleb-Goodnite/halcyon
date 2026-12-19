@@ -331,6 +331,100 @@ class AppKeys:
             hc.spawn("keyd.rvaiya", "bind", "reset", *(binds or ()))
 
 
+class ExternalDisplays:
+    """Mixed screens, sized like a Mac does: with the 4K laptop panel at 2x, a regular 1080p
+    monitor would get 2x too and everything on it would be huge. Each external display is
+    scaled so things are the same size on every screen (a 1080p one at 2x the session is drawn
+    at its own 1x; a 4K one beside a 1x laptop at 2x). Done when a display is plugged in or the
+    scaling setting changes, never while someone arranges screens by hand."""
+
+    def __init__(self):
+        self.seen = None
+        Gdk.Screen.get_default().connect("monitors-changed", lambda *_: GLib.timeout_add(1200, self.check))
+        self.watch = Gio.File.new_for_path(os.path.join(hc.CONFIG, "display-scale")).monitor_file(
+            Gio.FileMonitorFlags.NONE, None)
+        self.watch.connect("changed", lambda *_: GLib.timeout_add(800, self.check, True))
+        GLib.timeout_add(3000, self.check)
+
+    @staticmethod
+    def outputs():
+        """[(name, built_in, logical width, mode width, preferred mode width, mm wide)]"""
+        found, cur = [], None
+        for line in hc.run("xrandr", "--query").splitlines():
+            if not line.startswith((" ", "\t")):
+                cur = None
+                m = re.match(r"(\S+) connected (?:primary )?(\d+)x\d+\+\d+\+\d+.*?(\d+)mm x", line)
+                if m:
+                    cur = [m.group(1), m.group(1).startswith(TouchScreen.BUILT_IN), int(m.group(2)), 0, 0,
+                           int(m.group(3))]
+                    found.append(cur)
+            elif cur:
+                parts = line.split()
+                w = int(parts[0].split("x")[0]) if "x" in parts[0] and parts[0].split("x")[0].isdigit() else 0
+                if "*" in line and not cur[3]:
+                    cur[3] = w
+                if "+" in line and not cur[4]:
+                    cur[4] = w
+        return [tuple(o) for o in found]
+
+    def check(self, force=False):
+        outs = self.outputs()
+        names = sorted(o[0] for o in outs)
+        if names == self.seen and not force:
+            return False
+        self.seen = names
+        try:
+            session = int(hc.run("xfconf-query", "-c", "xsettings", "-p", "/Gdk/WindowScalingFactor") or 1)
+        except ValueError:
+            session = 1
+        panel = next((o[0] for o in outs if o[1]), None)
+        if panel is None or len(outs) < 2:
+            return False
+        for name, built_in, logical, mode, preferred, mm in outs:
+            if built_in or not mode:
+                continue
+            width = preferred or mode
+            dense = width >= 3000 and (mm == 0 or width / (mm / 25.4) >= 130)
+            want = session / (2 if dense else 1)
+            if abs(logical / mode - want) > 0.01:
+                hc.spawn("xrandr", "--output", name, "--scale", f"{want:g}x{want:g}", "--right-of", panel)
+        return False
+
+
+class TouchScreen:
+    """With a second display plugged in, X stretches a touchscreen across every screen, so a
+    touch lands somewhere else. Keep each touchscreen on the laptop's own panel."""
+    BUILT_IN = ("eDP", "LVDS", "DSI")
+
+    def __init__(self):
+        if not shutil.which("xinput"):
+            raise RuntimeError("xinput isn't installed")
+        screen = Gdk.Screen.get_default()
+        screen.connect("monitors-changed", lambda *_: GLib.timeout_add(1500, self.apply))
+        self.apply()
+
+    def apply(self):
+        panel = next((line.split()[0] for line in hc.run("xrandr", "--query").splitlines()
+                      if " connected" in line and line.startswith(self.BUILT_IN)), None)
+        if panel:
+            for dev in self.touchscreens():
+                hc.spawn("xinput", "map-to-output", dev, panel)
+        return False
+
+    @staticmethod
+    def touchscreens():
+        """Device ids of direct-touch devices (touchscreens and pen tablets on the screen)."""
+        ids, current = [], None
+        for line in hc.run("xinput", "list", "--long").splitlines():
+            m = re.search(r"id=(\d+)\s+\[slave\s+pointer", line)
+            if m:
+                current = m.group(1)
+            elif current and "Touch mode: direct" in line:
+                ids.append(current)
+                current = None
+        return ids
+
+
 class KeepOnScreen:
     """A window taller than the room between the menu bar and the Dock gets pushed up past the
     top of the screen whenever the window manager re-applies the Dock's reserved space (opening
@@ -409,6 +503,14 @@ class Agent:
             self.keep_on_screen = KeepOnScreen()
         except Exception as e:  # noqa: BLE001
             print("halcyon-agent: keep-on-screen unavailable:", e, file=sys.stderr)
+        try:
+            self.touch = TouchScreen()
+        except Exception as e:  # noqa: BLE001
+            print("halcyon-agent: touchscreen mapping unavailable:", e, file=sys.stderr)
+        try:
+            self.external = ExternalDisplays()
+        except Exception as e:  # noqa: BLE001
+            print("halcyon-agent: external display scaling unavailable:", e, file=sys.stderr)
         try:
             self.app_keys = AppKeys()
         except Exception as e:  # noqa: BLE001
@@ -534,16 +636,23 @@ class Agent:
         if not bat:
             return
         auto_marker = os.path.join(hc.CONFIG, "low-power-auto")
+        # Settings > Battery > Low Power Mode: Only on Battery (and Always) follow the adapter.
+        pref = hc.low_power_pref()
+        if bat.power_plugged != getattr(self, "last_plugged", None):
+            self.last_plugged = bat.power_plugged
+            want = pref == "always" or (pref == "battery" and not bat.power_plugged)
+            if pref != "never" and want != hc.low_power_on():
+                hc.set_low_power(want, reason="manual")
         if bat.power_plugged:
             self.warned_low = False
             self.battery_warned.clear()
-            if os.path.exists(auto_marker) and hc.low_power_on():
+            if pref == "never" and os.path.exists(auto_marker) and hc.low_power_on():
                 hc.set_low_power(False)
                 self.notify("Low Power Mode turned off", "Your computer is charging.", "battery-good-charging")
             return
         if bat.percent <= LOW_BATTERY and not self.warned_low:
             self.warned_low = True
-            if not hc.low_power_on():
+            if pref != "always" and not hc.low_power_on():
                 hc.set_low_power(True, reason="auto")
                 self.notify(f"Battery at {round(bat.percent)}%: Low Power Mode is on",
                             "Effects are reduced and the processor slows down to last longer. "

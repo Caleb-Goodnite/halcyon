@@ -17,7 +17,9 @@
     <property name="tile_on_move" type="bool" value="true"/>
     <property name="wrap_windows" type="bool" value="false"/>
     <property name="wrap_workspaces" type="bool" value="false"/>
-    <property name="workspace_count" type="int" value="1"/>
+    <property name="workspace_count" type="int" value="3"/>
+    <property name="activate_action" type="string" value="switch"/>
+    <property name="scroll_workspaces" type="bool" value="false"/>
     <property name="cycle_preview" type="bool" value="true"/>
     <property name="cycle_minimum" type="bool" value="true"/>
     <property name="borderless_maximize" type="bool" value="true"/>

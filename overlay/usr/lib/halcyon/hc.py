@@ -392,6 +392,38 @@ def camera_users(nodes=None):
 LOW_POWER_STATE = "/run/halcyon/power-mode"
 
 
+LOW_POWER_PREF = os.path.join(CONFIG, "low-power-mode")
+
+
+def low_power_pref():
+    """When Low Power Mode is on: "never" (only at 20% battery), "always" or "battery" (whenever
+    running on battery), like the Mac's Battery settings."""
+    p = read(LOW_POWER_PREF)
+    return p if p in ("always", "battery") else "never"
+
+
+def set_low_power_pref(pref):
+    os.makedirs(CONFIG, exist_ok=True)
+    with open(LOW_POWER_PREF, "w") as f:
+        f.write(pref + "\n")
+
+
+def power_draw():
+    """Watts the computer is using from its battery right now, or None (charging, or unknown)."""
+    import glob
+    for bat in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        if read(os.path.join(bat, "status")) != "Discharging":
+            continue
+        try:
+            uw = read(os.path.join(bat, "power_now"))
+            if uw:
+                return int(uw) / 1e6
+            return int(read(os.path.join(bat, "current_now"))) * int(read(os.path.join(bat, "voltage_now"))) / 1e12
+        except ValueError:
+            continue
+    return None
+
+
 def low_power_on():
     return read(LOW_POWER_STATE) == "power-saver"
 

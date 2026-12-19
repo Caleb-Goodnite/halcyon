@@ -3,6 +3,14 @@
 # If Halcyon's greeter fails on its own (a missing library, a bug: exit status 1-127), start
 # slick-greeter instead, so the computer can always be logged in to. When LightDM stops the
 # greeter after a login it uses a signal (status 128+), and nothing else happens.
+# Sharp 2x on dense 4K screens, like the desktop (display-scale's "auto" rule). An admin can
+# pick another size in /etc/halcyon/login-scale (100, 125, 150, 175 or 200).
+pct=$(cat /etc/halcyon/login-scale 2>/dev/null || /usr/lib/halcyon/display-scale --detect 2>/dev/null)
+case "$pct" in
+    175|200) export GDK_SCALE=2 XCURSOR_SIZE=48 ;;
+    125)     export GDK_DPI_SCALE=1.25 XCURSOR_SIZE=32 ;;
+    150)     export GDK_DPI_SCALE=1.5 XCURSOR_SIZE=36 ;;
+esac
 python3 /usr/lib/halcyon/greeter "$@"
 status=$?
 if [ "$status" -ge 1 ] && [ "$status" -lt 128 ]; then

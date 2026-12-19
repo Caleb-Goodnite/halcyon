@@ -359,10 +359,39 @@ def pane_battery(win):
         if health is not None:
             rows.append(("Condition", hc.label(f"{health}% of its original capacity" +
                                                 (f" · {cycles} charge cycles" if cycles and cycles != "0" else ""))))
-    rows.append(("Low Power Mode", switch(hc.low_power_on(), lambda on: hc.set_low_power(on))))
+    if bat is not None and not bat.power_plugged:
+        usage = hc.label("")
+
+        def show_usage():
+            w = hc.power_draw()
+            usage.set_text(f"{w:.1f} W" if w is not None else "—")
+            return usage.get_mapped() or not usage.get_realized()   # stop once the pane is gone
+        show_usage()
+        GLib.timeout_add_seconds(3, show_usage)
+        rows.append(("Using now", usage))
+
+    modes = Gtk.ComboBoxText()
+    for key, text in (("never", "Never"), ("always", "Always"), ("battery", "Only on Battery")):
+        modes.append(key, text)
+    pref = hc.low_power_pref()
+    modes.set_active_id("always" if pref == "never" and hc.low_power_on() and not
+                        os.path.exists(os.path.join(hc.CONFIG, "low-power-auto")) else pref)
+
+    def mode_changed(c):
+        key = c.get_active_id()
+        hc.set_low_power_pref(key)
+        on_battery = bat is not None and not bat.power_plugged
+        want = key == "always" or (key == "battery" and on_battery)
+        if want != hc.low_power_on():
+            threading.Thread(target=hc.set_low_power, args=(want, "battery" if key == "battery" else "manual"),
+                             daemon=True).start()
+    modes.connect("changed", mode_changed)
+    modes.set_halign(Gtk.Align.START)
+    rows.append(("Low Power Mode", modes))
     return page(form(rows),
                 note("Low Power Mode lowers processor speed, turns off animations and blur, and saves power on "
-                     "Wi-Fi, disks and USB. It turns on by itself at 20% and off again when you plug in."),
+                     "Wi-Fi, disks and USB. Even when set to Never, it turns on by itself at 20% battery and off "
+                     "again when you plug in."),
                 more("Sleep and Lid Options…", "xfce4-power-manager-settings"))
 
 

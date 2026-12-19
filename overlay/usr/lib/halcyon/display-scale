@@ -8,7 +8,9 @@
 set -u
 f=${1:-auto}
 outputs=$(xrandr --current | awk '/ connected/{print $1}')
-if [ "$f" = auto ]; then
+# --detect: just print what "auto" would choose (100 or 200), changing nothing. The login
+# screen uses it (greeter-session), since it runs before anyone's settings are known.
+if [ "$f" = auto ] || [ "$f" = --detect ]; then
     # Judge by each screen's native ("+" preferred) mode and physical width, not the mode that
     # happens to be on at login (a virtual machine can briefly report a huge one): 2x only for
     # screens 3000+ pixels wide that are also dense (over 170 pixels per inch), like 4K laptops.
@@ -17,6 +19,10 @@ if [ "$f" = auto ]; then
         want && /\+/ { split($1, r, "x"); w = r[1] + 0; want = 0
                        if (w >= 3000 && (mm == 0 || w / (mm / 25.4) >= 170)) print "yes" }
         /^[^ ]/ { want = 0 }' | head -1)
+    if [ "$f" = --detect ]; then
+        [ "$big" = yes ] && echo 200 || echo 100
+        exit 0
+    fi
     [ "$big" = yes ] || exit 0
     f=200
 fi

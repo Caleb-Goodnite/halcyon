@@ -59,6 +59,13 @@ button.hc-login-user:hover { background-color: rgba(255,255,255,0.12); }
 
 # ---------------------------------------------------------------- pictures
 
+# 2 on dense 4K screens (greeter-session sets GDK_SCALE): pictures are drawn at twice the
+# pixels so they stay sharp.
+try:
+    SCALE = max(1, int(os.environ.get("GDK_SCALE", "1")))
+except ValueError:
+    SCALE = 1
+
 def blurred_wallpaper(width, height):
     """The wallpaper, cropped to fill the screen and softly blurred (several small steps down
     and back up, which is cheap and leaves no blocky artifacts)."""
@@ -85,7 +92,8 @@ def blurred_wallpaper(width, height):
 
 def default_avatar(size):
     """A generic person on a soft gray disc."""
-    s = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+    s = cairo.ImageSurface(cairo.FORMAT_ARGB32, size * SCALE, size * SCALE)
+    s.set_device_scale(SCALE, SCALE)
     cr = cairo.Context(s)
     g = cairo.LinearGradient(0, 0, 0, size)
     g.add_color_stop_rgb(0, 0.80, 0.81, 0.84)
@@ -124,8 +132,8 @@ def user_picture(user, size):
             continue
         side = min(pb.get_width(), pb.get_height())
         pb = pb.new_subpixbuf((pb.get_width() - side) // 2, (pb.get_height() - side) // 2, side, side)
-        pb = pb.scale_simple(size, size, GdkPixbuf.InterpType.HYPER)
-        return Gdk.cairo_surface_create_from_pixbuf(pb, 1, None)
+        pb = pb.scale_simple(size * SCALE, size * SCALE, GdkPixbuf.InterpType.HYPER)
+        return Gdk.cairo_surface_create_from_pixbuf(pb, SCALE, None)
     return default_avatar(size)
 
 

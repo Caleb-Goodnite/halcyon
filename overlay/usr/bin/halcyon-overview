@@ -1,6 +1,8 @@
 #!/usr/bin/python3
-"""Overview: every open window laid out at once. Click one (or use arrows + Return) to go
-to it; Escape or a click on empty space goes back. Run it again to close."""
+"""Overview (Mission Control): the windows on this desktop laid out at once, with the desktops
+(Spaces) along the top. Click a window (or use arrows + Return) to go to it, click a desktop to
+go there, drag a window onto a desktop to move it, + adds a desktop. Escape or a click on empty
+space goes back. Run it again to close."""
 import math
 import sys
 
@@ -10,9 +12,16 @@ import gi  # noqa: E402
 
 gi.require_version("Wnck", "3.0")
 gi.require_version("GdkX11", "3.0")
-from gi.repository import Gdk, GdkPixbuf, GdkX11, Gtk, Wnck  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, GdkX11, GLib, Gtk, Wnck  # noqa: E402
 
 THUMB_W, THUMB_H = 340, 220
+DRAG_TARGET = Gtk.TargetEntry.new("halcyon/window", Gtk.TargetFlags.SAME_APP, 0)
+CSS = b"""
+.hc-space { background: rgba(255,255,255,0.14); color: white; border: none; border-radius: 9px;
+            padding: 5px 16px; box-shadow: none; text-shadow: none; }
+.hc-space:hover { background: rgba(255,255,255,0.24); }
+.hc-space-active { background: rgba(255,255,255,0.38); font-weight: 600; }
+"""
 
 
 def thumbnail(win):
@@ -55,7 +64,10 @@ class Overview(Gtk.ApplicationWindow):
         events = Gtk.EventBox()
         events.set_visible_window(False)
         events.connect("button-press-event", lambda *_: self.close())
-        self.add(events)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.pack_start(self.spaces_bar(), False, False, 0)
+        outer.pack_start(events, True, True, 0)
+        self.add(outer)
 
         if not windows:
             events.add(hc.label("No open windows", xalign=0.5))
@@ -77,7 +89,15 @@ class Overview(Gtk.ApplicationWindow):
                 card.pack_start(img, False, False, 0)
                 card.pack_start(title, False, False, 0)
                 child = Gtk.FlowBoxChild()
-                child.add(card)
+                drag = Gtk.EventBox()
+                drag.add(card)
+                drag.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [DRAG_TARGET], Gdk.DragAction.MOVE)
+                if pixbuf:
+                    drag.drag_source_set_icon_pixbuf(pixbuf.scale_simple(
+                        max(1, pixbuf.get_width() // 2), max(1, pixbuf.get_height() // 2), GdkPixbuf.InterpType.BILINEAR))
+                drag.connect("drag-data-get", lambda _w, _c, data, _i, _t, xid=win.get_xid():
+                             data.set(data.get_target(), 8, str(xid).encode()))
+                child.add(drag)
                 child.win = win
                 flow.add(child)
             flow.connect("child-activated", self.on_pick)
@@ -85,6 +105,56 @@ class Overview(Gtk.ApplicationWindow):
         self.connect("key-press-event", lambda _w, e: e.keyval == Gdk.KEY_Escape and self.close())
         self.show_all()
         self.present()
+
+    def spaces_bar(self):
+        """The desktops along the top: the current one highlighted, + to add one, and a window
+        dropped on a desktop moves there."""
+        screen = Wnck.Screen.get_default()
+        active = screen.get_active_workspace()
+        bar = Gtk.Box(spacing=14, halign=Gtk.Align.CENTER)
+        bar.set_margin_top(22)
+        spaces = screen.get_workspaces()
+        for ws in spaces:
+            btn = Gtk.Button(label=f"Desktop {ws.get_number() + 1}")
+            hc.add_class(btn, "hc-space")
+            if ws == active:
+                hc.add_class(btn, "hc-space-active")
+            btn.connect("clicked", lambda _b, w=ws: self.go_to(w))
+            btn.drag_dest_set(Gtk.DestDefaults.ALL, [DRAG_TARGET], Gdk.DragAction.MOVE)
+            btn.connect("drag-data-received", self.on_drop, ws)
+            bar.pack_start(btn, False, False, 0)
+        if len(spaces) > 1:
+            minus = Gtk.Button(label="−", tooltip_text="Remove the last desktop (its windows move over)")
+            hc.add_class(minus, "hc-space")
+            minus.connect("clicked", lambda *_: self.resize_spaces(-1))
+            bar.pack_start(minus, False, False, 0)
+        if len(spaces) < 16:
+            plus = Gtk.Button(label="+", tooltip_text="Add a desktop")
+            hc.add_class(plus, "hc-space")
+            plus.connect("clicked", lambda *_: self.resize_spaces(1))
+            bar.pack_start(plus, False, False, 0)
+        return bar
+
+    def go_to(self, ws):
+        ws.activate(Gtk.get_current_event_time())
+        self.close()
+
+    def resize_spaces(self, delta):
+        screen = Wnck.Screen.get_default()
+        screen.change_workspace_count(max(1, screen.get_workspace_count() + delta))
+        self.get_application().reopen = True
+        self.close()
+
+    def on_drop(self, _btn, _ctx, _x, _y, data, _info, _time, ws):
+        try:
+            xid = int(data.get_data().decode())
+        except ValueError:
+            return
+        for win in Wnck.Screen.get_default().get_windows():
+            if win.get_xid() == xid:
+                win.move_to_workspace(ws)
+        self.get_application().reopen = True
+        self.close()
 
     def on_draw(self, _widget, cr):
         if self.backdrop is not None:
@@ -103,18 +173,42 @@ class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="org.halcyon.Overview")
         self.window = None
+        self.reopen = False
 
     def do_activate(self):
         if self.window is not None:
             self.window.close()
             return
+        self.open()
+
+    def open(self):
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         screen = Wnck.Screen.get_default()
         screen.force_update()
+        here = screen.get_active_workspace()
         wins = [w for w in screen.get_windows_stacked()
-                if w.get_window_type() in (Wnck.WindowType.NORMAL, Wnck.WindowType.DIALOG) and not w.is_skip_tasklist()]
+                if w.get_window_type() in (Wnck.WindowType.NORMAL, Wnck.WindowType.DIALOG) and not w.is_skip_tasklist()
+                and (here is None or w.is_pinned() or w.is_on_workspace(here))]
         wins.reverse()  # most recently used first
         self.window = Overview(self, [(w, thumbnail(w)) for w in wins])
-        self.window.connect("destroy", lambda *_: self.quit())
+        self.window.connect("destroy", self.closed)
+
+    def closed(self, *_):
+        self.window = None
+        if self.reopen:     # a desktop was added, removed or got a window: show it again, updated
+            self.reopen = False
+            self.hold()     # keep running with no window for the moment in between
+
+            def again():
+                self.open()
+                self.release()
+                return False
+            GLib.timeout_add(150, again)
+        else:
+            self.quit()
 
 
 if __name__ == "__main__":

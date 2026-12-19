@@ -1,0 +1,187 @@
+#!/usr/bin/python3
+"""Trackpad gestures, like a Mac's.
+
+  3 fingers up ............ Mission Control (Overview)
+  3 fingers down .......... close Mission Control
+  3 or 4 fingers left / right .. the next or previous desktop (Space)
+  4 fingers pinch in ...... Launchpad
+  4 fingers spread out .... show the desktop
+  4 fingers up ............ Mission Control
+
+Two-finger scrolling and pinch-to-zoom stay with the apps. The X server reports touchpad
+gestures itself (XInput 2.4, from libinput), so this needs no root access and no polling: it
+sleeps until a gesture happens. Turn it off with "enabled": false in ~/.config/halcyon/gestures.json.
+"""
+import ctypes
+import ctypes.util
+import json
+import os
+import subprocess
+import sys
+
+CONFIG = os.path.expanduser("~/.config/halcyon/gestures.json")
+
+XI_GesturePinchBegin, XI_GesturePinchUpdate, XI_GesturePinchEnd = 27, 28, 29
+XI_GestureSwipeBegin, XI_GestureSwipeUpdate, XI_GestureSwipeEnd = 30, 31, 32
+CANCELLED = 1
+XIAllMasterDevices = 1
+GenericEvent = 35
+
+SWIPE_DISTANCE = 90.0      # unaccelerated touchpad units (about a third of a trackpad's width)
+PINCH_IN, PINCH_OUT = 0.72, 1.40
+
+
+class XIModifierState(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_int), ("latched", ctypes.c_int), ("locked", ctypes.c_int),
+                ("effective", ctypes.c_int)]
+
+
+_HEAD = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+         ("display", ctypes.c_void_p), ("extension", ctypes.c_int), ("evtype", ctypes.c_int),
+         ("time", ctypes.c_ulong), ("deviceid", ctypes.c_int), ("sourceid", ctypes.c_int),
+         ("detail", ctypes.c_int), ("root", ctypes.c_ulong), ("event", ctypes.c_ulong),
+         ("child", ctypes.c_ulong), ("root_x", ctypes.c_double), ("root_y", ctypes.c_double),
+         ("event_x", ctypes.c_double), ("event_y", ctypes.c_double),
+         ("delta_x", ctypes.c_double), ("delta_y", ctypes.c_double),
+         ("delta_unaccel_x", ctypes.c_double), ("delta_unaccel_y", ctypes.c_double)]
+_TAIL = [("flags", ctypes.c_int), ("mods", XIModifierState), ("group", XIModifierState)]
+
+
+class XIGestureSwipeEvent(ctypes.Structure):
+    _fields_ = _HEAD + _TAIL
+
+
+class XIGesturePinchEvent(ctypes.Structure):
+    _fields_ = _HEAD + [("scale", ctypes.c_double), ("delta_angle", ctypes.c_double)] + _TAIL
+
+
+class XGenericEventCookie(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("extension", ctypes.c_int), ("evtype", ctypes.c_int),
+                ("cookie", ctypes.c_uint), ("data", ctypes.c_void_p)]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [("type", ctypes.c_int), ("xcookie", XGenericEventCookie), ("pad", ctypes.c_long * 24)]
+
+
+class XIEventMask(ctypes.Structure):
+    _fields_ = [("deviceid", ctypes.c_int), ("mask_len", ctypes.c_int), ("mask", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def run(*cmd):
+    try:
+        subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def running(name):
+    return subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", name],
+                          stdout=subprocess.DEVNULL).returncode == 0
+
+
+def show_desktop():
+    out = subprocess.run(["wmctrl", "-m"], capture_output=True, text=True).stdout
+    run("wmctrl", "-k", "off" if "showing the desktop: ON" in out else "on")
+
+
+def swipe(fingers, dx, dy):
+    if max(abs(dx), abs(dy)) < SWIPE_DISTANCE:
+        return
+    vertical = abs(dy) > abs(dx)
+    if vertical and dy < 0 and fingers in (3, 4):
+        if not running("halcyon-overview"):
+            run("halcyon-overview")
+    elif vertical and dy > 0 and fingers in (3, 4):
+        if running("halcyon-overview"):
+            run("xdotool", "key", "Escape")
+    elif not vertical and fingers in (3, 4):
+        # Fingers moving left bring in the desktop on the right, as on a Mac. No wrapping.
+        try:
+            cur = int(subprocess.run(["xdotool", "get_desktop"], capture_output=True, text=True).stdout)
+            count = int(subprocess.run(["xdotool", "get_num_desktops"], capture_output=True, text=True).stdout)
+        except ValueError:
+            return
+        target = cur + (1 if dx < 0 else -1)
+        if 0 <= target < count:
+            run("xdotool", "set_desktop", str(target))
+
+
+def pinch(fingers, scale):
+    if fingers < 4:
+        return
+    if scale < PINCH_IN:
+        if not running("halcyon-apps"):
+            run("halcyon-apps")
+    elif scale > PINCH_OUT:
+        show_desktop()
+
+
+def main():
+    try:
+        with open(CONFIG) as f:
+            if json.load(f).get("enabled") is False:
+                return 0
+    except (OSError, ValueError, AttributeError):
+        pass
+    xlib = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+    xi = ctypes.CDLL(ctypes.util.find_library("Xi") or "libXi.so.6")
+    xlib.XOpenDisplay.restype = ctypes.c_void_p
+    xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    xlib.XDefaultRootWindow.restype = ctypes.c_ulong
+    xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    xlib.XQueryExtension.argtypes = [ctypes.c_void_p, ctypes.c_char_p] + [ctypes.POINTER(ctypes.c_int)] * 3
+    xlib.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(XEvent)]
+    xlib.XGetEventData.argtypes = [ctypes.c_void_p, ctypes.POINTER(XGenericEventCookie)]
+    xlib.XFreeEventData.argtypes = [ctypes.c_void_p, ctypes.POINTER(XGenericEventCookie)]
+    xlib.XFlush.argtypes = [ctypes.c_void_p]
+    xi.XIQueryVersion.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    xi.XISelectEvents.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XIEventMask), ctypes.c_int]
+
+    dpy = xlib.XOpenDisplay(None)
+    if not dpy:
+        return 1
+    opcode, ev, err = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+    if not xlib.XQueryExtension(dpy, b"XInputExtension", ctypes.byref(opcode), ctypes.byref(ev), ctypes.byref(err)):
+        return 0
+    major, minor = ctypes.c_int(2), ctypes.c_int(4)
+    if xi.XIQueryVersion(dpy, ctypes.byref(major), ctypes.byref(minor)) != 0 or (major.value, minor.value) < (2, 4):
+        return 0    # an X server without gesture events: nothing to do (exit 0 so it isn't restarted)
+
+    bits = (ctypes.c_ubyte * 5)()
+    for e in range(XI_GesturePinchBegin, XI_GestureSwipeEnd + 1):
+        bits[e >> 3] |= 1 << (e & 7)
+    mask = XIEventMask(XIAllMasterDevices, len(bits), ctypes.cast(bits, ctypes.POINTER(ctypes.c_ubyte)))
+    xi.XISelectEvents(dpy, xlib.XDefaultRootWindow(dpy), ctypes.byref(mask), 1)
+    xlib.XFlush(dpy)
+
+    event = XEvent()
+    swipe_sum = [0.0, 0.0]
+    while True:
+        xlib.XNextEvent(dpy, ctypes.byref(event))
+        cookie = event.xcookie
+        if cookie.type != GenericEvent or cookie.extension != opcode.value:
+            continue
+        if not xlib.XGetEventData(dpy, ctypes.byref(cookie)):
+            continue
+        try:
+            t = cookie.evtype
+            if t in (XI_GestureSwipeBegin, XI_GestureSwipeUpdate, XI_GestureSwipeEnd):
+                g = ctypes.cast(cookie.data, ctypes.POINTER(XIGestureSwipeEvent)).contents
+                if t == XI_GestureSwipeBegin:
+                    swipe_sum = [0.0, 0.0]
+                swipe_sum[0] += g.delta_unaccel_x
+                swipe_sum[1] += g.delta_unaccel_y
+                if t == XI_GestureSwipeEnd and not g.flags & CANCELLED:
+                    swipe(g.detail, *swipe_sum)
+            elif t == XI_GesturePinchEnd:
+                g = ctypes.cast(cookie.data, ctypes.POINTER(XIGesturePinchEvent)).contents
+                if not g.flags & CANCELLED:
+                    pinch(g.detail, g.scale)
+        finally:
+            xlib.XFreeEventData(dpy, ctypes.byref(cookie))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
