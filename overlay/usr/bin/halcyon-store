@@ -44,8 +44,12 @@ UPDATES_CHECK = "/usr/lib/halcyon/updates-check"
 UPDATES_READY = "/var/lib/halcyon/updates-ready"
 FEATURED = "/usr/share/halcyon/store-featured.json"
 FLATHUB_DIR = "/var/lib/flatpak/appstream/flathub/x86_64/active"
-ICON_ROOTS = ("/var/cache/swcatalog/icons", "/usr/share/swcatalog/icons",
-              "/var/cache/app-info/icons", "/usr/share/app-info/icons")
+FLATHUB_OFF = "/var/lib/halcyon/flathub-off"    # Flathub turned off on purpose (store-helper)
+FLATHUB_MAX_AGE = 3 * 86400                      # refresh Flathub's catalog when older than this
+# Where Debian's app icons are unpacked: AppStream 1.0 (Debian 13) puts them in
+# /var/lib/swcatalog/icons/<origin>/<size>/ when apt updates; the others are older or other layouts.
+ICON_ROOTS = ("/var/lib/swcatalog/icons", "/var/cache/swcatalog/icons", "/usr/share/swcatalog/icons",
+              "/var/lib/app-info/icons", "/var/cache/app-info/icons", "/usr/share/app-info/icons")
 CACHE = os.path.join(GLib.get_user_cache_dir(), "halcyon-store")
 SHOTS = os.path.join(CACHE, "screenshots")
 SHOT_HEIGHT = 280
@@ -428,7 +432,7 @@ def icon_info(AS, comp, source, origin):
             else:
                 if origin:
                     paths += [os.path.join(root, origin, sub, name) for root in ICON_ROOTS]
-                paths += ["glob:" + os.path.join(root, "*", sub, name) for root in ICON_ROOTS[:2]]
+                paths += ["glob:" + os.path.join(root, "*", sub, name) for root in ICON_ROOTS]
         if paths:
             files.append(((w or 64) * s, paths))
     return files, stock
@@ -2067,6 +2071,13 @@ class StoreWindow(Gtk.ApplicationWindow):
             GLib.idle_add(self.catalog_loaded, result)
         threading.Thread(target=work, daemon=True).start()
 
+    @staticmethod
+    def flathub_catalog_age():
+        try:
+            return time.time() - os.path.getmtime(FLATHUB_DIR)
+        except OSError:
+            return float("inf")
+
     def catalog_loaded(self, result):
         self.catalog.apply(result)
         if self.catalog.error:
@@ -2077,6 +2088,12 @@ class StoreWindow(Gtk.ApplicationWindow):
             # password (/etc/polkit-1/rules.d/50-halcyon-store.rules).
             self.auto_refreshed = True
             self.refresh_catalog()   # starts the job now, so show_root below shows "Loading apps…"
+        elif self.catalog.flatpak and not self.auto_refreshed and not os.path.exists(FLATHUB_OFF) and (
+                not self.catalog.flathub or self.flathub_catalog_age() > FLATHUB_MAX_AGE):
+            # Flathub is on by default (unless someone turned it off) and its catalog is kept
+            # fresh: that's where Discord, Spotify, Zoom and most everyday apps are. No password.
+            self.auto_refreshed = True
+            self.refresh_catalog()
         old, self.roots = list(self.roots.values()), {}
         self.updates_page = None
         for w in old:

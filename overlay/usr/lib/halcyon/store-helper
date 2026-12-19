@@ -10,8 +10,9 @@
   store-helper remove-flatpak APPID   remove a Flathub app (and runtimes nothing needs any more)
   store-helper update-flatpak         update every Flathub app
   store-helper refresh                apt-get update, which also fetches Debian's app catalog
-                                      (AppStream's apt hook); for a live USB or a fresh install,
-                                      whose catalog is empty until the first update
+                                      (AppStream's apt hook), and Flathub's catalog. Flathub is
+                                      on unless someone turned it off (flathub-disable), so
+                                      everyday apps (Discord, Spotify, Zoom...) are in the Store
 
 Stdout, one line each, read by Store:  progress:<0-100 or -1>:<text>  error:<text>  done
 Exit 0 success, 1 failed, 2 bad arguments, 3 refused. Everything else goes to
@@ -31,6 +32,7 @@ LOCK = "/run/halcyon-store.lock"
 DEB_RE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,99}")             # used with fullmatch
 APPID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+){2,}")
 FLATHUB_URL = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+FLATHUB_OFF = "/var/lib/halcyon/flathub-off"    # someone turned Flathub off: refresh leaves it off
 PROTECTED = {"halcyon-desktop"}
 # apt and dpkg locks (fcntl record locks): Software Update may be downloading in the background.
 APT_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock",
@@ -305,6 +307,8 @@ def has_flathub():
 
 def flathub_enable():
     need_flatpak()
+    if os.path.exists(FLATHUB_OFF):
+        os.remove(FLATHUB_OFF)
     progress(-1, "Adding Flathub…")
     rc, out = run_quiet("flatpak", "remote-add", "--system", "--if-not-exists", "flathub", FLATHUB_URL)
     if rc != 0:
@@ -330,6 +334,8 @@ def flathub_disable():
     rc, out = run_quiet("flatpak", "remote-delete", "--system", "flathub")
     if rc != 0:
         fail(last_error(out.splitlines(), "Couldn't remove Flathub."))
+    os.makedirs(os.path.dirname(FLATHUB_OFF), exist_ok=True)
+    open(FLATHUB_OFF, "w").close()
 
 
 def install_flatpak(appid):
@@ -358,11 +364,20 @@ def refresh():
     wait_for_apt()
     progress(-1, "Downloading the app catalog…")
     rc, out = run_quiet("apt-get", "update", *APT_OPTS)
-    if rc != 0:
-        fail(last_error(out.splitlines(), "Couldn't download the app catalog. "
-                                          "Check your internet connection."))
+    apt_error = None if rc == 0 else last_error(out.splitlines(), "Couldn't download the app catalog. "
+                                                                  "Check your internet connection.")
+    # Flathub, where most everyday apps are (Discord, Spotify, Zoom, Steam...): on by default,
+    # like a Mac's store has them, unless it was turned off. A problem here doesn't stop the
+    # Debian catalog from loading.
+    if os.path.exists("/usr/bin/flatpak") and not os.path.exists(FLATHUB_OFF):
+        progress(-1, "Downloading the Flathub catalog…")
+        if has_flathub() or run_quiet("flatpak", "remote-add", "--system", "--if-not-exists",
+                                      "flathub", FLATHUB_URL)[0] == 0:
+            run_quiet("flatpak", "update", "--appstream", "--system", "flathub")
     if os.path.exists("/usr/bin/appstreamcli"):
         run_quiet("appstreamcli", "refresh", "--force")
+    if apt_error:
+        fail(apt_error)
 
 
 COMMANDS = {
