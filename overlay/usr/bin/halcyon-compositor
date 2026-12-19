@@ -98,7 +98,10 @@ for b in $backends; do
         xfwm false
         sleep 0.3
         start=$(date +%s)
-        picom --config "$c" --backend "$b" >"$log" 2>&1 9>&- &
+        # Always on the built-in graphics, even when apps run on the NVIDIA card (Automatic
+        # graphics switching off): that's the chip wired to the screen.
+        env -u __NV_PRIME_RENDER_OFFLOAD -u __GLX_VENDOR_LIBRARY_NAME -u __VK_LAYER_NV_optimus \
+            picom --config "$c" --backend "$b" >"$log" 2>&1 9>&- &
         pid=$!
         sleep 3
         if [ "$judge" = 1 ] && kill -0 "$pid" 2>/dev/null && screen_is_black; then

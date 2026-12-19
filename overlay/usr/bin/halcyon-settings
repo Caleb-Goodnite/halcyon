@@ -324,7 +324,133 @@ def pane_displays(win):
     appearance.set_halign(Gtk.Align.START)
     appearance.connect("changed", lambda c: hc.spawn("halcyon-appearance", c.get_active_id()))
     rows.append(("Appearance", appearance))
+    rows += graphics_rows(win)
     return page(form(rows), more("Resolution and Arrangement…", "xfce4-display-settings"))
+
+
+DEDICATED_FILE = os.path.join(hc.CONFIG, "dedicated-graphics")
+
+
+def graphics_rows(win):
+    """NVIDIA laptops: install NVIDIA's own driver with one button, and the Mac's "Automatic
+    graphics switching" (on: apps use the built-in graphics and the NVIDIA card sleeps; off:
+    apps run on the NVIDIA card). Nothing shows on computers without an NVIDIA card."""
+    cards = [line.split(": ", 1)[-1] for line in hc.run("lspci", "-d", "10de:").splitlines()
+             if " VGA " in line or "3D controller" in line or "Display controller" in line]
+    if not cards:
+        return []
+    status = hc.label("", wrap=True)
+    status.set_max_width_chars(44)
+    bar = Gtk.ProgressBar(show_text=False)
+    bar.set_size_request(200, -1)
+    bar.set_no_show_all(True)
+    action = Gtk.Button()
+    action.set_halign(Gtk.Align.START)
+    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    col.pack_start(status, False, False, 0)
+    col.pack_start(bar, False, False, 0)
+    col.pack_start(action, False, False, 0)
+    state = {"now": None, "handler": None}
+
+    switch = Gtk.Switch(active=not os.path.exists(DEDICATED_FILE))
+    switch.set_halign(Gtk.Align.START)
+
+    def auto_switching(_sw, _p):
+        if switch.get_active():
+            if os.path.exists(DEDICATED_FILE):
+                os.remove(DEDICATED_FILE)
+        else:
+            os.makedirs(hc.CONFIG, exist_ok=True)
+            open(DEDICATED_FILE, "w").close()
+    switch.connect("notify::active", auto_switching)
+
+    def current():
+        if os.path.exists("/proc/driver/nvidia/version"):
+            return "running"
+        if hc.run("dpkg-query", "-W", "-f=${db:Status-Abbrev}", "nvidia-driver").startswith("ii"):
+            return "restart"
+        return "none"
+
+    def show(now):
+        state["now"] = now
+        text, label, act = {
+            "running": (f"NVIDIA's driver is running for the {cards[0]}.", "Remove…", remove),
+            "restart": ("NVIDIA's driver is installed. Restart to start using it.", "Restart",
+                        lambda: hc.spawn("halcyon-power", "restart")),
+            "none": (f"The {cards[0]} is barely used with the built-in open driver. NVIDIA's own driver "
+                     "makes it fast for games and creative apps; it sleeps when not needed.", "Install", install),
+        }[now]
+        status.set_text(text)
+        action.set_label(label)
+        if state["handler"]:
+            action.disconnect(state["handler"])
+        state["handler"] = action.connect("clicked", lambda *_: act())
+        switch.set_sensitive(now == "running")
+
+    def run(cmd, busy, failed_title):
+        action.set_sensitive(False)
+        status.set_text(busy)
+        bar.set_fraction(0)
+        bar.show()
+        pulse = [GLib.timeout_add(150, lambda: bar.pulse() or True)]
+
+        def update(pct, text):
+            if pct >= 0:
+                if pulse[0]:
+                    GLib.source_remove(pulse[0])
+                    pulse[0] = 0
+                bar.set_fraction(pct / 100)
+            if text:
+                status.set_text(text)
+            return False
+
+        def finished(rc, err):
+            if pulse[0]:
+                GLib.source_remove(pulse[0])
+            bar.hide()
+            action.set_sensitive(True)
+            show(current())
+            if rc not in (0, 126, 127):     # 126/127: the password prompt was cancelled
+                hc.alert(failed_title, err or "Details are in /var/log/halcyon-store.log.",
+                         icon="dialog-warning", parent=win)
+            return False
+
+        def work():
+            err = ""
+            try:
+                p = subprocess.Popen(["pkexec", "/usr/lib/halcyon/store-helper", cmd], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, errors="replace")
+            except OSError as e:
+                GLib.idle_add(finished, 1, str(e))
+                return
+            for line in p.stdout:
+                line = line.rstrip("\n")
+                if line.startswith("progress:"):
+                    _k, pct, text = (line.split(":", 2) + ["", ""])[:3]
+                    try:
+                        GLib.idle_add(update, float(pct), text)
+                    except ValueError:
+                        pass
+                elif line.startswith("error:"):
+                    err = line[6:]
+            GLib.idle_add(finished, p.wait(), err)
+        threading.Thread(target=work, daemon=True).start()
+
+    def install():
+        run("nvidia-install", "Installing NVIDIA's driver… (a few minutes)", "NVIDIA's driver couldn't be installed.")
+
+    def remove():
+        if hc.alert("Remove NVIDIA's driver?", "The computer goes back to the built-in open driver after a "
+                    "restart. Apps will use the built-in graphics.", buttons=("Cancel", "Remove"),
+                    default="Remove", parent=win) == "Remove":
+            run("nvidia-remove", "Removing NVIDIA's driver…", "NVIDIA's driver couldn't be removed.")
+
+    show(current())
+    return [("NVIDIA graphics", col),
+            ("Automatic graphics switching", switch),
+            ("", note("On: apps use the built-in graphics and the NVIDIA card sleeps, for the longest "
+                      "battery life. Off: apps run on the NVIDIA card. Applies to apps opened after you "
+                      "log out and back in."))]
 
 
 def battery_health():
@@ -1224,7 +1350,7 @@ PANES = [
     ("personal", "dock", "Dock", ["preferences-desktop-theme", "preferences-desktop"], "dock size magnification hide", pane_dock),
     ("personal", "notifications", "Notifications", ["preferences-system-notifications"], "do not disturb alerts", pane_notifications),
     ("personal", "privacy", "Privacy & Security", ["security-high"], "firewall camera microphone permissions certificates certificate ssl", ("halcyon-privacy",)),
-    ("hardware", "displays", "Displays", ["preferences-desktop-display"], "brightness resolution monitor screen scaling scale size text larger hidpi 4k dark mode night", pane_displays),
+    ("hardware", "displays", "Displays", ["preferences-desktop-display"], "brightness resolution monitor screen scaling scale size text larger hidpi 4k dark mode night nvidia gpu graphics card dedicated discrete driver switching", pane_displays),
     ("hardware", "battery", "Battery", ["battery", "preferences-system-power"], "energy low power mode saver sleep lid battery health", pane_battery),
     ("hardware", "keyboard", "Keyboard", ["preferences-desktop-keyboard"], "shortcuts layout typing command option mac", pane_keyboard),
     ("hardware", "mouse", "Mouse", ["input-mouse"], "pointer cursor speed", ("xfce4-mouse-settings",)),

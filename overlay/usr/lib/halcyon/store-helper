@@ -9,6 +9,9 @@
   store-helper install-flatpak APPID  install an app from Flathub
   store-helper remove-flatpak APPID   remove a Flathub app (and runtimes nothing needs any more)
   store-helper update-flatpak         update every Flathub app
+  store-helper nvidia-install         NVIDIA's own graphics driver (Debian's non-free section),
+                                      for computers with an NVIDIA card; takes effect on restart
+  store-helper nvidia-remove          back to the built-in open driver (nouveau)
   store-helper refresh                apt-get update, which also fetches Debian's app catalog
                                       (AppStream's apt hook), and Flathub's catalog. Flathub is
                                       on unless someone turned it off (flathub-disable), so
@@ -360,6 +363,128 @@ def update_flatpak():
             "The apps couldn't be updated.")
 
 
+NVIDIA_SOURCES = "/etc/apt/sources.list.d/halcyon-nvidia.sources"
+NVIDIA_PKGS_RE = re.compile(r"(nvidia-.*|libnvidia-.*|lib[a-z0-9-]*-nvidia.*|xserver-xorg-video-nvidia.*|"
+                            r"firmware-nvidia-gsp|glx-alternative-nvidia|libcuda1|libnvcuvid1|libnvoptix1)")
+
+
+def nvidia_card():
+    """An NVIDIA graphics chip (PCI vendor 0x10de, display class 0x03....)."""
+    root = "/sys/bus/pci/devices"
+    for dev in os.listdir(root) if os.path.isdir(root) else []:
+        try:
+            with open(f"{root}/{dev}/vendor") as v, open(f"{root}/{dev}/class") as c:
+                if v.read().strip() == "0x10de" and c.read().strip().startswith("0x03"):
+                    return dev
+        except OSError:
+            continue
+    return None
+
+
+def secure_boot_on():
+    path = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    try:
+        with open(path, "rb") as f:
+            return f.read()[-1:] == b"\x01"
+    except OSError:
+        return False
+
+
+def os_codename():
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("VERSION_CODENAME="):
+                    return line.split("=", 1)[1].strip().strip('"') or "trixie"
+    except OSError:
+        pass
+    return "trixie"
+
+
+def signed_by(host):
+    """The Signed-By the system's own source list uses for a Debian server (apt refuses two
+    entries for one server with different keys), or None."""
+    import glob
+    for path in sorted(glob.glob("/etc/apt/sources.list.d/*.sources")):
+        if path == NVIDIA_SOURCES:
+            continue
+        try:
+            with open(path) as f:
+                stanzas = f.read().split("\n\n")
+        except OSError:
+            continue
+        for st in stanzas:
+            fields = dict((k.strip().lower(), v.strip()) for k, _, v in
+                          (line.partition(":") for line in st.splitlines() if ":" in line and not line.startswith("#")))
+            if host in fields.get("uris", "") and fields.get("signed-by", "").startswith("/"):
+                return fields["signed-by"]
+    # One-line lists: deb [signed-by=/path ...] http://deb.debian.org/debian trixie main
+    for path in ["/etc/apt/sources.list"] + sorted(glob.glob("/etc/apt/sources.list.d/*.list")):
+        try:
+            with open(path) as f:
+                for line in f:
+                    m = re.match(r"\s*deb\s+\[([^\]]*)\]\s+(\S+)", line)
+                    if m and host in m.group(2):
+                        key = re.search(r"signed-by=(/\S+)", m.group(1))
+                        if key:
+                            return key.group(1)
+        except OSError:
+            continue
+    return None
+
+
+def nvidia_install():
+    if not nvidia_card():
+        fail("This computer has no NVIDIA graphics card.", 3)
+    if secure_boot_on():
+        fail("Secure Boot is on, and it blocks NVIDIA's driver. Turn Secure Boot off in the "
+             "computer's startup settings (F2 at the logo on Dell), then try again.", 3)
+    wait_for_apt()
+    progress(0, "Preparing…")
+    # NVIDIA's driver is in Debian's contrib, non-free and non-free-firmware sections. Add the
+    # ones not set up yet, in a file of Halcyon's own (never edit the system's source lists).
+    rc, out = run_quiet("apt-get", "indextargets", "--format", "$(COMPONENT)", "Identifier: Packages")
+    have = set(out.split()) if rc == 0 else set()
+    need = [c for c in ("contrib", "non-free", "non-free-firmware") if c not in have]
+    if need:
+        code = os_codename()
+
+        def stanza(uri, suites, host):
+            key = signed_by(host)
+            return (f"Types: deb\nURIs: {uri}\nSuites: {suites}\nComponents: {' '.join(need)}\n"
+                    + (f"Signed-By: {key}\n" if key else ""))
+        with open(NVIDIA_SOURCES, "w") as f:
+            f.write("# Added by Halcyon (Settings > Displays > NVIDIA graphics driver).\n"
+                    + stanza("http://deb.debian.org/debian", f"{code} {code}-updates", "deb.debian.org") + "\n"
+                    + stanza("http://security.debian.org/debian-security", f"{code}-security", "security.debian.org"))
+    progress(-1, "Downloading the package lists…")
+    rc, out = run_quiet("apt-get", "update", *APT_OPTS)
+    if rc != 0:
+        fail(last_error(out.splitlines(), "Couldn't download the package lists. Check your internet connection."))
+    # The driver is built for the running kernel (DKMS), so its headers come too. --no-remove:
+    # never take anything else away.
+    pkgs = ["linux-headers-amd64", "linux-headers-" + os.uname().release, "nvidia-driver",
+            "nvidia-kernel-dkms", "firmware-nvidia-gsp", "nvidia-suspend-common"]
+    apt(["install", "--no-remove", *pkgs], 5, 100,
+        "NVIDIA's driver couldn't be installed. Details are in /var/log/halcyon-store.log.")
+
+
+def nvidia_remove():
+    wait_for_apt()
+    progress(0, "Checking…")
+    rc, out = run_quiet("dpkg-query", "-W", "-f=${Package}\t${db:Status-Abbrev}\n")
+    pkgs = sorted({line.split("\t")[0].split(":")[0] for line in out.splitlines()
+                   if "\t" in line and line.split("\t")[1].startswith("i")
+                   and NVIDIA_PKGS_RE.fullmatch(line.split("\t")[0].split(":")[0])})
+    if pkgs:
+        removed, blockers = removal_blockers(pkgs)
+        if blockers:
+            fail("Removing NVIDIA's driver would also remove " + ", ".join(blockers[:3]) + ".", 3)
+        apt(["purge", *pkgs], 0, 100, "NVIDIA's driver couldn't be removed.")
+    if os.path.exists(NVIDIA_SOURCES):
+        os.remove(NVIDIA_SOURCES)
+
+
 def refresh():
     wait_for_apt()
     progress(-1, "Downloading the app catalog…")
@@ -385,6 +510,7 @@ COMMANDS = {
     "flathub-enable": ("none", flathub_enable), "flathub-disable": ("none", flathub_disable),
     "install-flatpak": ("appid", install_flatpak), "remove-flatpak": ("appid", remove_flatpak),
     "update-flatpak": ("none", update_flatpak), "refresh": ("none", refresh),
+    "nvidia-install": ("none", nvidia_install), "nvidia-remove": ("none", nvidia_remove),
 }
 
 

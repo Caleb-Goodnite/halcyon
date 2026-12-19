@@ -1,0 +1,10 @@
+# Settings > Displays > Automatic graphics switching, turned off: apps start on the NVIDIA card
+# (PRIME render offload) instead of the built-in graphics. Only with NVIDIA's driver running.
+# The compositor is started without these (halcyon-compositor), so the screen itself is still
+# drawn by the built-in graphics.
+if [ -e "$HOME/.config/halcyon/dedicated-graphics" ] && [ -e /proc/driver/nvidia/version ]; then
+    __NV_PRIME_RENDER_OFFLOAD=1
+    __GLX_VENDOR_LIBRARY_NAME=nvidia
+    __VK_LAYER_NV_optimus=NVIDIA_only
+    export __NV_PRIME_RENDER_OFFLOAD __GLX_VENDOR_LIBRARY_NAME __VK_LAYER_NV_optimus
+fi
