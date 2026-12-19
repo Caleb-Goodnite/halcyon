@@ -1,0 +1,425 @@
+#!/usr/bin/python3 -I
+"""Root helper for Store, run through pkexec (org.halcyon.store.policy). One change per call:
+
+  store-helper install-deb PKG...     install Debian packages (downloads as needed)
+  store-helper remove-deb PKG...      remove them; refused if that would take Halcyon itself
+                                      or a package the system can't run without with it
+  store-helper flathub-enable         add the Flathub source system-wide and fetch its catalog
+  store-helper flathub-disable        remove it again, unless an installed app still uses it
+  store-helper install-flatpak APPID  install an app from Flathub
+  store-helper remove-flatpak APPID   remove a Flathub app (and runtimes nothing needs any more)
+  store-helper update-flatpak         update every Flathub app
+  store-helper refresh                apt-get update, which also fetches Debian's app catalog
+                                      (AppStream's apt hook); for a live USB or a fresh install,
+                                      whose catalog is empty until the first update
+
+Stdout, one line each, read by Store:  progress:<0-100 or -1>:<text>  error:<text>  done
+Exit 0 success, 1 failed, 2 bad arguments, 3 refused. Everything else goes to
+/var/log/halcyon-store.log. Names are checked and passed to apt and flatpak as arguments,
+never through a shell.
+"""
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+LOG = "/var/log/halcyon-store.log"
+LOCK = "/run/halcyon-store.lock"
+DEB_RE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,99}")             # used with fullmatch
+APPID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+){2,}")
+FLATHUB_URL = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+PROTECTED = {"halcyon-desktop"}
+# apt and dpkg locks (fcntl record locks): Software Update may be downloading in the background.
+APT_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock",
+             "/var/cache/apt/archives/lock", "/var/lib/apt/lists/lock")
+LOCK_WAIT = 300
+APT_OPTS = ["-q", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold",
+            "-o", "Dpkg::Use-Pty=0", "-o", f"DPkg::Lock::Timeout={LOCK_WAIT}",
+            "-o", "Acquire::Retries=2"]
+
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+       "HOME": "/root", "DEBIAN_FRONTEND": "noninteractive", "APT_LISTCHANGES_FRONTEND": "none"}
+
+log_file = None
+last_pct = -1
+stdout_gone = False   # Store went away: keep working, log only
+
+
+def log(text):
+    if log_file:
+        log_file.write(text if text.endswith("\n") else text + "\n")
+        log_file.flush()
+
+
+def emit(line):
+    """Never raises: if Store quit mid-job, apt and dpkg must still run to the end."""
+    global stdout_gone
+    if not stdout_gone:
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError):
+            stdout_gone = True
+            try:   # later writes and the flush at exit go nowhere instead of raising
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(devnull, sys.stdout.fileno())
+                os.close(devnull)
+            except OSError:
+                pass
+    log("> " + line)
+
+
+def clean(text):
+    return " ".join(str(text).split())[:200]
+
+
+def progress(pct, text):
+    """Progress never goes backwards (-1 means "busy, no figure")."""
+    global last_pct
+    if pct >= 0:
+        pct = max(last_pct, min(100, int(pct)))
+        last_pct = pct
+    emit(f"progress:{pct}:{clean(text)}")
+
+
+def fail(text, code=1):
+    emit("error:" + clean(text))
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------- running commands
+
+def run_quiet(*cmd):
+    """Run a command, output to the log only. Returns (exit code, output)."""
+    log("$ " + " ".join(cmd))
+    try:
+        p = subprocess.run(cmd, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, errors="replace")
+    except OSError as e:
+        log(str(e))
+        return 127, str(e)
+    log(p.stdout)
+    return p.returncode, p.stdout
+
+
+def last_error(lines, default):
+    for line in reversed(lines):
+        line = line.strip()
+        if line.startswith("E: ") or line.startswith("error: ") or line.startswith("Error: "):
+            return line.split(" ", 1)[1]
+    return default
+
+
+def apt(args, start, end, default_error):
+    """apt-get with progress from APT::Status-Fd: dlstatus is the first half of the bar,
+    pmstatus the second (scaled into start..end)."""
+    rfd, wfd = os.pipe()
+    cmd = ["apt-get", "-y", *APT_OPTS, "-o", f"APT::Status-Fd={wfd}", *args]
+    log("$ " + " ".join(cmd))
+    try:
+        p = subprocess.Popen(cmd, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, pass_fds=(wfd,), text=True, errors="replace")
+    except OSError as e:
+        fail(f"Couldn't start apt-get ({e}).")
+    os.close(wfd)
+    output = []
+
+    def read_output():
+        for line in p.stdout:
+            log(line)
+            output.append(line)
+            del output[:-50]
+    t = threading.Thread(target=read_output, daemon=True)
+    t.start()
+    half = (start + end) / 2
+    with os.fdopen(rfd, "r", errors="replace") as status:
+        for line in status:
+            parts = line.rstrip("\n").split(":", 3)
+            if len(parts) < 4:
+                continue
+            kind, _pkg, pct, text = parts
+            try:
+                pct = float(pct)
+            except ValueError:
+                continue
+            if kind == "dlstatus":
+                progress(start + (half - start) * pct / 100, text)
+            elif kind == "pmstatus":
+                progress(half + (end - half) * pct / 100, text)
+            elif kind in ("pmerror", "pmconffile"):
+                log("status: " + line)
+                if kind == "pmerror":
+                    emit("error:" + clean(text))
+    rc = p.wait()
+    t.join(5)
+    if rc != 0:
+        fail(last_error(output, default_error))
+
+
+def flatpak(args, text, default_error):
+    """flatpak with best-effort progress: it prints percentages (between carriage returns) and
+    "Installing 2/5…" style counters; without either the bar just shows it's busy."""
+    cmd = ["flatpak", *args]
+    log("$ " + " ".join(cmd))
+    try:
+        p = subprocess.Popen(cmd, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
+    except OSError as e:
+        fail(f"Couldn't start flatpak ({e}).")
+    progress(-1, text)
+    output, buf = [], b""
+    step, steps, shown, shown_at = 1, 1, None, 0.0
+    count_re = re.compile(r"(\d+)\s*/\s*(\d+)")
+    pct_re = re.compile(r"(\d{1,3})\s*%")
+    while True:
+        chunk = p.stdout.read1(4096) if hasattr(p.stdout, "read1") else p.stdout.read(4096)
+        if not chunk:
+            break
+        buf += chunk
+        pieces = re.split(rb"[\r\n]", buf)
+        buf = pieces.pop()
+        for raw in pieces:
+            piece = raw.decode("utf-8", "replace").strip()
+            if not piece:
+                continue
+            m = count_re.search(piece)
+            if m and 0 < int(m.group(1)) <= int(m.group(2)) <= 1000:
+                step, steps = int(m.group(1)), int(m.group(2))
+            m = pct_re.search(piece)
+            if m and int(m.group(1)) <= 100:
+                pct = int(((step - 1) + int(m.group(1)) / 100) / steps * 100)
+                now = time.monotonic()
+                if pct != shown and (now - shown_at > 0.25 or pct == 100):
+                    progress(pct, text)
+                    shown, shown_at = pct, now
+                continue           # progress bars: not worth the log
+            log(piece)
+            output.append(piece)
+            del output[:-50]
+    rc = p.wait()
+    if rc != 0:
+        fail(last_error(output, output[-1] if output else default_error))
+    return output
+
+
+# ---------------------------------------------------------------- locks
+
+def wait_for_apt():
+    """Wait (up to 5 minutes) while Software Update or unattended-upgrades holds apt's locks,
+    then finish anything a power cut interrupted."""
+    deadline = time.monotonic() + LOCK_WAIT
+    told = False
+    while True:
+        busy = False
+        for path in APT_LOCKS:
+            try:
+                fd = os.open(path, os.O_RDWR)
+            except OSError:
+                continue
+            try:
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.lockf(fd, fcntl.LOCK_UN)
+            except OSError:
+                busy = True
+            finally:
+                os.close(fd)
+            if busy:
+                break
+        if not busy or time.monotonic() > deadline:
+            break   # past the deadline apt-get's own DPkg::Lock::Timeout still applies
+        if not told:
+            progress(-1, "Waiting for software updates to finish…")
+            told = True
+        time.sleep(2)
+    run_quiet("dpkg", "--configure", "-a", "--force-confdef", "--force-confold")
+
+
+def store_lock():
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        progress(-1, "Waiting for another install to finish…")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd   # held until exit
+
+
+# ---------------------------------------------------------------- commands
+
+def install_deb(pkgs):
+    wait_for_apt()
+    progress(0, "Preparing…")
+    # --no-remove: apt aborts instead of removing anything (e.g. halcyon-desktop through a
+    # Conflicts), so installing can never get around remove-deb's guard.
+    apt(["install", "--no-remove", *pkgs], 0, 100,
+        "The app couldn't be installed. It may conflict with software Halcyon needs.")
+
+
+def removal_blockers(pkgs):
+    rc, out = run_quiet("apt-get", "-s", *APT_OPTS, "remove", *pkgs)
+    if rc != 0:
+        fail(last_error(out.splitlines(), "The app couldn't be removed."))
+    removed = []
+    for line in out.splitlines():
+        m = re.match(r"^Remv (\S+)", line)
+        if m:
+            removed.append(m.group(1).split(":", 1)[0])
+    blockers = [p for p in removed if p in PROTECTED]
+    if removed:
+        _rc, info = run_quiet("dpkg-query", "-W", "-f=${Package}\\t${Essential}\\t${Priority}\\n",
+                              *sorted(set(removed)))
+        for line in info.splitlines():
+            f = line.split("\t")
+            if len(f) == 3 and (f[1].strip() == "yes" or f[2].strip() == "required"):
+                blockers.append(f[0])
+    return removed, sorted(set(blockers))
+
+
+def remove_deb(pkgs):
+    wait_for_apt()
+    progress(0, "Checking…")
+    removed, blockers = removal_blockers(pkgs)
+    if blockers:
+        if "halcyon-desktop" in blockers:
+            fail("This app is part of Halcyon and can't be removed.", 3)
+        fail("Removing this would also remove " + ", ".join(blockers[:3]) +
+             ", which the system needs.", 3)
+    if not removed:
+        progress(100, "Not installed")
+        return
+    apt(["remove", *pkgs], 0, 100, "The app couldn't be removed.")
+
+
+def need_flatpak():
+    if not os.path.exists("/usr/bin/flatpak"):
+        fail("Flatpak isn't installed on this computer.")
+
+
+def has_flathub():
+    rc, out = run_quiet("flatpak", "remotes", "--system", "--columns=name")
+    return rc == 0 and "flathub" in out.split()
+
+
+def flathub_enable():
+    need_flatpak()
+    progress(-1, "Adding Flathub…")
+    rc, out = run_quiet("flatpak", "remote-add", "--system", "--if-not-exists", "flathub", FLATHUB_URL)
+    if rc != 0:
+        fail(last_error(out.splitlines(), "Couldn't reach Flathub. Check your internet connection."))
+    flatpak(["update", "--appstream", "--system", "flathub"], "Downloading the Flathub catalog…",
+            "Couldn't download the Flathub catalog.")
+
+
+def flathub_disable():
+    need_flatpak()
+    if not has_flathub():
+        return
+    rc, out = run_quiet("flatpak", "list", "--system", "--app", "--columns=application,origin")
+    if rc != 0:
+        fail("Couldn't check which apps use Flathub.")
+    users = [f[0] for f in (line.split() for line in out.splitlines())
+             if len(f) >= 2 and f[1] == "flathub"]
+    if users:
+        fail("Remove the apps installed from Flathub first.", 3)
+    progress(-1, "Removing Flathub…")
+    # leftover runtimes would make remote-delete refuse; drop the ones no app needs
+    run_quiet("flatpak", "uninstall", "--system", "--unused", "-y", "--noninteractive")
+    rc, out = run_quiet("flatpak", "remote-delete", "--system", "flathub")
+    if rc != 0:
+        fail(last_error(out.splitlines(), "Couldn't remove Flathub."))
+
+
+def install_flatpak(appid):
+    need_flatpak()
+    if not has_flathub():
+        fail("Turn on Flathub first.")
+    flatpak(["install", "--system", "-y", "--noninteractive", "flathub", appid],
+            "Installing…", "The app couldn't be installed.")
+
+
+def remove_flatpak(appid):
+    need_flatpak()
+    flatpak(["uninstall", "--system", "-y", "--noninteractive", appid],
+            "Removing…", "The app couldn't be removed.")
+    progress(-1, "Cleaning up…")
+    run_quiet("flatpak", "uninstall", "--system", "--unused", "-y", "--noninteractive")
+
+
+def update_flatpak():
+    need_flatpak()
+    flatpak(["update", "--system", "-y", "--noninteractive"], "Updating…",
+            "The apps couldn't be updated.")
+
+
+def refresh():
+    wait_for_apt()
+    progress(-1, "Downloading the app catalog…")
+    rc, out = run_quiet("apt-get", "update", *APT_OPTS)
+    if rc != 0:
+        fail(last_error(out.splitlines(), "Couldn't download the app catalog. "
+                                          "Check your internet connection."))
+    if os.path.exists("/usr/bin/appstreamcli"):
+        run_quiet("appstreamcli", "refresh", "--force")
+
+
+COMMANDS = {
+    "install-deb": ("debs", install_deb), "remove-deb": ("debs", remove_deb),
+    "flathub-enable": ("none", flathub_enable), "flathub-disable": ("none", flathub_disable),
+    "install-flatpak": ("appid", install_flatpak), "remove-flatpak": ("appid", remove_flatpak),
+    "update-flatpak": ("none", update_flatpak), "refresh": ("none", refresh),
+}
+
+
+def main():
+    global log_file
+    args = sys.argv[1:]
+    if not args or args[0] not in COMMANDS:
+        fail("usage: store-helper " + "|".join(COMMANDS) + " [args]", 2)
+    kind, func = COMMANDS[args[0]]
+    rest = args[1:]
+    if kind == "debs":
+        if not rest or len(rest) > 50 or not all(DEB_RE.fullmatch(p) for p in rest) \
+                or any(p.endswith("-") for p in rest):   # apt reads "name-" as "remove name"
+            fail("Invalid package name.", 2)
+        call = lambda: func(rest)  # noqa: E731
+    elif kind == "appid":
+        if len(rest) != 1 or len(rest[0]) > 255 or not APPID_RE.fullmatch(rest[0]):
+            fail("Invalid app ID.", 2)
+        call = lambda: func(rest[0])  # noqa: E731
+    else:
+        if rest:
+            fail("This command takes no arguments.", 2)
+        call = func
+    if os.geteuid() != 0:
+        fail("store-helper must run as root (through pkexec).", 1)
+    os.umask(0o022)
+    try:
+        if os.path.getsize(LOG) > 2 * 1024 * 1024:
+            os.replace(LOG, LOG + ".1")
+    except OSError:
+        pass
+    try:
+        log_file = open(LOG, "a", errors="replace")
+        os.chmod(LOG, 0o640)
+    except OSError:
+        log_file = None
+    log(f"==== {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(args)} "
+        f"(uid {os.environ.get('PKEXEC_UID', '?')})")
+    try:
+        os.nice(5)   # keep the desktop responsive on old laptops while dpkg works
+    except OSError:
+        pass
+    _lock = store_lock()  # noqa: F841
+    call()
+    progress(100, "Done")
+    emit("done")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        fail("Cancelled.")

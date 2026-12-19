@@ -65,6 +65,19 @@ if [ ! -e "$dir/setup-7" ]; then
     touch "$dir/setup-7"
 fi
 
+# Halcyon 1.6: ⌘K opens Connect to Server in Files and on the desktop (halcyon-agent turns ⌘K
+# into Ctrl-Alt-Super-K there; with the Mac keyboard off, ⌘ is Super). Existing Files settings
+# get the Connect to Server menu action too.
+if [ ! -e "$dir/setup-8" ]; then
+    cmd "<Primary><Alt><Super>k" halcyon-connect-server
+    cmd "<Super>k" halcyon-connect-server
+    uca="$HOME/.config/Thunar/uca.xml"
+    if [ -f "$uca" ] && ! grep -q halcyon-connect-server "$uca"; then
+        sed -i 's|</actions>|  <action>\n    <icon>network-server</icon>\n    <name>Connect to Server…</name>\n    <unique-id>halcyon-connect-server</unique-id>\n    <command>halcyon-connect-server</command>\n    <description>Open a file share or server (⌘K)</description>\n    <patterns>*</patterns>\n    <startup-notify/>\n    <directories/>\n  </action>\n</actions>|' "$uca"
+    fi
+    touch "$dir/setup-8"
+fi
+
 marker="$dir/setup-2"
 [ -e "$marker" ] && exit 0
 xdg-user-dirs-update 2>/dev/null

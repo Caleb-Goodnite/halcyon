@@ -369,6 +369,19 @@ AUDIO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><de
   <g>""" + "".join(f'<rect x="{22 + k * 12}" y="72" width="11" height="26" rx="2" fill="#fff" stroke="#000" stroke-opacity="0.25"/>' for k in range(7)) + """</g>
   <g fill="#2a2e35">""" + "".join(f'<rect x="{30 + k * 12}" y="72" width="6" height="15" rx="1.5"/>' for k in (0, 1, 3, 4, 5)) + """</g></svg>"""
 
+STORE_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs>""" + SHADOW + """
+  <linearGradient id="t" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3fc0ff"/><stop offset="1" stop-color="#1665e0"/></linearGradient>
+  <linearGradient id="hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0.30"/><stop offset="0.5" stop-color="#fff" stop-opacity="0"/></linearGradient>
+  <linearGradient id="bag" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e3ecf8"/></linearGradient></defs>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#t)" filter="url(#sh)"/>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#hi)"/>
+  <rect x="12.5" y="12.5" width="103" height="103" rx="23.5" fill="none" stroke="#000" stroke-opacity="0.16"/>
+  <path d="M50 48 V42 a14 14 0 0 1 28 0 V48" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round"/>
+  <path d="M36 46 h56 a3 3 0 0 1 3 2.8 l3.2 44 a6 6 0 0 1 -6 6.4 H35.8 a6 6 0 0 1 -6 -6.4 l3.2 -44 a3 3 0 0 1 3 -2.8z"
+        fill="url(#bag)" filter="url(#sh)"/>
+  <g fill="#1f78ea"><circle cx="50" cy="58" r="3.4"/><circle cx="78" cy="58" r="3.4"/></g>
+  <path d="M50 58 v4 a14 14 0 0 0 28 0 v-4" fill="none" stroke="#1f78ea" stroke-width="4.5" stroke-linecap="round"/></svg>"""
+
 NOTE_SYMBOLIC = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g fill="INK">
   <path d="M5.5 3.6 L13 2 V4 L5.5 5.6 Z"/><rect x="5.5" y="4" width="1.3" height="7"/><rect x="11.7" y="2.6" width="1.3" height="7"/>
   <ellipse cx="4.6" cy="11.4" rx="2.1" ry="1.6"/><ellipse cx="10.8" cy="10" rx="2.1" ry="1.6"/></g></svg>"""
@@ -387,6 +400,7 @@ APP_ICONS = {
     "halcyon-sysinfo": SYSINFO_SVG,
     "halcyon-script-editor": SCRIPT_SVG,
     "halcyon-audio": AUDIO_SVG,
+    "halcyon-store": STORE_SVG,
 }
 
 def render_svg(svg_text, size, out):

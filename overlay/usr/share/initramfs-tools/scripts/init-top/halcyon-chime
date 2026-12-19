@@ -1,0 +1,13 @@
+#!/bin/sh
+# Plays the startup sound right at the start of boot, in the background (see the hook).
+PREREQ="udev"
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+[ -x /bin/halcyon-startup-chime ] || exit 0
+for o in $(cat /proc/cmdline); do
+    case "$o" in nochime|single|systemd.unit=rescue.target|systemd.unit=emergency.target) exit 0 ;; esac
+done
+modprobe -q snd-hda-intel 2>/dev/null
+# Background: the chime keeps playing while the rest of the system starts.
+HALCYON_CHIME_EARLY=1 /bin/halcyon-startup-chime </dev/null >/dev/null 2>&1 &
+exit 0

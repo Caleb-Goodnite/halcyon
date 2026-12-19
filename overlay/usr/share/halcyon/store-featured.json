@@ -1,0 +1,116 @@
+{
+  "_comment": "Curated content for the Store. App references are AppStream component ids; an optional '|package' after the id is used when the id is not in the catalog. Missing apps are skipped. A section with \"source\": \"flathub\" only lists Flathub apps.",
+  "featured": {
+    "discover": [
+      {"app": "org.gimp.GIMP|gimp", "eyebrow": "GET STARTED", "headline": "Edit photos like a pro",
+       "blurb": "Retouch, crop and color-correct with the classic free image editor.", "colors": ["#ff9a62", "#e8456b"]},
+      {"app": "org.blender.Blender|blender", "eyebrow": "MAKE SOMETHING AMAZING", "headline": "Model, animate and render in 3D",
+       "blurb": "The free 3D studio artists use to make films, games and art.", "colors": ["#3a6186", "#6b3fa0"]},
+      {"app": "org.libreoffice.LibreOffice.writer|libreoffice-writer", "eyebrow": "ESSENTIALS", "headline": "Documents that look great",
+       "blurb": "A complete office suite that opens and saves Word, Excel and PowerPoint files.", "colors": ["#1d976c", "#2c7dbf"]},
+      {"app": "net.supertuxkart.SuperTuxKart|supertuxkart", "eyebrow": "GAME OF THE WEEK", "headline": "Race your friends",
+       "blurb": "Kart racing with power-ups, battle arenas and online play.", "colors": ["#f7b733", "#fc4a1a"]}
+    ],
+    "create": [
+      {"app": "org.kde.krita|krita", "eyebrow": "PAINT ANYTHING", "headline": "Digital painting, done right",
+       "blurb": "Brushes, layers and tools made by artists, for artists.", "colors": ["#ee0979", "#ff6a00"]},
+      {"app": "org.kde.kdenlive|kdenlive", "eyebrow": "TELL YOUR STORY", "headline": "Edit video on any computer",
+       "blurb": "Multi-track editing, titles and effects without the price tag.", "colors": ["#4568dc", "#b06ab3"]}
+    ],
+    "work": [
+      {"app": "org.libreoffice.LibreOffice.calc|libreoffice-calc", "eyebrow": "CRUNCH THE NUMBERS", "headline": "Spreadsheets for everything",
+       "blurb": "Budgets, charts and pivot tables that work with your Excel files.", "colors": ["#11998e", "#38ef7d"]},
+      {"app": "org.mozilla.Thunderbird|thunderbird", "eyebrow": "INBOX ZERO", "headline": "All your mail in one place",
+       "blurb": "Email, calendars and contacts from every account you have.", "colors": ["#2193b0", "#3a47d5"]}
+    ],
+    "play": [
+      {"app": "com.play0ad.zeroad|0ad", "eyebrow": "EPIC STRATEGY", "headline": "Build an ancient empire",
+       "blurb": "A beautiful real-time strategy game of ancient warfare.", "colors": ["#c79081", "#8a4f2d"]},
+      {"app": "org.supertuxproject.SuperTux|supertux", "eyebrow": "CLASSIC FUN", "headline": "Jump into SuperTux",
+       "blurb": "A side-scrolling adventure through snowy worlds.", "colors": ["#56ccf2", "#2f80ed"]}
+    ],
+    "develop": [
+      {"app": "org.geany.Geany|geany", "eyebrow": "CODE ANYWHERE", "headline": "A fast, light code editor",
+       "blurb": "Syntax highlighting, build tools and plugins, even on older computers.", "colors": ["#434343", "#1f6f8b"]},
+      {"app": "org.gnome.meld|meld", "eyebrow": "SEE THE DIFFERENCE", "headline": "Compare files and folders",
+       "blurb": "Spot changes side by side and merge them with a click.", "colors": ["#614385", "#516395"]}
+    ]
+  },
+  "sections": {
+    "discover": [
+      {"title": "Essential Apps", "apps": [
+        "org.libreoffice.LibreOffice.writer|libreoffice-writer", "org.videolan.VLC|vlc", "org.gimp.GIMP|gimp",
+        "org.mozilla.Thunderbird|thunderbird", "org.keepassxc.KeePassXC|keepassxc",
+        "com.transmissionbt.Transmission|transmission-gtk", "org.kde.okular|okular", "org.gnome.Evince|evince",
+        "org.gnome.Calendar|gnome-calendar", "fr.handbrake.ghb|handbrake", "org.gnome.Shotwell|shotwell",
+        "org.gnome.Boxes|gnome-boxes"]},
+      {"title": "Great Free Games", "apps": [
+        "net.supertuxkart.SuperTuxKart|supertuxkart", "org.supertuxproject.SuperTux|supertux", "com.play0ad.zeroad|0ad",
+        "org.wesnoth.Wesnoth|wesnoth", "org.luanti.luanti|luanti", "net.minetest.Minetest|minetest",
+        "org.openttd.OpenTTD|openttd", "org.freeciv.gtk3|freeciv-client-gtk3",
+        "io.github.endless_sky.endless_sky|endless-sky", "org.frozen-bubble.frozen-bubble|frozen-bubble",
+        "org.kde.kpat|kpat", "org.gnome.Mines|gnome-mines", "org.gnome.Chess|gnome-chess"]},
+      {"title": "Create Something New", "apps": [
+        "org.inkscape.Inkscape|inkscape", "org.kde.krita|krita", "org.blender.Blender|blender",
+        "org.kde.kdenlive|kdenlive", "org.audacityteam.Audacity|audacity", "com.obsproject.Studio|obs-studio",
+        "org.darktable.Darktable|darktable", "org.shotcut.Shotcut|shotcut", "org.musescore.MuseScore|musescore3"]},
+      {"title": "Popular on Flathub", "source": "flathub", "apps": [
+        "com.spotify.Client", "com.discordapp.Discord", "us.zoom.Zoom", "com.slack.Slack",
+        "com.valvesoftware.Steam", "com.visualstudio.code", "md.obsidian.Obsidian", "com.github.tchx84.Flatseal",
+        "org.signal.Signal"]}
+    ],
+    "create": [
+      {"title": "Photo & Design", "apps": [
+        "org.gimp.GIMP|gimp", "org.inkscape.Inkscape|inkscape", "org.kde.krita|krita",
+        "org.darktable.Darktable|darktable", "org.kde.digikam|digikam", "com.github.PintaProject.Pinta|pinta",
+        "net.scribus.Scribus|scribus", "org.gnome.Shotwell|shotwell", "org.rawtherapee.RawTherapee|rawtherapee"]},
+      {"title": "Video & Audio", "apps": [
+        "org.kde.kdenlive|kdenlive", "org.shotcut.Shotcut|shotcut", "org.openshot.OpenShot|openshot-qt",
+        "com.obsproject.Studio|obs-studio", "org.audacityteam.Audacity|audacity", "org.ardour.Ardour|ardour",
+        "io.lmms.LMMS|lmms", "fr.handbrake.ghb|handbrake", "org.musescore.MuseScore|musescore3"]},
+      {"title": "3D & Animation", "apps": [
+        "org.blender.Blender|blender", "org.synfig.SynfigStudio|synfigstudio", "org.freecad.FreeCAD|freecad",
+        "org.openscad.OpenSCAD|openscad", "org.kde.kolourpaint|kolourpaint"]}
+    ],
+    "work": [
+      {"title": "Office Essentials", "apps": [
+        "org.libreoffice.LibreOffice.writer|libreoffice-writer", "org.libreoffice.LibreOffice.calc|libreoffice-calc",
+        "org.libreoffice.LibreOffice.impress|libreoffice-impress", "org.libreoffice.LibreOffice.draw|libreoffice-draw",
+        "org.mozilla.Thunderbird|thunderbird", "org.gnome.Evolution|evolution", "org.gnome.Calendar|gnome-calendar",
+        "com.github.xournalpp.xournalpp|xournalpp", "org.kde.okular|okular"]},
+      {"title": "Money & Planning", "apps": [
+        "org.gnucash.GnuCash|gnucash", "org.kde.kmymoney|kmymoney", "fr.free.Homebank|homebank",
+        "org.keepassxc.KeePassXC|keepassxc"]},
+      {"title": "Stay Connected", "apps": [
+        "im.pidgin.Pidgin|pidgin", "org.gajim.Gajim|gajim", "org.telegram.desktop|telegram-desktop",
+        "org.remmina.Remmina|remmina", "io.github.Hexchat|hexchat", "org.filezillaproject.Filezilla|filezilla"]}
+    ],
+    "play": [
+      {"title": "Action & Racing", "apps": [
+        "net.supertuxkart.SuperTuxKart|supertuxkart", "org.supertuxproject.SuperTux|supertux",
+        "org.frozen-bubble.frozen-bubble|frozen-bubble", "net.sourceforge.ExtremeTuxRacer|extremetuxracer",
+        "org.luanti.luanti|luanti", "net.minetest.Minetest|minetest", "org.neverball.Neverball|neverball"]},
+      {"title": "Strategy", "apps": [
+        "com.play0ad.zeroad|0ad", "org.wesnoth.Wesnoth|wesnoth", "org.freeciv.gtk3|freeciv-client-gtk3",
+        "org.openttd.OpenTTD|openttd", "io.github.endless_sky.endless_sky|endless-sky",
+        "net.pioneerspacesim.Pioneer|pioneer"]},
+      {"title": "Puzzles & Cards", "apps": [
+        "org.kde.kpat|kpat", "org.gnome.Aisleriot|aisleriot", "org.gnome.Mines|gnome-mines",
+        "org.gnome.Sudoku|gnome-sudoku", "org.gnome.Quadrapassel|quadrapassel", "org.gnome.Chess|gnome-chess",
+        "org.gnome.TwentyFortyEight|gnome-2048"]},
+      {"title": "Popular on Flathub", "source": "flathub", "apps": [
+        "com.valvesoftware.Steam", "com.heroicgameslauncher.hgl", "org.prismlauncher.PrismLauncher",
+        "net.lutris.Lutris"]}
+    ],
+    "develop": [
+      {"title": "Code Editors", "apps": [
+        "org.geany.Geany|geany", "org.kde.kate|kate", "org.gnome.TextEditor|gnome-text-editor",
+        "org.gnome.Builder|gnome-builder", "org.qt-project.qtcreator|qtcreator", "org.codeblocks.codeblocks|codeblocks",
+        "com.vscodium.codium", "com.visualstudio.code"]},
+      {"title": "Developer Tools", "apps": [
+        "org.gnome.meld|meld", "org.gnome.gitg|gitg", "org.sqlitebrowser.sqlitebrowser|sqlitebrowser",
+        "org.wireshark.Wireshark|wireshark", "org.virt_manager.virt-manager|virt-manager",
+        "org.gnome.Boxes|gnome-boxes", "io.dbeaver.DBeaverCommunity"]}
+    ]
+  }
+}

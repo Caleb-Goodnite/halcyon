@@ -1,0 +1,2300 @@
+#!/usr/bin/python3
+"""Store: find, install and update apps.
+
+Apps come from Debian (through its AppStream catalog) and, when turned on, from Flathub.
+Installs, removals and Flathub changes go through one small root helper
+(/usr/lib/halcyon/store-helper, run with pkexec). Everything slow (the catalog, icons,
+screenshots, the helper) runs in worker threads; the window only ever touches GTK on the
+main thread. Screenshots are cached in ~/.cache/halcyon-store."""
+import datetime
+import glob
+import gzip
+import hashlib
+import html
+import json
+import math
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+
+sys.path.insert(0, "/usr/lib/halcyon")
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+import hc  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+
+try:
+    gi.require_foreign("cairo")
+    import cairo
+except ImportError:
+    cairo = None
+
+VERSION = "1.0"
+HELPER = "/usr/lib/halcyon/store-helper"
+UPDATES_CHECK = "/usr/lib/halcyon/updates-check"
+UPDATES_READY = "/var/lib/halcyon/updates-ready"
+FEATURED = "/usr/share/halcyon/store-featured.json"
+FLATHUB_DIR = "/var/lib/flatpak/appstream/flathub/x86_64/active"
+ICON_ROOTS = ("/var/cache/swcatalog/icons", "/usr/share/swcatalog/icons",
+              "/var/cache/app-info/icons", "/usr/share/app-info/icons")
+CACHE = os.path.join(GLib.get_user_cache_dir(), "halcyon-store")
+SHOTS = os.path.join(CACHE, "screenshots")
+SHOT_HEIGHT = 280
+SHOT_MAX_BYTES = 8 * 1024 * 1024
+SHOT_MAX_AGE = 30 * 24 * 3600
+LIVE = os.path.isdir("/run/live/medium")
+DEB_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,99}$")
+FLATPAK_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+){2,}$")
+COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+EMPTY_TEXT = "The app catalog isn't downloaded yet. Connect to the internet and click Download Catalog."
+ERROR_TEXT = "Store couldn't read the app catalog on this computer. Try reinstalling the AppStream package."
+
+# Sidebar: (key, title, symbolic icon)
+NAV = [
+    ("discover", "Discover", "starred-symbolic"),
+    ("create", "Create", "applications-graphics-symbolic"),
+    ("work", "Work", "document-edit-symbolic"),
+    ("play", "Play", "applications-games-symbolic"),
+    ("develop", "Develop", "utilities-terminal-symbolic"),
+    ("categories", "Categories", "view-grid-symbolic"),
+    ("updates", "Updates", "software-update-available-symbolic"),
+]
+NAV_BOTTOM = [("installed", "Installed", "computer-symbolic")]
+TITLES = dict((k, t) for k, t, _i in NAV + NAV_BOTTOM)
+
+# Curated pages: key -> (AppStream categories, title of the "more" section)
+PAGES = {
+    "discover": (set(), ""),
+    "create": ({"Graphics", "AudioVideo", "Video", "Audio"}, "More Apps for Creators"),
+    "work": ({"Office", "ProjectManagement", "Finance"}, "More Apps for Work"),
+    "play": ({"Game"}, "More Games"),
+    "develop": ({"Development", "IDE"}, "More Developer Tools"),
+}
+
+# Categories page tiles: (title, symbolic icon, AppStream categories)
+CATEGORY_TILES = [
+    ("Games", "applications-games-symbolic", {"Game"}),
+    ("Graphics & Design", "applications-graphics-symbolic", {"Graphics"}),
+    ("Photo & Video", "camera-photo-symbolic", {"Photography", "Video"}),
+    ("Music & Audio", "audio-x-generic-symbolic", {"Audio", "Music"}),
+    ("Productivity", "x-office-document-symbolic", {"Office"}),
+    ("Finance", "accessories-calculator-symbolic", {"Finance"}),
+    ("Developer Tools", "utilities-terminal-symbolic", {"Development"}),
+    ("Education", "accessories-dictionary-symbolic", {"Education"}),
+    ("Science", "applications-science-symbolic", {"Science"}),
+    ("Social Networking", "user-available-symbolic", {"Chat", "InstantMessaging"}),
+    ("Internet", "network-workgroup-symbolic", {"Network", "WebBrowser", "Email"}),
+    ("Utilities", "applications-utilities-symbolic", {"Utility"}),
+    ("System", "applications-system-symbolic", {"System", "Settings"}),
+    ("Accessibility", "preferences-desktop-accessibility-symbolic", {"Accessibility"}),
+]
+
+# The friendliest name for an app's main category, most specific first.
+CATEGORY_LABELS = [
+    ("Game", "Games"), ("Development", "Developer Tools"), ("Photography", "Photography"),
+    ("Graphics", "Graphics & Design"), ("Video", "Video"), ("Audio", "Music & Audio"),
+    ("AudioVideo", "Music & Video"), ("Finance", "Finance"), ("Office", "Productivity"),
+    ("Education", "Education"), ("Science", "Science"), ("Chat", "Social Networking"),
+    ("Network", "Internet"), ("Utility", "Utilities"), ("System", "System"), ("Settings", "System"),
+]
+
+CSS = b"""
+.store-main { background-color: @hc_view; }
+.store-sidebar { background-color: @hc_sidebar; }
+.store-sidebar list { background-color: transparent; }
+.store-sidebar row { min-height: 30px; padding: 0 8px; margin: 1px 10px; border-radius: 6px; background-color: transparent; }
+.store-sidebar row:hover { background-color: alpha(@hc_fg, 0.05); }
+.store-sidebar row:selected, .store-sidebar row:selected:focus { background-color: alpha(@hc_fg, 0.11); }
+.store-sidebar row:selected label { color: @hc_fg; }
+.store-sidebar row image, .store-sidebar row:selected image { color: @hc_accent; }
+.store-search { margin: 10px 10px 8px; }
+.store-badge { background-color: alpha(@hc_fg, 0.13); color: @hc_fg; border-radius: 9px; padding: 0 6px;
+  font-size: 0.75em; font-weight: bold; }
+.store-page { padding: 24px 32px 40px; }
+.store-title { font-size: 2.1em; font-weight: 800; }
+.store-section-title { font-size: 1.3em; font-weight: 700; }
+.store-sep { background-color: alpha(@hc_fg, 0.10); min-height: 1px; }
+button.store-link, button.store-link:hover, button.store-link:active {
+  padding: 0 4px; min-height: 0; min-width: 0; background: none; border: none; box-shadow: none; }
+button.store-link label { color: @hc_accent; }
+.store-grid flowboxchild { padding: 0; border-radius: 8px; }
+.store-grid flowboxchild:focus { box-shadow: inset 0 0 0 2px alpha(@hc_accent, 0.5); }
+.store-row { padding: 10px 6px 10px 2px; border-bottom: 1px solid alpha(@hc_fg, 0.08); }
+.store-app-name { font-weight: 600; }
+.store-app-summary { font-size: 0.86em; color: @hc_dim; }
+button.store-get { min-height: 22px; min-width: 50px; padding: 0 10px; border-radius: 12px; border: none;
+  box-shadow: none; background-image: none; background-color: alpha(@hc_fg, 0.09); }
+button.store-get:hover { background-color: alpha(@hc_fg, 0.14); }
+button.store-get:active { background-color: alpha(@hc_fg, 0.20); }
+button.store-get label { color: @hc_accent; font-weight: 800; font-size: 0.82em; }
+button.store-get.store-large { min-height: 26px; min-width: 76px; border-radius: 14px; background-color: @hc_accent; }
+button.store-get.store-large:hover { background-color: shade(@hc_accent, 1.08); }
+button.store-get.store-large label { color: #ffffff; font-size: 0.9em; }
+button.store-get.store-wide label { font-size: 0.86em; font-weight: 700; }
+.store-card { border-radius: 12px; padding: 22px 24px 18px; }
+.store-card label { color: #ffffff; }
+.store-card-eyebrow { font-size: 0.74em; font-weight: 700; }
+.store-card-headline { font-size: 1.75em; font-weight: 800; }
+.store-card-blurb { font-size: 0.95em; }
+.store-card-app { font-weight: 600; }
+.store-card button.store-get { background-color: alpha(white, 0.25); }
+.store-card button.store-get:hover { background-color: alpha(white, 0.35); }
+.store-card button.store-get label { color: #ffffff; }
+.store-banner { border-radius: 12px; padding: 14px 18px; background-color: alpha(@hc_accent, 0.09);
+  border: 1px solid alpha(@hc_accent, 0.18); }
+.store-banner-title { font-weight: 700; }
+.store-banner-text { color: @hc_dim; font-size: 0.9em; }
+.store-tile { border-radius: 12px; padding: 14px 16px; }
+.store-tile label { color: #ffffff; font-weight: 700; font-size: 1.05em; }
+.store-tile image { color: #ffffff; }
+.store-tile-0 { background-image: linear-gradient(135deg, #ff7b6b, #d83a52); }
+.store-tile-1 { background-image: linear-gradient(135deg, #ffb347, #f07b1d); }
+.store-tile-2 { background-image: linear-gradient(135deg, #5ad37a, #1f9e6b); }
+.store-tile-3 { background-image: linear-gradient(135deg, #4fc3f7, #2f7fe0); }
+.store-tile-4 { background-image: linear-gradient(135deg, #8e7cf0, #5b3fc4); }
+.store-tile-5 { background-image: linear-gradient(135deg, #f78fb3, #c2417a); }
+.store-tile-6 { background-image: linear-gradient(135deg, #48d1cc, #168a9a); }
+.store-tile-7 { background-image: linear-gradient(135deg, #8a97a8, #4d5868); }
+.store-detail-name { font-size: 1.9em; font-weight: 800; }
+.store-detail-summary { font-size: 1.05em; color: @hc_dim; }
+.store-detail-dev { font-size: 0.92em; color: @hc_accent; }
+.store-source { font-size: 0.7em; font-weight: 700; color: @hc_dim; border: 1px solid alpha(@hc_fg, 0.25);
+  border-radius: 4px; padding: 0 5px; }
+.store-strip-item { border-left: 1px solid alpha(@hc_fg, 0.10); padding: 2px 6px; }
+.store-strip-item.store-first { border-left: none; }
+.store-strip-caption { font-size: 0.68em; font-weight: 700; color: @hc_dim; }
+.store-strip-value { font-size: 1.3em; font-weight: 700; color: alpha(@hc_fg, 0.70); }
+.store-strip-sub { font-size: 0.78em; color: @hc_dim; }
+.store-desc { font-size: 0.95em; }
+.store-info-key { font-size: 0.82em; color: @hc_dim; }
+.store-info-value { font-size: 0.9em; }
+.store-empty-title { font-size: 1.35em; font-weight: 600; }
+.store-caption { font-size: 0.86em; color: @hc_dim; }
+.store-notes { font-size: 0.88em; color: @hc_dim; margin-left: 70px; }
+"""
+
+
+# ---------------------------------------------------------------- small helpers
+
+def call(obj, name, *args, default=None):
+    """obj.name(*args), or default if the method is missing, fails or returns None. AppStream's
+    API moved between releases, and one odd component must never break the whole store."""
+    fn = getattr(obj, name, None) if obj is not None else None
+    if fn is None:
+        return default
+    try:
+        value = fn(*args)
+    except Exception:  # noqa: BLE001 - see above
+        return default
+    return default if value is None else value
+
+
+def to_list(value):
+    """A plain list from whatever AppStream hands back (list, GPtrArray, ComponentBox, ...)."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if hasattr(value, "as_array"):
+        try:
+            return list(value.as_array() or [])
+        except Exception:  # noqa: BLE001
+            pass
+    if hasattr(value, "get_size") and hasattr(value, "index_safe"):
+        try:
+            return [value.index_safe(i) for i in range(value.get_size())]
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        return list(value)
+    except TypeError:
+        return []
+
+
+def markup_to_paragraphs(text):
+    """AppStream description markup (<p>, <ul><li>, <em>, <code>) to plain paragraphs."""
+    if not text:
+        return []
+    t = re.sub(r"<li[^>]*>", "\n• ", text)
+    t = re.sub(r"</?(p|ul|ol)[^>]*>", "\n\n", t)
+    t = html.unescape(re.sub(r"<[^>]+>", "", t))
+    out = []
+    for block in re.split(r"\n\s*\n", t):
+        merged = []
+        for line in block.split("\n"):
+            line = re.sub(r"\s+", " ", line).strip()
+            if not line:
+                continue
+            if line.startswith("• ") or not merged:
+                merged.append(line)
+            else:
+                merged[-1] += " " + line
+        if merged:
+            out.append("\n".join(merged))
+    return out
+
+
+def human(n):
+    """Sizes the way the rest of Halcyon counts them: 1 GB = 10^9 bytes."""
+    for unit, div in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if n >= div:
+            v = n / div
+            return f"{v:.1f} {unit}" if v < 100 else f"{v:.0f} {unit}"
+    return f"{n} bytes"
+
+
+def short_version(v):
+    v = re.sub(r"^\d+:", "", v or "")
+    return re.split(r"[-+~]", v)[0] if v else ""
+
+
+def category_label(categories):
+    for cat, name in CATEGORY_LABELS:
+        if cat in categories:
+            return name
+    return "Apps"
+
+
+def rounded_rect(cr, x, y, w, h, r):
+    r = min(r, w / 2, h / 2)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+def accent_rgba(widget):
+    ctx = widget.get_style_context()
+    try:
+        found, color = ctx.lookup_color("hc_accent")
+        if found:
+            return color.red, color.green, color.blue
+    except (TypeError, ValueError):
+        pass
+    return 0.04, 0.48, 1.0
+
+
+def ellipsized(text, css, chars=None, lines=1):
+    lbl = hc.label(text, css)
+    lbl.set_ellipsize(Pango.EllipsizeMode.END)
+    if lines > 1:
+        lbl.set_line_wrap(True)
+        lbl.set_lines(lines)
+    if chars:
+        lbl.set_max_width_chars(chars)
+    return lbl
+
+
+def wrapped(text, css, chars=90):
+    lbl = hc.label(text, css, wrap=True)
+    lbl.set_max_width_chars(chars)
+    return lbl
+
+
+def gradient(widget, colors, fallback=("#5b8def", "#7b4fd6")):
+    c = [x for x in (colors or []) if isinstance(x, str) and COLOR_RE.match(x)][:2]
+    if len(c) < 2:
+        c = list(fallback)
+    prov = Gtk.CssProvider()
+    prov.load_from_data(f"* {{ background-image: linear-gradient(135deg, {c[0]}, {c[1]}); }}".encode())
+    widget.get_style_context().add_provider(prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
+
+
+class WorkQueue:
+    """A few daemon threads taking jobs newest first (what was just scrolled into view loads
+    before what scrolled past). Daemon threads never hold up quitting."""
+
+    def __init__(self, threads):
+        self.q = queue.LifoQueue()
+        self.threads = threads
+        self.started = False
+
+    def submit(self, fn, *args):
+        if not self.started:
+            self.started = True
+            for _ in range(self.threads):
+                threading.Thread(target=self._run, daemon=True).start()
+        self.q.put((fn, args))
+
+    def _run(self):
+        while True:
+            fn, args = self.q.get()
+            try:
+                fn(*args)
+            except Exception:  # noqa: BLE001 - one bad image must not kill the worker
+                traceback.print_exc()
+            del fn, args   # nothing of a job may outlive it in this thread
+
+
+# Worker threads never hold widgets (their last unref would finalize GTK objects off the main
+# thread). They get a token instead, looked up again on the main thread.
+_widgets = {}
+_next_token = [0]
+
+
+def widget_token(w):
+    """Main thread: a plain int standing for w until w is destroyed."""
+    _next_token[0] += 1
+    token = _next_token[0]
+    _widgets[token] = w
+    w.connect("destroy", lambda *_: _widgets.pop(token, None))
+    return token
+
+
+def token_widget(token):
+    """Main thread: the widget for a token, or None once it's gone."""
+    return _widgets.get(token)
+
+
+ICON_WORK = WorkQueue(2)
+NET_WORK = WorkQueue(3)
+
+
+# ---------------------------------------------------------------- catalog
+
+_appstream = []
+
+
+def appstream():
+    """The AppStream module, imported on first use (in the loader thread), or None."""
+    if not _appstream:
+        try:
+            gi.require_version("AppStream", "1.0")
+            from gi.repository import AppStream
+            _appstream.append(AppStream)
+        except (ValueError, ImportError):
+            _appstream.append(None)
+    return _appstream[0]
+
+
+class AppEntry:
+    """One app in the store. Cheap fields are read while the catalog loads; the rest (description,
+    screenshots, releases) come from the AppStream component when its page opens."""
+
+    __slots__ = ("id", "name", "summary", "developer", "pkg", "flatpak", "source", "categories", "keywords",
+                 "icons", "stock", "desktop_id", "component", "haystack", "quality")
+
+    def __init__(self, cid, name, summary="", pkg="", flatpak=""):
+        self.id, self.name, self.summary = cid, name, summary
+        self.pkg, self.flatpak = pkg, flatpak
+        self.source = "flathub" if flatpak else "debian"
+        self.developer, self.desktop_id = "", ""
+        self.categories, self.keywords = set(), []
+        self.icons, self.stock = [], []  # icons: [(pixels, [paths])]
+        self.component = None
+        self.haystack = ""
+        self.quality = 0
+
+    @property
+    def key(self):
+        return f"flatpak:{self.flatpak}" if self.flatpak else f"deb:{self.pkg}"
+
+
+def icon_info(AS, comp, source, origin):
+    kinds = getattr(AS, "IconKind", None)
+    cached, stock_kind, remote = (getattr(kinds, n, object()) for n in ("CACHED", "STOCK", "REMOTE"))
+    files, stock = [], []
+    for ic in to_list(call(comp, "get_icons")):
+        kind = call(ic, "get_kind")
+        name = call(ic, "get_name", default="")
+        fname = call(ic, "get_filename", default="")
+        w = call(ic, "get_width", default=0) or 0
+        h = call(ic, "get_height", default=0) or w
+        s = call(ic, "get_scale", default=1) or 1
+        if kind == stock_kind:
+            if name:
+                stock.append(name)
+            continue
+        if kind == remote:
+            continue
+        paths = []
+        if fname and os.path.isabs(fname):
+            paths.append(fname)
+        if kind == cached and name and w:
+            sub = f"{w}x{h}" + (f"@{s}" if s > 1 else "")
+            if source == "flathub":
+                paths.append(os.path.join(FLATHUB_DIR, "icons", sub, name))
+            else:
+                if origin:
+                    paths += [os.path.join(root, origin, sub, name) for root in ICON_ROOTS]
+                paths += ["glob:" + os.path.join(root, "*", sub, name) for root in ICON_ROOTS[:2]]
+        if paths:
+            files.append(((w or 64) * s, paths))
+    return files, stock
+
+
+def make_entry(AS, comp, flathub, force_flathub=False):
+    desktop = getattr(getattr(AS, "ComponentKind", None), "DESKTOP_APP", None)
+    if desktop is not None and call(comp, "get_kind") != desktop:
+        return None
+    cid = call(comp, "get_id", default="")
+    name = call(comp, "get_name", default="")
+    if not cid or not name:
+        return None
+    origin = call(comp, "get_origin", default="")
+    flatpak = ""
+    bundle_kind = getattr(getattr(AS, "BundleKind", None), "FLATPAK", None)
+    if bundle_kind is not None:
+        bundle = call(comp, "get_bundle", bundle_kind)
+        if bundle is not None:
+            parts = call(bundle, "get_id", default="").split("/")
+            flatpak = parts[1] if len(parts) >= 2 else parts[0]
+    if not flatpak and (force_flathub or origin == "flathub"):
+        flatpak = cid[:-8] if cid.endswith(".desktop") else cid
+    pkg = ""
+    if flatpak:
+        if not flathub or not FLATPAK_RE.match(flatpak):
+            return None
+    else:
+        pkg = call(comp, "get_pkgname", default="") or next(iter(to_list(call(comp, "get_pkgnames"))), "")
+        if not pkg or not DEB_RE.match(pkg) or pkg.startswith("halcyon"):
+            return None
+    app = AppEntry(cid, name, call(comp, "get_summary", default=""), pkg, flatpak)
+    app.component = comp
+    app.categories = set(c for c in to_list(call(comp, "get_categories")) if isinstance(c, str))
+    app.keywords = [k for k in to_list(call(comp, "get_keywords")) if isinstance(k, str)]
+    dev = call(comp, "get_developer")
+    app.developer = (call(dev, "get_name", default="") if dev is not None and not isinstance(dev, str) else dev or "") \
+        or call(comp, "get_developer_name", default="")
+    launch_kind = getattr(getattr(AS, "LaunchableKind", None), "DESKTOP_ID", None)
+    if launch_kind is not None:
+        entries = to_list(call(call(comp, "get_launchable", launch_kind), "get_entries"))
+        app.desktop_id = entries[0] if entries and isinstance(entries[0], str) else ""
+    app.icons, app.stock = icon_info(AS, comp, app.source, origin)
+    has_shots = bool(to_list(call(comp, "get_screenshots_all") or call(comp, "get_screenshots")))
+    app.quality = (2 if app.icons else 0) + (1 if app.summary else 0) + (1 if has_shots else 0)
+    app.haystack = "\n".join([name, app.summary, " ".join(app.keywords), pkg or flatpak, cid]).lower()
+    return app
+
+
+def parse_flathub_file(AS):
+    """Fallback when the pool didn't pick up Flathub's catalog: read appstream.xml(.gz) directly."""
+    path = next((p for p in (os.path.join(FLATHUB_DIR, "appstream.xml.gz"), os.path.join(FLATHUB_DIR, "appstream.xml"))
+                 if os.path.exists(p)), None)
+    if path is None or not hasattr(AS, "Metadata"):
+        return []
+    md = AS.Metadata()
+    style = getattr(getattr(AS, "FormatStyle", None), "CATALOG", None)
+    if style is not None:
+        call(md, "set_format_style", style)
+    xml = getattr(getattr(AS, "FormatKind", None), "XML", None)
+    try:
+        md.parse_file(Gio.File.new_for_path(path), xml)
+    except Exception:  # noqa: BLE001 - try the other ways AppStream versions accept data
+        try:
+            opener = gzip.open if path.endswith(".gz") else open
+            with opener(path, "rt", errors="replace") as f:
+                data = f.read()
+        except OSError:
+            return []
+        for args in ((data, -1, xml), (data, xml)):
+            try:
+                md.parse_data(*args)
+                break
+            except Exception:  # noqa: BLE001
+                continue
+    return to_list(call(md, "get_components"))
+
+
+def build_entries(flathub):
+    """Read the AppStream catalog (worker thread). Returns (entries, error text)."""
+    AS = appstream()
+    if AS is None:
+        return [], "AppStream isn't available."
+    comps = []
+    try:
+        pool = AS.Pool()
+        flags = getattr(AS, "PoolFlags", None)
+        load_flatpak = getattr(flags, "LOAD_FLATPAK", None)
+        drop = [getattr(flags, "LOAD_OS_DESKTOP_FILES", None)] + ([] if flathub else [load_flatpak])
+        for flag in drop:
+            if flag is not None:
+                call(pool, "remove_flags", flag)
+        pool_reads_flatpak = False
+        try:
+            pool_reads_flatpak = bool(load_flatpak is not None and (int(pool.get_flags()) & int(load_flatpak)))
+        except Exception:  # noqa: BLE001
+            pass
+        if flathub and not pool_reads_flatpak and os.path.isdir(FLATHUB_DIR) and hasattr(pool, "add_extra_data_location"):
+            style = getattr(getattr(AS, "FormatStyle", None), "CATALOG", None)
+            try:
+                pool.add_extra_data_location(FLATHUB_DIR, style)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            pool.load(None)
+        except TypeError:
+            pool.load()
+        except Exception:  # noqa: BLE001 - a partly loaded pool is still useful
+            traceback.print_exc()
+        kind = getattr(getattr(AS, "ComponentKind", None), "DESKTOP_APP", None)
+        box = pool.get_components_by_kind(kind) if kind is not None and hasattr(pool, "get_components_by_kind") \
+            else pool.get_components()
+        comps = to_list(box)
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+    found = {}
+
+    def add(comp, force=False):
+        try:
+            app = make_entry(AS, comp, flathub, force)
+        except Exception:  # noqa: BLE001 - skip the odd broken component
+            return
+        if app is None:
+            return
+        key = (app.id[:-8] if app.id.endswith(".desktop") else app.id).lower()
+        old = found.get(key)
+        if old is None or (old.source == "flathub" and app.source == "debian") or \
+                (old.source == app.source and app.quality > old.quality):
+            found[key] = app
+    for comp in comps:
+        add(comp)
+    if flathub and not any(a.flatpak for a in found.values()):
+        for comp in parse_flathub_file(AS):
+            add(comp, True)
+    return list(found.values()), ""
+
+
+def load_featured():
+    try:
+        with open(FEATURED) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+class Catalog:
+    """Every app the store knows about, what's installed, and lookups over them."""
+
+    def __init__(self):
+        self.apps = []
+        self.by_id, self.by_lower, self.by_pkg, self.by_flatpak = {}, {}, {}, {}
+        self.ready = False
+        self.flatpak = hc.have("flatpak")
+        self.flathub = False
+        self.error = ""
+        self.both_sources = set()   # names offered by both Debian and Flathub
+        self.debs, self.flatpaks = set(), set()
+        self.featured = load_featured()
+
+    # ---- worker thread
+    def build(self):
+        flathub = self.detect_flathub()
+        self.refresh_installed()
+        entries, error = build_entries(flathub)
+        return flathub, entries, error
+
+    def detect_flathub(self):
+        if not self.flatpak:
+            return False
+        return "flathub" in hc.run("flatpak", "remotes", "--system", "--columns=name", timeout=10).split()
+
+    def refresh_installed(self):
+        out = hc.run("dpkg-query", "-W", "-f=${Package}\t${db:Status-Abbrev}\n", timeout=30)
+        debs = set()
+        for line in out.splitlines():
+            pkg, _, status = line.partition("\t")
+            if status[1:2] == "i":
+                debs.add(pkg.strip())
+        self.debs = debs
+        if self.flatpak:
+            out = hc.run("flatpak", "list", "--app", "--system", "--columns=application", timeout=15)
+            self.flatpaks = set(out.split())
+
+    # ---- main thread
+    def apply(self, result):
+        self.flathub, entries, self.error = result
+        self.apps = sorted(entries, key=lambda a: a.name.lower())
+        deb_names = {a.name.lower() for a in self.apps if not a.flatpak}
+        self.both_sources = {a.name.lower() for a in self.apps if a.flatpak and a.name.lower() in deb_names}
+        self.by_id = {a.id: a for a in self.apps}
+        self.by_lower = {}
+        for a in self.apps:
+            base = a.id[:-8] if a.id.endswith(".desktop") else a.id
+            self.by_lower.setdefault(base.lower(), a)
+        self.by_pkg = {}
+        for a in self.apps:
+            if a.pkg:
+                self.by_pkg.setdefault(a.pkg, a)
+        self.by_flatpak = {a.flatpak: a for a in self.apps if a.flatpak}
+        self.ready = True
+
+    def is_installed(self, app):
+        return app.flatpak in self.flatpaks if app.flatpak else app.pkg in self.debs
+
+    def resolve(self, ref, source=None):
+        """An app from a reference like "org.gimp.GIMP" or "org.gimp.GIMP|gimp" (id, then packages)."""
+        cid, *pkgs = [p.strip() for p in str(ref).split("|")]
+        base = cid[:-8] if cid.endswith(".desktop") else cid
+        app = None
+        if pkgs and source != "flathub":
+            # a named Debian package wins: ids differ between Debian and Flathub for many apps
+            app = next((self.by_pkg[p] for p in pkgs if p in self.by_pkg), None)
+        app = app or self.by_id.get(cid) or self.by_lower.get(base.lower()) or self.by_flatpak.get(base)
+        if app is None:
+            for p in pkgs or [base.rsplit(".", 1)[-1].lower()]:
+                app = self.by_pkg.get(p)
+                if app:
+                    break
+        if app is not None and source and app.source != source:
+            return None
+        return app
+
+    def resolve_all(self, refs, source=None, skip=()):
+        out, seen = [], set(skip)
+        for ref in refs or []:
+            app = self.resolve(ref, source)
+            if app is not None and app.id not in seen:
+                seen.add(app.id)
+                out.append(app)
+        return out
+
+    def ranked(self, apps):
+        return sorted(apps, key=lambda a: (-a.quality, a.name.lower()))
+
+    def in_categories(self, cats):
+        return self.ranked(a for a in self.apps if a.categories & cats)
+
+    def installed(self):
+        return [a for a in self.apps if self.is_installed(a)]
+
+    def search(self, query):
+        q = query.lower().strip()
+        terms = q.split()
+        hits = []
+        for a in self.apps:
+            if not all(t in a.haystack for t in terms):
+                continue
+            n = a.name.lower()
+            score = 0 if n == q else 1 if n.startswith(q) else 2 if q in n else \
+                3 if any(q in k.lower() for k in a.keywords) else 4 if q in a.summary.lower() else 5
+            hits.append((score, -a.quality, n, a))
+        hits.sort(key=lambda h: h[:3])
+        return [h[3] for h in hits]
+
+    def details(self, app):
+        """The slower fields of an app, read from its AppStream component (main thread, in memory)."""
+        AS = appstream()
+        comp = app.component
+        d = {"paragraphs": [], "shots": [], "release": None, "license": "", "homepage": ""}
+        if comp is None or AS is None:
+            return d
+        try:
+            d["paragraphs"] = markup_to_paragraphs(call(comp, "get_description", default=""))
+        except Exception:  # noqa: BLE001
+            pass
+        video = getattr(getattr(AS, "ScreenshotMediaKind", None), "VIDEO", object())
+        for shot in to_list(call(comp, "get_screenshots_all") or call(comp, "get_screenshots"))[:8]:
+            if call(shot, "get_media_kind") == video:
+                continue
+            url = pick_image(to_list(call(shot, "get_images_all") or call(shot, "get_images")))
+            if url:
+                d["shots"].append(url)
+        rels = to_list(call(call(comp, "get_releases_plain"), "get_entries")) or to_list(call(comp, "get_releases"))
+        if rels:
+            rel = max(rels, key=lambda r: call(r, "get_timestamp", default=0) or 0)
+            d["release"] = {"version": call(rel, "get_version", default=""),
+                            "time": call(rel, "get_timestamp", default=0) or 0,
+                            "notes": markup_to_paragraphs(call(rel, "get_description", default=""))}
+        d["license"] = call(comp, "get_project_license", default="")
+        home = getattr(getattr(AS, "UrlKind", None), "HOMEPAGE", None)
+        if home is not None:
+            d["homepage"] = call(comp, "get_url", home, default="")
+        return d
+
+
+def pick_image(images, scale=2):
+    """The screenshot image closest to (but not below) the size we show, else the largest."""
+    want = SHOT_HEIGHT * scale
+    best, best_key = None, None
+    for img in images:
+        url = call(img, "get_url", default="")
+        if not url.startswith(("https://", "http://")):
+            continue
+        h = call(img, "get_height", default=0) or 0
+        key = (0, h) if h >= want else (1, -h)
+        if best_key is None or key < best_key:
+            best, best_key = url, key
+    return best
+
+
+def package_extra(app, installed):
+    """Size and version from apt or flatpak (worker thread; flatpak may ask the network)."""
+    size, version = "", ""
+    if app.pkg:
+        for line in hc.run("apt-cache", "show", "--no-all-versions", app.pkg, timeout=10).splitlines():
+            if line.startswith("Installed-Size:"):
+                try:
+                    size = human(int(line.split(":", 1)[1].strip()) * 1024)
+                except ValueError:
+                    pass
+            elif line.startswith("Version:"):
+                version = short_version(line.split(":", 1)[1].strip())
+    elif app.flatpak and hc.have("flatpak"):
+        out = hc.run("flatpak", "info", "--system", app.flatpak, timeout=10) if installed else \
+            hc.run("flatpak", "remote-info", "--system", "flathub", app.flatpak, timeout=20)
+        for line in out.splitlines():
+            key, _, val = line.strip().partition(":")
+            if key in ("Installed", "Installed size") and not size:
+                size = val.strip().replace("\u00a0", " ")
+            elif key == "Version" and not version:
+                version = val.strip()
+    return size, version
+
+
+def removal_protected(pkg):
+    """Would removing pkg take Halcyon itself or a package the system needs (worker thread)?
+    The same check store-helper refuses on, run unprivileged as a simulation."""
+    out = hc.run("apt-get", "-s", "-q", "remove", pkg, timeout=20)
+    removed = [m.group(1).split(":", 1)[0] for m in re.finditer(r"^Remv (\S+)", out, re.M)]
+    if not removed:
+        return False
+    if "halcyon-desktop" in removed:
+        return True
+    info = hc.run("dpkg-query", "-W", "-f=${Package}\t${Essential}\t${Priority}\n", *sorted(set(removed)),
+                  timeout=10)
+    return any(len(f) == 3 and (f[1].strip() == "yes" or f[2].strip() == "required")
+               for f in (line.split("\t") for line in info.splitlines()))
+
+
+def launch_app(app, display):
+    ctx = display.get_app_launch_context() if display is not None else None
+    ids = [app.desktop_id, f"{app.flatpak}.desktop" if app.flatpak else "",
+           app.id if app.id.endswith(".desktop") else app.id + ".desktop"]
+    for d in ids:
+        if not d:
+            continue
+        try:
+            info = Gio.DesktopAppInfo.new(d)
+        except TypeError:
+            info = None
+        if info is not None:
+            try:
+                if info.launch([], ctx):
+                    return True
+            except GLib.Error:
+                pass
+    if app.flatpak and hc.have("flatpak"):
+        hc.spawn("flatpak", "run", app.flatpak)
+        return True
+    if app.pkg:
+        for f in hc.run("dpkg", "-L", app.pkg).splitlines():
+            if not (f.startswith("/usr/share/applications/") and f.endswith(".desktop")):
+                continue
+            try:
+                info = Gio.DesktopAppInfo.new_from_filename(f)
+            except TypeError:
+                info = None
+            if info is not None and info.should_show():
+                try:
+                    if info.launch([], ctx):
+                        return True
+                except GLib.Error:
+                    pass
+    return False
+
+
+# ---------------------------------------------------------------- icons and screenshots
+
+def find_icon_file(app, px):
+    ordered = sorted(app.icons, key=lambda t: (t[0] < px, abs(t[0] - px)))
+    for _size, paths in ordered:
+        for p in paths:
+            if p.startswith("glob:"):
+                hits = glob.glob(p[5:])
+                if hits:
+                    return hits[0]
+            elif os.path.exists(p):
+                return p
+    return None
+
+
+class Icons:
+    """App icons, loaded off the main thread and kept as pixbufs at the size the screen needs."""
+    cache = {}
+    stock_cache = {}
+
+    @classmethod
+    def request(cls, image):
+        app, size = image.app, image.size
+        scale = max(1, image.get_scale_factor())
+        px = size * scale
+        key = (app.source, app.id, px)
+        pb = cls.cache.get(key, cls)   # cls: not cached (None is a cached "no icon")
+        if pb is not cls:
+            cls.apply(image, pb, scale)
+        elif not app.icons:
+            cls.apply(image, None, scale)
+        else:
+            ICON_WORK.submit(cls.load, widget_token(image), app, key, px, scale)
+
+    @classmethod
+    def load(cls, token, app, key, px, scale):
+        """Worker thread: only reads files; the cache is touched on the main thread."""
+        pb = None
+        path = find_icon_file(app, px)
+        if path:
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, px, px, True)
+            except GLib.Error:
+                pb = None
+        GLib.idle_add(cls.loaded, token, key, pb, scale)
+
+    @classmethod
+    def loaded(cls, token, key, pb, scale):
+        if len(cls.cache) > 800:
+            cls.cache.clear()
+        cls.cache[key] = pb
+        image = token_widget(token)
+        if image is not None:
+            cls.apply(image, pb, scale)
+        return False
+
+    @classmethod
+    def apply(cls, image, pb, scale):
+        if not image.alive:
+            return False
+        surface = Gdk.cairo_surface_create_from_pixbuf(pb, scale, None) if pb is not None else \
+            cls.stock(image.app, image.size, scale)
+        if surface is not None:
+            image.set_from_surface(surface)
+        return False
+
+    @classmethod
+    def stock(cls, app, size, scale):
+        theme = Gtk.IconTheme.get_default()
+        for name in app.stock + [app.pkg, app.flatpak, "application-x-executable"]:
+            if not name or not theme.has_icon(name):
+                continue
+            key = (name, size, scale)
+            if key not in cls.stock_cache:
+                try:
+                    cls.stock_cache[key] = theme.load_surface(name, size, scale, None, Gtk.IconLookupFlags.FORCE_SIZE)
+                except GLib.Error:
+                    continue
+            return cls.stock_cache[key]
+        return None
+
+
+class AppIcon(Gtk.Image):
+    def __init__(self, app, size):
+        super().__init__()
+        self.app, self.size, self.alive = app, size, True
+        self.set_size_request(size, size)
+        self.set_valign(Gtk.Align.CENTER)
+        self.connect("destroy", self._gone)
+        Icons.request(self)
+
+    def _gone(self, *_):
+        self.alive = False
+
+
+def fetch(url):
+    """A screenshot from the cache, downloading it first if needed (worker thread). None offline."""
+    if not url.startswith(("https://", "http://")):
+        return None
+    path = os.path.join(SHOTS, hashlib.sha1(url.encode()).hexdigest())
+    try:
+        if os.path.getsize(path) > 0:
+            return path
+    except OSError:
+        pass
+    try:
+        os.makedirs(SHOTS, exist_ok=True)
+        req = urllib.request.Request(url, headers={"User-Agent": f"Halcyon-Store/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = r.read(SHOT_MAX_BYTES + 1)
+        if not data or len(data) > SHOT_MAX_BYTES:
+            return None
+        tmp = f"{path}.{os.getpid()}.part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+        return path
+    except Exception:  # noqa: BLE001 - offline, timeouts, odd servers: just no screenshot
+        return None
+
+
+def prune_screenshots():
+    cutoff = time.time() - SHOT_MAX_AGE
+    for p in glob.glob(os.path.join(SHOTS, "*")):
+        try:
+            if os.path.getmtime(p) < cutoff:
+                os.remove(p)
+        except OSError:
+            pass
+
+
+class ScreenshotView(Gtk.DrawingArea):
+    """A rounded screenshot: a soft placeholder until the picture arrives, hidden if it can't."""
+
+    def __init__(self, url, on_fail):
+        super().__init__()
+        self.surface, self.lw, self.lh, self.alive = None, 1, 1, True
+        self.on_fail = on_fail
+        self.set_size_request(SHOT_HEIGHT * 16 // 10, SHOT_HEIGHT)
+        self.connect("draw", self.on_draw)
+        self.connect("destroy", self._gone)
+        scale = max(1, self.get_scale_factor())
+        NET_WORK.submit(ScreenshotView.load, widget_token(self), url, scale)
+
+    def _gone(self, *_):
+        self.alive = False
+
+    @staticmethod
+    def load(token, url, scale):
+        """Worker thread."""
+        path = fetch(url)
+        pb = None
+        if path:
+            h = SHOT_HEIGHT * scale
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, h * 3, h, True)
+            except GLib.Error:
+                pb = None
+        GLib.idle_add(ScreenshotView.deliver, token, pb, scale)
+
+    @staticmethod
+    def deliver(token, pb, scale):
+        view = token_widget(token)
+        if view is not None:
+            view.loaded(pb, scale)
+        return False
+
+    def loaded(self, pb, scale):
+        if not self.alive:
+            return False
+        if pb is None:
+            self.hide()
+            self.on_fail()
+            return False
+        self.surface = Gdk.cairo_surface_create_from_pixbuf(pb, scale, None)
+        self.lw, self.lh = pb.get_width() / scale, pb.get_height() / scale
+        self.set_size_request(max(1, round(SHOT_HEIGHT * self.lw / self.lh)), SHOT_HEIGHT)
+        self.queue_draw()
+        return False
+
+    def on_draw(self, _w, cr):
+        w, h = self.get_allocated_width(), self.get_allocated_height()
+        rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, 10)
+        cr.clip()
+        if self.surface is None:
+            ctx = self.get_style_context()
+            fg = ctx.get_color(ctx.get_state())
+            cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.07)
+            cr.paint()
+            return False
+        cr.scale(w / self.lw, h / self.lh)
+        cr.set_source_surface(self.surface, 0, 0)
+        cr.paint()
+        return False
+
+
+# ---------------------------------------------------------------- installs
+
+def run_command(cmd, progress):
+    """Run a root helper and follow its stdout. Returns (ok, error text, cancelled)."""
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                text=True, bufsize=1, errors="replace")
+    except OSError as e:
+        return False, str(e), False
+    error, tail = "", []
+    for raw in proc.stdout:
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("progress:"):
+            _, pct, text = (line.split(":", 2) + ["", ""])[:3]
+            try:
+                n = int(pct)
+            except ValueError:
+                n = -1
+            progress(n / 100 if n >= 0 else -1.0, text)
+        elif line.startswith(("dlstatus:", "pmstatus:")):  # updates-check speaks apt's own status lines
+            parts = line.split(":", 3)
+            try:
+                progress(min(1.0, float(parts[2]) / 100), parts[3] if len(parts) > 3 else "")
+            except (IndexError, ValueError):
+                pass
+        elif line.startswith("error:"):
+            error = line[6:].strip() or error
+        elif line != "done":
+            tail = (tail + [line])[-3:]
+    code = proc.wait()
+    if code == 0:
+        return True, "", False
+    if code == 126 and not error:  # the password prompt was dismissed
+        return False, "", True
+    if code == 127 and not error:
+        error = "You aren't allowed to make this change. Ask an administrator of this computer."
+    return False, error or "\n".join(tail) or f"The installer stopped unexpectedly (code {code}).", False
+
+
+class Jobs:
+    """Root jobs (installs, removals, update checks), one at a time so apt never fights itself.
+    Buttons watch a job's key to show its progress; the window hears when any job finishes."""
+
+    def __init__(self, catalog):
+        self.catalog = catalog
+        self.states, self.watchers, self.listeners = {}, {}, []
+        self.q = queue.Queue()
+        self.thread = None
+
+    def state(self, key):
+        return self.states.get(key)
+
+    def busy(self):
+        return bool(self.states)
+
+    def watch(self, key, cb):
+        self.watchers.setdefault(key, []).append(cb)
+
+    def unwatch(self, key, cb):
+        cbs = self.watchers.get(key, [])
+        if cb in cbs:
+            cbs.remove(cb)
+
+    def notify(self, key):
+        for cb in list(self.watchers.get(key, ())):
+            cb()
+
+    def start(self, key, cmd, done=None):
+        if key in self.states:
+            return False
+        self.states[key] = (-1.0, "Waiting…")
+        self.notify(key)
+        self.q.put((key, cmd, done))
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._work, daemon=True)
+            self.thread.start()
+        return True
+
+    def _work(self):
+        while True:
+            key, cmd, done = self.q.get()
+            last = [None]
+
+            def progress(frac, text, key=key):
+                rounded = (round(frac, 2), text)
+                if rounded != last[0]:
+                    last[0] = rounded
+                    GLib.idle_add(self._progress, key, frac, text)
+            if cmd[1:2] == [HELPER] and not os.path.exists(HELPER):
+                result = (False, "The Store's installer is missing from this computer.", False)
+            else:
+                result = run_command(cmd, progress)
+            self.catalog.refresh_installed()
+            GLib.idle_add(self._finish, key, result, done)
+            del done, cmd, progress   # the callback holds the window: never keep it in this thread
+
+    def _progress(self, key, frac, text):
+        if key in self.states:
+            self.states[key] = (frac, text)
+            self.notify(key)
+        return False
+
+    def _finish(self, key, result, done):
+        self.states.pop(key, None)
+        self.notify(key)
+        ok, err, cancelled = result
+        if done is not None:
+            done(ok, err, cancelled)
+        for cb in list(self.listeners):
+            cb(key, ok)
+        return False
+
+
+def helper(*args):
+    return ["pkexec", HELPER, *args]
+
+
+# ---------------------------------------------------------------- widgets
+
+class ProgressRing(Gtk.DrawingArea):
+    """The circular progress shown in place of GET: a ring that fills, or spins when the
+    helper can't say how far along it is."""
+
+    def __init__(self, size):
+        super().__init__()
+        self.fraction, self.angle, self.timer = -1.0, 0.0, 0
+        self.set_size_request(size, size)
+        self.set_valign(Gtk.Align.CENTER)
+        self.connect("draw", self.on_draw)
+        self.connect("map", self._sync_timer)
+        self.connect("unmap", self._stop)
+        self.connect("destroy", self._stop)
+
+    def set_progress(self, fraction, text):
+        self.fraction = fraction
+        self.set_tooltip_text(text or None)
+        self._sync_timer()
+        self.queue_draw()
+
+    def _sync_timer(self, *_):
+        if self.fraction < 0 and self.get_mapped():
+            if not self.timer:
+                self.timer = GLib.timeout_add(40, self._tick)
+        else:
+            self._stop()
+
+    def _stop(self, *_):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+
+    def _tick(self):
+        self.angle = (self.angle + 0.25) % (2 * math.pi)
+        self.queue_draw()
+        return True
+
+    def on_draw(self, _w, cr):
+        w, h = self.get_allocated_width(), self.get_allocated_height()
+        r = min(w, h) / 2 - 2.5
+        cx, cy = w / 2, h / 2
+        ctx = self.get_style_context()
+        fg = ctx.get_color(ctx.get_state())
+        cr.set_line_width(2.5)
+        cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.15)
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.stroke()
+        cr.set_source_rgb(*accent_rgba(self))
+        if cairo is not None:
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        if self.fraction < 0:
+            start, end = self.angle, self.angle + math.pi * 0.6
+        else:
+            start = -math.pi / 2
+            end = start + 2 * math.pi * max(0.02, min(1.0, self.fraction))
+        cr.arc(cx, cy, r, start, end)
+        cr.stroke()
+        return False
+
+
+class JobButton(Gtk.Stack):
+    """A pill button that turns into a progress ring while its job runs."""
+
+    def __init__(self, win, key, label="", classes=("store-get",), ring=26):
+        super().__init__()
+        self.win, self.key, self.text = win, key, label
+        self.set_hhomogeneous(False)
+        self.set_vhomogeneous(False)
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_halign(Gtk.Align.END)
+        self.button = Gtk.Button(label=label)
+        hc.add_class(self.button, *classes)
+        self.button.connect("clicked", lambda *_: self.activate_job())
+        self.ring = ProgressRing(ring)
+        holder = Gtk.Box(halign=Gtk.Align.CENTER)
+        holder.pack_start(self.ring, False, False, 0)
+        self.add_named(self.button, "button")
+        self.add_named(holder, "ring")
+        self.button.show()
+        holder.show_all()
+        win.jobs.watch(key, self.sync)
+        self.connect("destroy", lambda *_: win.jobs.unwatch(key, self.sync))
+        self.sync()
+
+    def label_text(self):
+        return self.text
+
+    def activate_job(self):
+        pass
+
+    def sync(self):
+        st = self.win.jobs.state(self.key)
+        if st:
+            self.ring.set_progress(*st)
+            self.set_visible_child_name("ring")
+        else:
+            self.button.set_label(self.label_text())
+            self.set_visible_child_name("button")
+
+
+class InstallButton(JobButton):
+    """GET / OPEN, with the ring while installing or removing."""
+
+    def __init__(self, win, app, large=False):
+        self.app = app
+        super().__init__(win, app.key, "GET", ("store-get", "store-large") if large else ("store-get",),
+                         30 if large else 26)
+
+    def label_text(self):
+        return "OPEN" if self.win.catalog.is_installed(self.app) else "GET"
+
+    def activate_job(self):
+        if self.win.catalog.is_installed(self.app):
+            self.win.open_app(self.app)
+        else:
+            self.win.install(self.app)
+
+
+class AppRow(Gtk.Box):
+    def __init__(self, win, app, icon_size=56, button=True, caption=None):
+        super().__init__(spacing=12)
+        self.app = app
+        hc.add_class(self, "store-row")
+        self.set_size_request(250, -1)
+        self.pack_start(AppIcon(app, icon_size), False, False, 0)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        col.pack_start(ellipsized(app.name, "store-app-name", 28), False, False, 0)
+        text = caption if caption is not None else app.summary
+        if caption is None and app.flatpak and app.name.lower() in win.catalog.both_sources:
+            text = f"Flathub · {text}" if text else "Flathub"
+        if text:
+            col.pack_start(ellipsized(text, "store-app-summary", 34, lines=2), False, False, 0)
+        self.pack_start(col, True, True, 0)
+        if button:
+            self.pack_end(InstallButton(win, app), False, False, 0)
+
+
+class AppGrid(Gtk.Box):
+    """Rows of apps, a few columns wide like the Mac's shelves; long lists grow by "Show More"."""
+
+    def __init__(self, win, apps, limit=None, columns=3, page=48, row=None):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.win, self.apps, self.shown = win, list(apps), 0
+        self.limited, self.page = limit is not None, limit or page
+        self.row = row or (lambda a: AppRow(win, a))
+        self.flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                                max_children_per_line=columns, min_children_per_line=1,
+                                column_spacing=28, row_spacing=0, activate_on_single_click=True)
+        self.flow.set_valign(Gtk.Align.START)
+        hc.add_class(self.flow, "store-grid")
+        self.flow.connect("child-activated", self.on_activate)
+        self.pack_start(self.flow, False, False, 0)
+        self.more = Gtk.Button(label="Show More", halign=Gtk.Align.CENTER)
+        self.more.set_no_show_all(True)
+        self.more.connect("clicked", lambda *_: self.add_more())
+        self.pack_start(self.more, False, False, 6)
+        self.add_more()
+
+    def on_activate(self, _flow, child):
+        app = getattr(child.get_child(), "app", None)
+        if app is not None:
+            self.win.show_detail(app)
+
+    def add_more(self):
+        chunk = self.apps[self.shown:self.shown + self.page]
+        for a in chunk:
+            self.flow.add(self.row(a))
+        self.shown += len(chunk)
+        self.flow.show_all()
+        self.more.set_visible(not self.limited and self.shown < len(self.apps))
+
+
+def page_box(title):
+    scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+    hc.add_class(box, "store-page")
+    if title:
+        box.pack_start(hc.label(title, "store-title"), False, False, 0)
+    scroll.add(box)
+    scroll.box = box
+    return scroll, box
+
+
+def separator():
+    return hc.add_class(Gtk.Box(), "store-sep")
+
+
+def section_header(title, action=None, action_label="See All"):
+    head = Gtk.Box(spacing=8)
+    head.pack_start(hc.label(title, "store-section-title"), False, False, 0)
+    if action is not None:
+        b = Gtk.Button(label=action_label, valign=Gtk.Align.CENTER)
+        hc.add_class(b, "store-link", "flat")
+        b.connect("clicked", lambda *_: action())
+        head.pack_end(b, False, False, 0)
+    return head
+
+
+def app_section(win, title, apps, shelf=9):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    box.pack_start(separator(), False, False, 0)
+    see_all = (lambda: win.show_list(title, apps)) if len(apps) > shelf else None
+    box.pack_start(section_header(title, see_all), False, False, 4)
+    box.pack_start(AppGrid(win, apps, limit=shelf), False, False, 0)
+    return box
+
+
+def featured_card(win, app, spec):
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    card.app = app
+    hc.add_class(card, "store-card")
+    gradient(card, spec.get("colors"))
+    card.set_size_request(340, 230)
+    top = Gtk.Box(spacing=16)
+    text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    eyebrow = hc.label(str(spec.get("eyebrow") or "FEATURED").upper(), "store-card-eyebrow")
+    eyebrow.set_opacity(0.8)
+    text.pack_start(eyebrow, False, False, 0)
+    text.pack_start(wrapped(str(spec.get("headline") or app.name), "store-card-headline", 22), False, False, 0)
+    blurb = str(spec.get("blurb") or app.summary)
+    if blurb:
+        text.pack_start(wrapped(blurb, "store-card-blurb", 34), False, False, 0)
+    top.pack_start(text, True, True, 0)
+    top.pack_end(AppIcon(app, 112), False, False, 0)
+    card.pack_start(top, True, True, 0)
+    bottom = Gtk.Box(spacing=10)
+    bottom.pack_start(AppIcon(app, 28), False, False, 0)
+    bottom.pack_start(ellipsized(app.name, "store-card-app", 30), True, True, 0)
+    bottom.pack_end(InstallButton(win, app), False, False, 0)
+    card.pack_end(bottom, False, False, 0)
+    return card
+
+
+def featured_cards(win, key):
+    specs = (win.catalog.featured.get("featured") or {}).get(key) or []
+    flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, max_children_per_line=2,
+                       min_children_per_line=1, column_spacing=18, row_spacing=18, activate_on_single_click=True)
+    hc.add_class(flow, "store-grid")
+    flow.connect("child-activated", lambda _f, ch: win.show_detail(ch.get_child().app))
+    count = 0
+    for spec in specs:
+        if not isinstance(spec, dict):
+            continue
+        app = win.catalog.resolve(spec.get("app", ""))
+        if app is not None:
+            flow.add(featured_card(win, app, spec))
+            count += 1
+    return flow if count else None
+
+
+def empty_state(icon, title, text, extra=None):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+    img = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.DIALOG)
+    img.set_pixel_size(80)
+    box.pack_start(img, False, False, 0)
+    box.pack_start(hc.label(title, "store-empty-title", xalign=0.5), False, False, 0)
+    if text:
+        t = wrapped(text, "store-caption", 60)
+        t.set_justify(Gtk.Justification.CENTER)
+        t.set_xalign(0.5)
+        box.pack_start(t, False, False, 0)
+    if extra is not None:
+        box.pack_start(extra, False, False, 10)
+    return box
+
+
+class FlathubBanner(Gtk.Box):
+    def __init__(self, win):
+        super().__init__(spacing=14)
+        hc.add_class(self, "store-banner")
+        theme = Gtk.IconTheme.get_default()
+        icon = next((n for n in ("flatpak", "application-x-flatpak", "system-software-install") if theme.has_icon(n)),
+                    "system-software-install")
+        img = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.DIALOG)
+        img.set_pixel_size(40)
+        self.pack_start(img, False, False, 0)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        col.pack_start(hc.label("Get more apps from Flathub", "store-banner-title"), False, False, 0)
+        col.pack_start(wrapped("Including popular apps like Spotify, Discord and Zoom. Flathub apps run in their own "
+                               "sandbox and update separately.", "store-banner-text", 70), False, False, 0)
+        self.pack_start(col, True, True, 0)
+        btn = JobButton(win, "flathub", "Turn On", ("suggested-action",))
+        btn.activate_job = win.enable_flathub
+        self.pack_end(btn, False, False, 0)
+
+
+# ---------------------------------------------------------------- pages
+
+class DetailPage(Gtk.ScrolledWindow):
+    def __init__(self, win, app):
+        super().__init__(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.win, self.app, self.alive = win, app, True
+        self.connect("destroy", self._gone)
+        info = win.catalog.details(app)
+        installed = win.catalog.is_installed(app)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        hc.add_class(box, "store-page")
+        self.add(box)
+
+        # header: big icon, name, summary, developer, GET
+        head = Gtk.Box(spacing=22)
+        head.pack_start(AppIcon(app, 128), False, False, 0)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
+        name_row = Gtk.Box(spacing=10)
+        name = wrapped(app.name, "store-detail-name", 40)
+        name_row.pack_start(name, False, False, 0)
+        if app.source == "flathub":
+            src = hc.label("Flathub", "store-source")
+            src.set_valign(Gtk.Align.CENTER)
+            name_row.pack_start(src, False, False, 0)
+        col.pack_start(name_row, False, False, 0)
+        if app.summary:
+            col.pack_start(wrapped(app.summary, "store-detail-summary", 70), False, False, 0)
+        if app.developer:
+            col.pack_start(hc.label(app.developer, "store-detail-dev"), False, False, 0)
+        actions = Gtk.Box(spacing=12)
+        actions.pack_start(InstallButton(win, app, large=True), False, False, 0)
+        col.pack_start(actions, False, False, 8)
+        head.pack_start(col, True, True, 0)
+        box.pack_start(head, False, False, 0)
+
+        # info strip
+        box.pack_start(separator(), False, False, 0)
+        strip = Gtk.Box(homogeneous=True)
+        rel = info["release"] or {}
+        version = short_version(rel.get("version", "")) if rel.get("version") else ""
+        lic = info["license"] or ""
+        proprietary = "proprietary" in lic.lower()
+        self.strip = {}
+        cells = [("category", "CATEGORY", category_label(app.categories), ""),
+                 ("developer", "DEVELOPER", (app.developer or "—"), ""),
+                 ("size", "SIZE", "—", ""),
+                 ("version", "VERSION", version or "—", ""),
+                 ("license", "PRICE", "Free", "Proprietary" if proprietary else "Open Source" if lic else "")]
+        for i, (key, caption, value, sub) in enumerate(cells):
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            hc.add_class(cell, "store-strip-item", *(("store-first",) if i == 0 else ()))
+            cell.pack_start(hc.label(caption, "store-strip-caption", xalign=0.5), False, False, 0)
+            v = ellipsized(value, "store-strip-value", 14)
+            v.set_xalign(0.5)
+            cell.pack_start(v, False, False, 0)
+            s = ellipsized(sub, "store-strip-sub", 18)
+            s.set_xalign(0.5)
+            cell.pack_start(s, False, False, 0)
+            self.strip[key] = (v, s)
+            strip.pack_start(cell, True, True, 0)
+        box.pack_start(strip, False, False, 0)
+        box.pack_start(separator(), False, False, 0)
+
+        # screenshots
+        if info["shots"]:
+            self.shots_left = len(info["shots"][:6])
+            self.shots = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER,
+                                            hscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+            self.shots.set_min_content_height(SHOT_HEIGHT + 16)
+            row = Gtk.Box(spacing=14)
+            for url in info["shots"][:6]:
+                row.pack_start(ScreenshotView(url, self.shot_failed), False, False, 0)
+            self.shots.add(row)
+            box.pack_start(self.shots, False, False, 0)
+
+        # description, collapsed after two paragraphs like the Mac
+        paras = info["paragraphs"] or ([app.summary] if app.summary else [])
+        if paras:
+            desc_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            short = paras[:2]
+            desc = wrapped("\n\n".join(short), "store-desc", 100)
+            desc_box.pack_start(desc, False, False, 0)
+            if len(paras) > 2:
+                more = Gtk.Button(label="more", halign=Gtk.Align.END)
+                hc.add_class(more, "store-link", "flat")
+                more.connect("clicked", lambda b: (desc.set_text("\n\n".join(paras)), b.hide()))
+                desc_box.pack_start(more, False, False, 0)
+            box.pack_start(desc_box, False, False, 0)
+
+        # what's new
+        if rel.get("version") or rel.get("notes"):
+            box.pack_start(separator(), False, False, 0)
+            box.pack_start(section_header("What's New"), False, False, 0)
+            meta = Gtk.Box()
+            meta.pack_start(hc.label(f"Version {rel.get('version')}" if rel.get("version") else "", "store-caption"),
+                            False, False, 0)
+            if rel.get("time"):
+                try:
+                    d = datetime.date.fromtimestamp(int(rel["time"]))
+                    meta.pack_end(hc.label(f"{d:%b} {d.day}, {d.year}", "store-caption"), False, False, 0)
+                except (OverflowError, OSError, ValueError):
+                    pass
+            box.pack_start(meta, False, False, 0)
+            if rel.get("notes"):
+                box.pack_start(wrapped("\n\n".join(rel["notes"][:6]), "store-desc", 100), False, False, 0)
+
+        # information
+        box.pack_start(separator(), False, False, 0)
+        box.pack_start(section_header("Information"), False, False, 0)
+        grid = Gtk.Grid(column_homogeneous=True, column_spacing=24, row_spacing=14)
+        self.info_values = {}
+        items = [("Provider", app.developer or "—"), ("Size", "—"), ("Category", category_label(app.categories)),
+                 ("Compatibility", "Works on this computer"), ("Version", version or "—"),
+                 ("License", lic or "Free"), ("Source", "Flathub" if app.flatpak else "Debian"),
+                 ("Package", app.flatpak or app.pkg)]
+        for i, (k, v) in enumerate(items):
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            cell.pack_start(hc.label(k, "store-info-key"), False, False, 0)
+            val = ellipsized(v, "store-info-value", 30)
+            val.set_tooltip_text(v)
+            cell.pack_start(val, False, False, 0)
+            self.info_values[k] = val
+            grid.attach(cell, i % 3, i // 3, 1, 1)
+        box.pack_start(grid, False, False, 0)
+        links = Gtk.Box(spacing=12)
+        if info["homepage"].startswith(("https://", "http://")):
+            links.pack_start(Gtk.LinkButton.new_with_label(info["homepage"], "Developer Website"), False, False, 0)
+        self.remove_button = Gtk.Button(label="Remove…")
+        hc.add_class(self.remove_button, "destructive-action")
+        self.remove_button.connect("clicked", lambda *_: win.remove(app))
+        self.remove_button.set_no_show_all(True)
+        # installed Debian apps stay without Remove until we know removing them is allowed
+        self.protected = installed and bool(app.pkg)
+        self.remove_button.set_visible(installed and not self.protected)
+        links.pack_end(self.remove_button, False, False, 0)
+        box.pack_start(links, False, False, 4)
+
+        win.jobs.watch(app.key, self.sync)
+        self.connect("destroy", lambda *_: win.jobs.unwatch(app.key, self.sync))
+        threading.Thread(target=DetailPage.load_extra, args=(widget_token(self), app, installed),
+                         daemon=True).start()
+
+    def _gone(self, *_):
+        self.alive = False
+
+    def sync(self):
+        busy = self.win.jobs.state(self.app.key) is not None
+        self.remove_button.set_visible(self.win.catalog.is_installed(self.app) and not busy and not self.protected)
+
+    def shot_failed(self):
+        self.shots_left -= 1
+        if self.shots_left <= 0:
+            self.shots.hide()
+
+    @staticmethod
+    def load_extra(token, app, installed):
+        """Worker thread: holds only a token, never the page."""
+        size, version = package_extra(app, installed)
+        protected = bool(app.pkg) and installed and removal_protected(app.pkg)
+        GLib.idle_add(DetailPage.deliver_extra, token, size, version, protected)
+
+    @staticmethod
+    def deliver_extra(token, size, version, protected):
+        page = token_widget(token)
+        if page is not None:
+            page.protected = protected
+            page.sync()
+            page.apply_extra(size, version)
+        return False
+
+    def apply_extra(self, size, version):
+        if not self.alive:
+            return False
+        if size:
+            value, _, unit = size.partition(" ")
+            self.strip["size"][0].set_text(value)
+            self.strip["size"][1].set_text(unit)
+            self.info_values["Size"].set_text(size)
+        if version and self.strip["version"][0].get_text() == "—":
+            self.strip["version"][0].set_text(version)
+            self.info_values["Version"].set_text(version)
+        return False
+
+
+def gather_updates(catalog):
+    """What's waiting (worker thread): downloaded Debian updates and Flathub app updates."""
+    ready = [p for p in hc.read(UPDATES_READY).split() if DEB_RE.match(p)]
+    notes = []
+    if "halcyon-desktop" in ready:
+        notes = [line.strip()[2:] for line in
+                 hc.run("apt-cache", "show", "--no-all-versions", "halcyon-desktop", timeout=8).splitlines()
+                 if line.startswith(" * ")]
+    flat = []
+    if catalog.flathub and catalog.flatpak:
+        out = hc.run("flatpak", "remote-ls", "--updates", "--system", "--app", "--columns=application", timeout=40)
+        flat = [x.strip() for x in out.splitlines() if FLATPAK_RE.match(x.strip())]
+    return ready, notes, flat
+
+
+class UpdatesPage(Gtk.ScrolledWindow):
+    def __init__(self, win):
+        super().__init__(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.win, self.alive, self.loading, self.again = win, True, False, False
+        self.connect("destroy", self._gone)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        hc.add_class(box, "store-page")
+        self.add(box)
+        head = Gtk.Box(spacing=10)
+        head.pack_start(hc.label("Updates", "store-title"), False, False, 0)
+        check = JobButton(win, "updates-check", "Check for Updates", ("store-get", "store-wide"))
+        check.activate_job = win.check_updates
+        head.pack_end(check, False, False, 0)
+        box.pack_start(head, False, False, 0)
+        self.status = hc.label("", "store-caption")
+        box.pack_start(self.status, False, False, 0)
+        self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.pack_start(self.content, False, False, 0)
+        self.refresh()
+
+    def _gone(self, *_):
+        self.alive = False
+
+    def set_status(self, text):
+        self.status.set_text(text)
+
+    def refresh(self):
+        if self.loading:
+            self.again = True   # run once more when this one is done: it may have read old data
+            return
+        self.loading = True
+        token, catalog = widget_token(self), self.win.catalog
+        threading.Thread(target=lambda: GLib.idle_add(UpdatesPage.deliver, token, *gather_updates(catalog)),
+                         daemon=True).start()
+
+    @staticmethod
+    def deliver(token, ready, notes, flat):
+        page = token_widget(token)
+        if page is not None:
+            page.show_data(ready, notes, flat)
+        return False
+
+    def show_data(self, ready, notes, flat):
+        self.loading = False
+        if not self.alive:
+            return False
+        if self.again:
+            self.again = False
+            self.refresh()
+        for c in self.content.get_children():
+            c.destroy()
+        cat = self.win.catalog
+        apps, system = [], []
+        for p in ready:
+            a = cat.by_pkg.get(p)
+            if a is not None and cat.is_installed(a):
+                if a not in apps:
+                    apps.append(a)
+            else:
+                system.append(p)
+        flat_apps = [cat.by_flatpak.get(f) or AppEntry(f, f.rsplit(".", 1)[-1], "", flatpak=f) for f in flat]
+        self.win.set_update_count((1 if system else 0) + len(apps) + len(flat_apps))
+
+        if ready:
+            restart = None
+            if not LIVE:
+                restart = Gtk.Button(label="Restart to Update", valign=Gtk.Align.CENTER)
+                hc.add_class(restart, "suggested-action")
+                restart.connect("clicked", lambda *_: hc.spawn("halcyon-power", "update"))
+            head = section_header("Waiting to Install")
+            if restart is not None:
+                head.pack_end(restart, False, False, 0)
+            self.content.pack_start(separator(), False, False, 0)
+            self.content.pack_start(head, False, False, 0)
+            self.content.pack_start(hc.label(
+                "Updates install once Halcyon is on this computer (Install Halcyon on the desktop)." if LIVE else
+                "These updates are downloaded and install while your computer restarts.", "store-caption"),
+                False, False, 0)
+            if system:
+                self.content.pack_start(self.system_row(system), False, False, 0)
+                if notes:
+                    self.content.pack_start(wrapped("\n".join(f"•  {n}" for n in notes[:12]), "store-notes", 90),
+                                            False, False, 0)
+            if apps:
+                self.content.pack_start(AppGrid(self.win, apps, columns=1, row=lambda a: AppRow(
+                    self.win, a, button=False, caption="Installs when you restart")), False, False, 0)
+        if flat_apps:
+            head = section_header("Flathub Apps")
+            upd = JobButton(self.win, "flatpak:update-all", "UPDATE ALL", ("store-get", "store-wide"))
+            upd.activate_job = self.win.update_flatpaks
+            head.pack_end(upd, False, False, 0)
+            self.content.pack_start(separator(), False, False, 0)
+            self.content.pack_start(head, False, False, 0)
+            self.content.pack_start(AppGrid(self.win, flat_apps, columns=1, row=lambda a: AppRow(
+                self.win, a, button=False, caption="Update available")), False, False, 0)
+        if not ready and not flat_apps:
+            self.content.pack_start(empty_state("emblem-ok-symbolic", "Your apps are up to date.",
+                                                "The Store checks for updates in the background every day."),
+                                    False, False, 40)
+        self.content.show_all()
+        return False
+
+    def system_row(self, pkgs):
+        row = Gtk.Box(spacing=12)
+        hc.add_class(row, "store-row")
+        theme = Gtk.IconTheme.get_default()
+        icon = next((n for n in ("halcyon-logo", "system-software-update") if theme.has_icon(n)), "system-software-update")
+        img = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.DIALOG)
+        img.set_pixel_size(56)
+        row.pack_start(img, False, False, 0)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        col.pack_start(hc.label("Halcyon OS Update", "store-app-name"), False, False, 0)
+        n = len(pkgs)
+        col.pack_start(hc.label(f"{n} update{'s' if n != 1 else ''} · Installs when you restart", "store-app-summary"),
+                       False, False, 0)
+        row.pack_start(col, True, True, 0)
+        return row
+
+
+# ---------------------------------------------------------------- window
+
+class StoreWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Store")
+        self.app = app
+        self.set_icon_name("halcyon-store")
+        try:
+            geo = hc.pointer_monitor_geometry()
+            self.set_default_size(min(1100, geo.width - 60), min(720, geo.height - 80))
+        except Exception:  # noqa: BLE001 - no pointer (e.g. a fresh session): use the full size
+            self.set_default_size(1100, 720)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.catalog = Catalog()
+        self.jobs = Jobs(self.catalog)
+        self.jobs.listeners.append(self.on_job_finished)
+        self.roots, self.pushed = {}, []
+        self.root_key, self.last_root = "discover", "discover"
+        self.search_timer, self.syncing = 0, False
+        self.updates_page = None
+
+        bar = hc.titlebar(self)
+        bar.set_custom_title(Gtk.Box())
+        self.back = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON)
+        self.back.set_tooltip_text("Back")
+        self.back.set_valign(Gtk.Align.CENTER)
+        hc.add_class(self.back, "flat")
+        self.back.connect("clicked", lambda *_: self.go_back())
+        self.back.set_no_show_all(True)
+        bar.pack_start(self.back)
+
+        root = Gtk.Box()
+        self.add(root)
+        root.pack_start(self.build_sidebar(), False, False, 0)
+        root.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120)
+        hc.add_class(self.stack, "store-main")
+        root.pack_start(self.stack, True, True, 0)
+
+        spinner = Gtk.Spinner(active=True)
+        spinner.set_size_request(32, 32)
+        self.stack.add_named(empty_state("halcyon-store", "Loading apps…", "", spinner), "loading")
+        fetch_btn = JobButton(self, "catalog-refresh", "Download Catalog", ("suggested-action",))
+        fetch_btn.set_halign(Gtk.Align.CENTER)
+        fetch_btn.activate_job = self.refresh_catalog
+        self.catalog_note = hc.label("", "store-caption", xalign=0.5)
+        self.catalog_note.set_no_show_all(True)
+        extra = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        extra.pack_start(fetch_btn, False, False, 0)
+        extra.pack_start(self.catalog_note, False, False, 0)
+        self.stack.add_named(empty_state("halcyon-store", "No apps yet", EMPTY_TEXT, extra), "empty")
+        self.error_text = wrapped(ERROR_TEXT, "store-caption", 60)
+        self.stack.add_named(empty_state("halcyon-store", "The app catalog couldn't be read", "",
+                                         self.error_text), "error")
+        self.auto_refreshed = False
+        self.installed_stale = False
+
+        for name, cb, accels in (("find", lambda: self.search.grab_focus(), ["<Control>f"]),
+                                 ("close", self.close, ["<Control>w"]),
+                                 ("back", self.go_back, ["<Alt>Left", "<Control>bracketleft"])):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, f=cb: f())
+            self.add_action(a)
+            app.set_accels_for_action(f"win.{name}", accels)
+        page = Gio.SimpleAction.new("page", GLib.VariantType.new("s"))
+        page.connect("activate", lambda _a, v: self.select_nav(v.get_string()))
+        self.add_action(page)
+        for i, (key, _t, _i) in enumerate(NAV + NAV_BOTTOM):
+            app.set_accels_for_action(f"win.page::{key}", [f"<Control>{i + 1}"])
+
+        self.connect("key-press-event", self.on_key)
+        self.connect("delete-event", self.on_delete)
+        self.show_all()
+        self.stack.set_visible_child_name("loading")
+        self.select_nav("discover")
+        self.load_catalog()
+        threading.Thread(target=prune_screenshots, daemon=True).start()
+
+    # ---- sidebar
+    def build_sidebar(self):
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        hc.add_class(side, "store-sidebar", "sidebar")
+        side.set_size_request(210, -1)
+        self.search = Gtk.SearchEntry(placeholder_text="Search")
+        hc.add_class(self.search, "store-search")
+        self.search.connect("changed", self.on_search_changed)
+        side.pack_start(self.search, False, False, 0)
+        self.nav = Gtk.ListBox()
+        self.nav_bottom = Gtk.ListBox()
+        self.badge = None
+        for lb, items in ((self.nav, NAV), (self.nav_bottom, NAV_BOTTOM)):
+            lb.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            for key, title, icon in items:
+                lb.add(self.nav_row(key, title, icon))
+            lb.connect("row-selected", self.on_nav_selected)
+        side.pack_start(self.nav, False, False, 0)
+        side.pack_end(self.nav_bottom, False, False, 10)
+        return side
+
+    def nav_row(self, key, title, icon):
+        row = Gtk.ListBoxRow()
+        row.key = key
+        box = Gtk.Box(spacing=8)
+        box.pack_start(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU), False, False, 0)
+        box.pack_start(hc.label(title), True, True, 0)
+        if key == "updates":
+            self.badge = hc.label("", "store-badge", xalign=0.5)
+            self.badge.set_valign(Gtk.Align.CENTER)
+            self.badge.set_no_show_all(True)
+            box.pack_end(self.badge, False, False, 0)
+        row.add(box)
+        return row
+
+    def set_update_count(self, n):
+        if self.badge is not None:
+            self.badge.set_text(str(n))
+            self.badge.set_visible(n > 0)
+
+    def select_nav(self, key):
+        for lb in (self.nav, self.nav_bottom):
+            for row in lb.get_children():
+                if getattr(row, "key", None) == key:
+                    if lb.get_selected_row() is row:
+                        self.show_root(key)
+                    else:
+                        lb.select_row(row)
+                    return
+
+    def on_nav_selected(self, lb, row):
+        if self.syncing or row is None:
+            return
+        self.syncing = True
+        other = self.nav_bottom if lb is self.nav else self.nav
+        other.unselect_all()
+        if self.search.get_text():
+            self.search.set_text("")
+        self.syncing = False
+        self.show_root(row.key)
+
+    def deselect_nav(self):
+        self.syncing = True
+        self.nav.unselect_all()
+        self.nav_bottom.unselect_all()
+        self.syncing = False
+
+    # ---- navigation
+    def show_root(self, key):
+        self.clear_pushed()
+        self.root_key = key
+        if key != "search":
+            self.last_root = key
+        if not self.catalog.ready or (not self.catalog.apps and self.jobs.state("catalog-refresh")):
+            self.stack.set_visible_child_name("loading")
+        elif not self.catalog.apps and key not in ("updates", "search"):
+            self.stack.set_visible_child_name("error" if self.catalog.error else "empty")
+        else:
+            w = self.roots.get(key)
+            if w is None or key == "installed":
+                if key == "installed":
+                    self.installed_stale = False
+                if w is not None:
+                    w.destroy()
+                w = self.build_root(key)
+                self.roots[key] = w
+                self.add_page(w)
+            elif key == "updates":
+                w.refresh()
+            self.stack.set_visible_child(w)
+        self.update_back()
+
+    def add_page(self, w):
+        w.show_all()
+        self.stack.add(w)
+
+    def build_root(self, key):
+        if key == "updates":
+            self.updates_page = UpdatesPage(self)
+            return self.updates_page
+        if key == "categories":
+            return self.build_categories()
+        if key == "installed":
+            return self.build_installed()
+        return self.build_curated(key)
+
+    def push(self, w):
+        self.add_page(w)
+        self.stack.set_visible_child(w)
+        self.pushed.append(w)
+        self.update_back()
+
+    def current_root(self):
+        return self.roots.get(self.root_key)
+
+    def go_back(self):
+        if not self.pushed:
+            return
+        w = self.pushed.pop()
+        target = self.pushed[-1] if self.pushed else self.current_root()
+        if target is not None:
+            self.stack.set_visible_child(target)
+        GLib.timeout_add(300, self._destroy_later, w)
+        self.update_back()
+        if not self.pushed and self.root_key == "installed" and self.installed_stale:
+            self.show_root("installed")   # an app was installed or removed while a page was open
+
+    def clear_pushed(self):
+        old, self.pushed = self.pushed, []
+        for w in old:
+            GLib.timeout_add(300, self._destroy_later, w)
+
+    @staticmethod
+    def _destroy_later(w):
+        w.destroy()
+        return False
+
+    def update_back(self):
+        self.back.set_visible(bool(self.pushed))
+
+    def show_detail(self, app):
+        self.push(DetailPage(self, app))
+
+    def show_list(self, title, apps):
+        scroll, box = page_box(title)
+        box.pack_start(AppGrid(self, apps), False, False, 0)
+        self.push(scroll)
+
+    # ---- pages
+    def build_curated(self, key):
+        cats, more_title = PAGES.get(key, (set(), ""))
+        scroll, box = page_box(TITLES.get(key, ""))
+        cards = featured_cards(self, key)
+        if cards is not None:
+            box.pack_start(cards, False, False, 0)
+        if key == "discover" and self.catalog.flatpak and not self.catalog.flathub:
+            box.pack_start(FlathubBanner(self), False, False, 0)
+        shown, added = set(), 0
+        for sec in (self.catalog.featured.get("sections") or {}).get(key) or []:
+            if not isinstance(sec, dict):
+                continue
+            apps = self.catalog.resolve_all(sec.get("apps"), sec.get("source"))
+            if apps:
+                box.pack_start(app_section(self, str(sec.get("title") or ""), apps), False, False, 0)
+                shown.update(a.id for a in apps)
+                added += 1
+        if cats:
+            more = [a for a in self.catalog.in_categories(cats) if a.id not in shown]
+            if more:
+                box.pack_start(app_section(self, more_title, more), False, False, 0)
+                added += 1
+        if key == "discover" and not added:
+            for title, _icon, tile_cats in CATEGORY_TILES[:5]:
+                apps = self.catalog.in_categories(tile_cats)
+                if apps:
+                    box.pack_start(app_section(self, title, apps), False, False, 0)
+        return scroll
+
+    def build_categories(self):
+        scroll, box = page_box("Categories")
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, max_children_per_line=4,
+                           min_children_per_line=2, column_spacing=16, row_spacing=16, activate_on_single_click=True)
+        hc.add_class(flow, "store-grid")
+        for i, (title, icon, cats) in enumerate(CATEGORY_TILES):
+            apps = self.catalog.in_categories(cats)
+            if not apps:
+                continue
+            tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            hc.add_class(tile, "store-tile", f"store-tile-{i % 8}")
+            tile.set_size_request(170, 90)
+            img = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.DND)
+            img.set_pixel_size(28)
+            img.set_halign(Gtk.Align.START)
+            tile.pack_start(img, False, False, 0)
+            tile.pack_end(hc.label(title), False, False, 0)
+            tile.target = (title, apps)
+            flow.add(tile)
+        flow.connect("child-activated", lambda _f, ch: self.show_list(*ch.get_child().target))
+        box.pack_start(flow, False, False, 0)
+        return scroll
+
+    def build_installed(self):
+        scroll, box = page_box("Installed")
+        apps = self.catalog.installed()
+        if apps:
+            box.pack_start(AppGrid(self, apps), False, False, 0)
+        else:
+            box.pack_start(empty_state("halcyon-store", "No apps yet", "Apps you get from the Store show up here."),
+                           True, True, 40)
+        return scroll
+
+    # ---- search
+    def on_search_changed(self, _entry):
+        if self.syncing:
+            return
+        if self.search_timer:
+            GLib.source_remove(self.search_timer)
+        self.search_timer = GLib.timeout_add(250, self.run_search)
+
+    def run_search(self):
+        self.search_timer = 0
+        q = self.search.get_text().strip()
+        if not q:
+            if self.root_key == "search":
+                self.select_nav(self.last_root)
+            return False
+        if not self.catalog.ready:
+            return False
+        old = self.roots.pop("search", None)
+        scroll, box = page_box(f"Results for “{q}”")
+        results = self.catalog.search(q)
+        if results:
+            box.pack_start(AppGrid(self, results), False, False, 0)
+        else:
+            box.pack_start(empty_state("system-search-symbolic", "No Results",
+                                       f"Nothing matches “{q}”. Try a different word."), True, True, 40)
+        self.roots["search"] = scroll
+        self.add_page(scroll)
+        self.deselect_nav()
+        self.clear_pushed()
+        self.root_key = "search"
+        self.stack.set_visible_child(scroll)
+        self.update_back()
+        if old is not None:
+            GLib.timeout_add(300, self._destroy_later, old)
+        return False
+
+    # ---- catalog
+    def load_catalog(self):
+        def work():
+            try:
+                result = self.catalog.build()
+            except Exception as e:  # noqa: BLE001 - show the error state rather than nothing
+                traceback.print_exc()
+                try:
+                    flathub = self.catalog.detect_flathub()
+                except Exception:  # noqa: BLE001
+                    flathub = False
+                result = (flathub, [], f"The app catalog couldn't be read ({e}).")
+            GLib.idle_add(self.catalog_loaded, result)
+        threading.Thread(target=work, daemon=True).start()
+
+    def catalog_loaded(self, result):
+        self.catalog.apply(result)
+        if self.catalog.error:
+            self.error_text.set_text(f"{ERROR_TEXT}\n\n{self.catalog.error}")
+        elif not self.catalog.apps and not self.auto_refreshed:
+            # A new install (and the live USB) has no package lists yet: fetch the catalog
+            # straight away, like a Mac's store, instead of showing an empty window. It needs no
+            # password (/etc/polkit-1/rules.d/50-halcyon-store.rules).
+            self.auto_refreshed = True
+            self.refresh_catalog()   # starts the job now, so show_root below shows "Loading apps…"
+        old, self.roots = list(self.roots.values()), {}
+        self.updates_page = None
+        for w in old:
+            GLib.timeout_add(300, self._destroy_later, w)
+        self.app.sync_flathub_action()
+        key = self.root_key if self.root_key != "search" else self.last_root
+        if self.root_key == "search" and self.search.get_text().strip():
+            self.show_root(key)
+            self.run_search()
+        else:
+            self.show_root(key)
+        if self.updates_page is None:  # build it now (unseen) so the sidebar badge has a count
+            self.roots["updates"] = self.updates_page = UpdatesPage(self)
+            self.add_page(self.updates_page)
+        return False
+
+    # ---- actions
+    def install(self, app):
+        if app.flatpak:
+            cmd = helper("install-flatpak", app.flatpak)
+        else:
+            cmd = helper("install-deb", app.pkg)
+        self.jobs.start(app.key, cmd, lambda ok, err, cancelled: self.job_failed(
+            f"“{app.name}” couldn't be installed.", ok, err, cancelled))
+
+    def remove(self, app):
+        def answer(choice):
+            if choice != "Remove":
+                return
+            cmd = helper("remove-flatpak", app.flatpak) if app.flatpak else helper("remove-deb", app.pkg)
+            self.jobs.start(app.key, cmd, lambda ok, err, cancelled: self.job_failed(
+                f"“{app.name}” couldn't be removed.", ok, err, cancelled))
+        hc.alert(f"Remove “{app.name}”?", "It's removed from this computer for everyone who uses it. "
+                 "Your documents and settings are kept.", buttons=("Cancel", "Remove"), default="Remove",
+                 icon="halcyon-store", parent=self, on_response=answer)
+
+    def open_app(self, app):
+        if not launch_app(app, self.get_display()):
+            hc.alert(f"“{app.name}” can't be opened from the Store.", "Look for it in Applications.",
+                     icon="halcyon-store", parent=self, on_response=lambda _r: None)
+
+    def job_failed(self, title, ok, err, cancelled):
+        if ok or cancelled or not self.get_visible():
+            return
+        hc.alert(title, err or "Something went wrong. Check your internet connection and try again.",
+                 icon="halcyon-store", parent=self, on_response=lambda _r: None)
+
+    def check_updates(self):
+        if self.updates_page is not None:
+            self.updates_page.set_status("Checking for updates…")
+
+        def done(ok, _err, cancelled):
+            if self.updates_page is not None:
+                self.updates_page.set_status(
+                    "" if ok or cancelled else "Couldn't check for updates. Are you connected to the internet?")
+        self.jobs.start("updates-check", ["pkexec", UPDATES_CHECK], done)
+
+    def refresh_catalog(self):
+        """Fetch Debian's app catalog (apt-get update; no upgrades downloaded) and reload."""
+        self.catalog_note.hide()
+
+        def done(ok, err, cancelled):
+            if ok:
+                self.load_catalog()
+            else:
+                if not cancelled:
+                    self.catalog_note.set_text(err or "Couldn't download the app catalog. "
+                                                      "Are you connected to the internet?")
+                    self.catalog_note.show()
+                self.show_root(self.root_key if self.root_key != "search" else self.last_root)
+        self.jobs.start("catalog-refresh", helper("refresh"), done)
+        return False
+
+    def update_flatpaks(self):
+        self.jobs.start("flatpak:update-all", helper("update-flatpak"),
+                        lambda ok, err, cancelled: self.job_failed("Flathub apps couldn't be updated.", ok, err, cancelled))
+
+    def enable_flathub(self):
+        def done(ok, err, cancelled):
+            if ok:
+                self.load_catalog()
+            else:
+                self.job_failed("Flathub couldn't be turned on.", ok, err, cancelled)
+        self.jobs.start("flathub", helper("flathub-enable"), done)
+
+    def disable_flathub(self):
+        def answer(choice):
+            if choice != "Turn Off":
+                return
+
+            def done(ok, err, cancelled):
+                if ok:
+                    self.load_catalog()
+                else:
+                    self.job_failed("Flathub couldn't be turned off.", ok, err, cancelled)
+            self.jobs.start("flathub", helper("flathub-disable"), done)
+        hc.alert("Turn off Flathub?", "Apps from Flathub won't show in the Store anymore. Remove any Flathub apps "
+                 "you installed first.", buttons=("Cancel", "Turn Off"), default="Turn Off",
+                 icon="halcyon-store", parent=self, on_response=answer)
+
+    def on_job_finished(self, key, ok):
+        if self.updates_page is not None and (key == "updates-check" or key.startswith("flatpak:") or ok):
+            self.updates_page.refresh()
+        if ok:
+            self.installed_stale = True
+            if self.root_key == "installed" and not self.pushed and self.catalog.ready:
+                self.show_root("installed")   # removed apps leave the list, new ones join it
+        if not self.get_visible() and not self.jobs.busy():
+            self.destroy()  # the window was closed while installing; now it can go
+
+    # ---- keys and closing
+    def on_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            if self.search.has_focus() and self.search.get_text():
+                self.search.set_text("")
+                return True
+            if self.pushed:
+                self.go_back()
+                return True
+        return False
+
+    def on_delete(self, *_):
+        if self.jobs.busy():
+            # Never cut an install short: hide now and quit when the last job is done.
+            self.hide()
+            return True
+        return False
+
+
+class StoreApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.halcyon.Store", flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.window = None
+        self.flathub_action = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        for name, cb in (("about", self.about), ("quit", self.on_quit)):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, f=cb: f())
+            self.add_action(a)
+        self.flathub_action = Gio.SimpleAction.new_stateful("flathub", None, GLib.Variant.new_boolean(False))
+        self.flathub_action.connect("activate", self.on_flathub)
+        self.flathub_action.set_enabled(False)
+        self.add_action(self.flathub_action)
+        self.set_accels_for_action("app.quit", ["<Control>q"])
+
+        appmenu = Gio.Menu()
+        appmenu.append("About Store", "app.about")
+        prefs = Gio.Menu()
+        prefs.append("Show Apps from Flathub", "app.flathub")
+        appmenu.append_section(None, prefs)
+        q = Gio.Menu()
+        q.append("Quit Store", "app.quit")
+        appmenu.append_section(None, q)
+        self.set_app_menu(appmenu)
+
+        menubar = Gio.Menu()
+        edit = Gio.Menu()
+        edit.append("Search", "win.find")
+        menubar.append_submenu("Edit", edit)
+        view = Gio.Menu()
+        pages = Gio.Menu()
+        for key, title, _i in NAV + NAV_BOTTOM:
+            pages.append(title, f"win.page::{key}")
+        view.append_section(None, pages)
+        back = Gio.Menu()
+        back.append("Back", "win.back")
+        view.append_section(None, back)
+        menubar.append_submenu("View", view)
+        store = Gio.Menu()
+        store.append("Check for Updates…", "win.page::updates")
+        store.append("Show Apps from Flathub", "app.flathub")
+        menubar.append_submenu("Store", store)
+        window = Gio.Menu()
+        window.append("Close", "win.close")
+        menubar.append_submenu("Window", window)
+        self.set_menubar(menubar)
+
+    def sync_flathub_action(self):
+        if self.window is None:
+            return
+        cat = self.window.catalog
+        self.flathub_action.set_enabled(cat.flatpak)
+        self.flathub_action.set_state(GLib.Variant.new_boolean(cat.flathub))
+
+    def on_flathub(self, action, _param):
+        if self.window is None or self.window.jobs.state("flathub"):
+            return
+        if action.get_state().get_boolean():
+            self.window.disable_flathub()
+        else:
+            self.window.enable_flathub()
+
+    def on_quit(self):
+        if self.window is not None:
+            self.window.close()
+        else:
+            self.quit()
+
+    def about(self):
+        dlg = Gtk.AboutDialog(transient_for=self.window, modal=True, program_name="Store", version=VERSION,
+                              logo_icon_name="halcyon-store",
+                              comments="Find, install and update apps for Halcyon OS.",
+                              website="https://github.com/Caleb-Goodnite/halcyon-releases")
+        dlg.run()
+        dlg.destroy()
+
+    def do_activate(self):
+        if self.window is None:
+            self.window = StoreWindow(self)
+            self.window.connect("destroy", lambda *_: setattr(self, "window", None))
+        self.window.present()
+
+
+if __name__ == "__main__":
+    sys.exit(hc.main(lambda: StoreApp().run(sys.argv), "halcyon-store"))

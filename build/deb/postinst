@@ -3,4 +3,13 @@
 set -e
 if [ "$1" = configure ]; then
   /usr/lib/halcyon/configure-system
+  # The startup sound plays from the initramfs: rebuild it when that part changes (a kernel
+  # update rebuilds it anyway; this covers updates without one).
+  sum=$(cat /usr/share/initramfs-tools/hooks/halcyon-chime \
+            /usr/share/initramfs-tools/scripts/init-top/halcyon-chime \
+            /usr/lib/halcyon/startup-chime 2>/dev/null | md5sum | cut -d' ' -f1)
+  if [ "$sum" != "$(cat /var/lib/halcyon/chime-initramfs 2>/dev/null)" ] && command -v update-initramfs >/dev/null; then
+    dpkg-trigger --no-await update-initramfs 2>/dev/null || update-initramfs -u || true
+    mkdir -p /var/lib/halcyon && echo "$sum" > /var/lib/halcyon/chime-initramfs
+  fi
 fi

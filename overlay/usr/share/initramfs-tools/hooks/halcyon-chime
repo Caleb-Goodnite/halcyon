@@ -1,0 +1,28 @@
+#!/bin/sh
+# Puts the startup sound in the initramfs, so it plays as soon as the kernel starts (with the
+# logo), not after the desktop is nearly up. Skipped when it's turned off in Settings > Sound
+# (system-setting rebuilds the initramfs when you change that).
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+
+WAV=/usr/share/sounds/Halcyon/stereo/system-bootup.wav
+[ -e /etc/halcyon/no-startup-chime ] && exit 0
+[ -r "$WAV" ] && [ -x /usr/bin/aplay ] || exit 0
+
+# The common laptop and desktop sound chips (Intel HD Audio and its codecs). Newer laptops that
+# need SOF firmware aren't covered here; the chime service plays on those once the system is up.
+manual_add_modules snd-hda-intel snd-hda-codec-realtek snd-hda-codec-conexant snd-hda-codec-idt \
+    snd-hda-codec-cirrus snd-hda-codec-via snd-hda-codec-ca0132 snd-hda-codec-generic snd-hda-codec-hdmi \
+    snd-pcm snd-timer snd-hwdep
+copy_exec /usr/bin/aplay /bin
+copy_exec /usr/sbin/alsactl /bin
+copy_file config /usr/lib/halcyon/startup-chime /bin/halcyon-startup-chime
+copy_file audio "$WAV" /usr/share/sounds/halcyon-bootup.wav
+mkdir -p "$DESTDIR/usr/share/alsa"
+cp -a /usr/share/alsa/alsa.conf /usr/share/alsa/cards /usr/share/alsa/pcm "$DESTDIR/usr/share/alsa/" 2>/dev/null
+[ -d /usr/share/alsa/init ] && cp -a /usr/share/alsa/init "$DESTDIR/usr/share/alsa/"
+# Your volume and mute settings as of the last update, so the chime isn't silent or deafening.
+[ -r /var/lib/alsa/asound.state ] && copy_file config /var/lib/alsa/asound.state /etc/asound.state
+exit 0

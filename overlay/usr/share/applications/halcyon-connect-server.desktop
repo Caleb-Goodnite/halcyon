@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Connect to Server
+Comment=Open a file share or server (Windows, Samba, SFTP, FTP, WebDAV, NFS) in Files (⌘K)
+Exec=halcyon-connect-server
+Icon=network-server
+Categories=System;Network;
+Keywords=server;smb;samba;windows share;nas;sftp;ssh;ftp;webdav;nfs;afp;network;connect;
+StartupWMClass=halcyon-connect-server
+NoDisplay=true
+Terminal=false

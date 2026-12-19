@@ -308,7 +308,10 @@ class AppKeys:
     """⌘ shortcuts that differ inside one app, changed through keyd while that app is in front."""
     TERMINAL = ("meta_mac.t = C-S-t", "meta_mac.n = C-S-n", "meta_mac.w = C-S-w",
                 "meta_mac.f = C-S-f", "meta_mac.a = C-S-a", "meta_mac.k = C-S-k")
-    APPS = {"Xfce4-terminal": TERMINAL}
+    # ⌘K: Connect to Server, in Files and on the desktop (Ctrl-Alt-Super-K is its shortcut,
+    # set by first-login; plain ⌘K stays Control-K everywhere else).
+    FILES = ("meta_mac.k = C-A-M-k",)
+    APPS = {"Xfce4-terminal": TERMINAL, "Thunar": FILES, "Xfdesktop": FILES}
 
     def __init__(self):
         if not os.access("/var/run/keyd.socket", os.W_OK) or not shutil.which("keyd.rvaiya"):

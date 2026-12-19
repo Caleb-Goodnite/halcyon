@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Store
+Comment=Find and install apps
+Exec=halcyon-store
+Icon=halcyon-store
+Categories=System;PackageManager;
+Keywords=app;apps;install;software;download;store;get;flathub;
+StartupWMClass=halcyon-store
+Terminal=false
+StartupNotify=true

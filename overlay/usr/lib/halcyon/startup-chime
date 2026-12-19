@@ -1,8 +1,44 @@
 #!/bin/sh
 # Plays Halcyon's startup sound once per boot, straight to the sound card (nobody is logged in
-# yet, so there is no sound server to go through). Turn it off in Settings > Sound.
-f=/usr/share/sounds/Halcyon/stereo/system-bootup.wav
-[ -e /etc/halcyon/no-startup-chime ] && exit 0
+# yet, so there is no sound server). Turn it off in Settings > Sound.
+#
+# Normally it plays from the initramfs as the computer starts (HALCYON_CHIME_EARLY=1, see
+# /usr/share/initramfs-tools/hooks/halcyon-chime). halcyon-startup-chime.service runs this again
+# once the system is up and plays only if that didn't happen (a sound chip that needs firmware).
+DONE=/run/halcyon/chime-played
+if [ -n "$HALCYON_CHIME_EARLY" ]; then
+    f=/usr/share/sounds/halcyon-bootup.wav
+else
+    f=/usr/share/sounds/Halcyon/stereo/system-bootup.wav
+    [ -e /etc/halcyon/no-startup-chime ] && exit 0
+    [ -e "$DONE" ] && exit 0
+fi
 [ -r "$f" ] || exit 0
-aplay -q -D sysdefault "$f" 2>/dev/null || aplay -q -D plughw:0,0 "$f" 2>/dev/null
+
+# The built-in speakers' sound card: not an HDMI-only one (a graphics card's audio, which is
+# often card 0 on laptops with NVIDIA graphics).
+card() {
+    for c in /proc/asound/card[0-9]*; do
+        [ -d "$c" ] || continue
+        for p in "$c"/pcm*p/info; do
+            [ -r "$p" ] || continue
+            grep -qiE '^name: .*(hdmi|displayport)' "$p" && continue
+            n=${c#/proc/asound/card}; d=${p%/info}; d=${d##*/pcm}; echo "$n,${d%p}"; return 0
+        done
+    done
+    return 1
+}
+# Early in boot the driver may still be finding the codec: wait up to 4 seconds for it.
+i=0
+until dev=$(card); do
+    i=$((i + 1)); [ "$i" -gt 40 ] && exit 0
+    sleep 0.1
+done
+if [ -n "$HALCYON_CHIME_EARLY" ]; then
+    # Your saved volume, or sensible defaults (an unconfigured card starts muted).
+    { [ -r /etc/asound.state ] && alsactl -f /etc/asound.state restore "${dev%,*}"; } >/dev/null 2>&1 ||
+        alsactl init "${dev%,*}" >/dev/null 2>&1
+fi
+mkdir -p /run/halcyon && : > "$DONE"
+aplay -q -D "plughw:$dev" "$f" 2>/dev/null
 exit 0

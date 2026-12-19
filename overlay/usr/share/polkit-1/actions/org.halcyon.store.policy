@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Store: installing and removing apps (Debian packages and, once it's turned on, Flathub)
+     asks for an admin's password, remembered for a few minutes. -->
+<policyconfig>
+  <vendor>Halcyon OS</vendor>
+  <action id="org.halcyon.store.manage">
+    <description>Install or remove apps</description>
+    <message>Store is trying to install or remove apps.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/halcyon/store-helper</annotate>
+  </action>
+</policyconfig>

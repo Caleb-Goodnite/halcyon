@@ -1100,6 +1100,8 @@ class UpdatePane(Gtk.Box):
         self.pack_start(note("Halcyon updates are built from the project's GitHub page each time a change is "
                              "merged. Security fixes come straight from Debian. Nothing about you is sent."),
                         False, False, 0)
+        if os.path.exists("/usr/bin/halcyon-store"):
+            self.pack_start(button("Open Store…", lambda *_: hc.spawn("halcyon-store")), False, False, 0)
         self.pending = []
         GLib.idle_add(self.check)
 
@@ -1201,7 +1203,7 @@ PANES = [
     ("system", "datetime", "Date & Time", ["preferences-system-time"], "clock time zone 24-hour", pane_datetime),
     ("system", "startup", "Startup Disk", ["drive-harddisk-system", "drive-harddisk"],
      "boot dual glass windows linux restart operating system option", pane_startup),
-    ("system", "update", "Software Update", ["system-software-update"], "updates upgrade security", pane_update),
+    ("system", "update", "Software Update", ["system-software-update"], "updates upgrade security store app apps install software", pane_update),
     ("system", "defaults", "Default Apps", ["preferences-desktop-default-applications"], "browser mail open with", ("xfce4-mime-settings",)),
     ("system", "accessibility", "Accessibility", ["preferences-desktop-accessibility"], "zoom contrast keys", ("xfce4-accessibility-settings",)),
     ("system", "about", "About Halcyon", ["halcyon-logo", "computer"], "version computer system info", ("halcyon-about",)),

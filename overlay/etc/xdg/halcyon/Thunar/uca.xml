@@ -25,4 +25,14 @@
     <startup-notify/>
     <directories/>
   </action>
+  <action>
+    <icon>network-server</icon>
+    <name>Connect to Server…</name>
+    <unique-id>halcyon-connect-server</unique-id>
+    <command>halcyon-connect-server</command>
+    <description>Open a file share or server (⌘K)</description>
+    <patterns>*</patterns>
+    <startup-notify/>
+    <directories/>
+  </action>
 </actions>

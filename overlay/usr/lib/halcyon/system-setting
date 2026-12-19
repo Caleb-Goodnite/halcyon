@@ -8,8 +8,11 @@ case "$1 $2" in
     "auto-updates off") printf 'APT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Unattended-Upgrade "0";\n' > /etc/apt/apt.conf.d/20auto-upgrades ;;
     "time-sync on")     timedatectl set-ntp true ;;
     "time-sync off")    timedatectl set-ntp false ;;
-    "startup-chime on")  rm -f /etc/halcyon/no-startup-chime ;;
-    "startup-chime off") mkdir -p /etc/halcyon && touch /etc/halcyon/no-startup-chime ;;
+    # The chime plays from the initramfs, so rebuild it (in the background: it takes a while).
+    "startup-chime on")  rm -f /etc/halcyon/no-startup-chime
+                         setsid -f update-initramfs -u >/dev/null 2>&1 ;;
+    "startup-chime off") mkdir -p /etc/halcyon && touch /etc/halcyon/no-startup-chime
+                         setsid -f update-initramfs -u >/dev/null 2>&1 ;;
     # Settings > Keyboard: the Mac keyboard (⌘ beside the space bar, /etc/keyd)
     "mac-keys on")      systemctl enable --now keyd ;;
     "mac-keys off")     systemctl disable --now keyd ;;

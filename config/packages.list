@@ -91,6 +91,7 @@ pipewire-pulse
 pipewire-alsa
 wireplumber
 alsa-utils
+busybox
 # system sounds: GTK event sounds and canberra-gtk-play for Halcyon's own tools
 libcanberra-gtk3-module
 gnome-session-canberra
@@ -154,6 +155,7 @@ xarchiver
 gvfs
 gvfs-backends
 gvfs-fuse
+openssh-client
 tumbler
 firefox-esr
 xfce4-terminal
@@ -221,6 +223,11 @@ xdotool
 # Quick View: PDF pages and video in its window
 gir1.2-poppler-0.18
 gstreamer1.0-gtk3
+# Store: app catalog (AppStream fetches Debian's app listings and icons with every apt update)
+appstream
+gir1.2-appstream-1.0
+# Store: Flathub (off until turned on in Store; flatpak itself is small)
+flatpak
 # pbcopy / pbpaste in Terminal
 xclip
 # The Mac keyboard: ⌘ beside the space bar, ⌘C/⌘V everywhere (/etc/keyd)

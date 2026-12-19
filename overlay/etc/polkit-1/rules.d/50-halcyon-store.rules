@@ -1,0 +1,9 @@
+// Store: refreshing the app catalog only downloads Debian's package lists (like Settings >
+// Software Update's check, which also needs no password). Installing and removing apps still
+// ask for an administrator's password (org.halcyon.store.policy).
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.halcyon.store.manage" && subject.local && subject.active &&
+        action.lookup("command_line") == "/usr/lib/halcyon/store-helper refresh") {
+        return polkit.Result.YES;
+    }
+});
