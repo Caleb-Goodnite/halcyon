@@ -354,6 +354,14 @@ sudo mount "$root" /mnt
 sudo ln -s /lib/systemd/system/serial-getty@.service /mnt/etc/systemd/system/getty.target.wants/serial-getty@ttyS0.service
 sudo umount /mnt; sync""")
         check(rc == 0, "the new system's disk can be read", out)
+    else:
+        rc, out = vm.sh(f"""printf %s {PASSWORD} | sudo cryptsetup open --key-file - /dev/vda2 chk && sudo mount /dev/mapper/chk /mnt
+sudo cat /mnt/etc/crypttab; ls -l /mnt/boot /mnt/crypto_keyfile.bin; tail -n 3 /mnt/etc/cryptsetup-initramfs/conf-hook
+sudo unshare -m sh -c 'mount --bind /dev /mnt/dev; mount -t proc proc /mnt/proc; chroot /mnt sh -c "lsinitramfs /boot/initrd.img-*"' > /tmp/i
+grep -i crypt /tmp/i | grep -v modules; grep -q 'cryptroot/keyfiles/.*key' /tmp/i; r=$?
+sudo umount /mnt; sudo cryptsetup close chk; exit $r""", 120)
+        check(rc == 0, "the start-up image has the disk's key", "")
+        say(out)
     vm.sh("sync")
     vm.off()
     # As the firmware's boot entry, then (UEFI) through the fallback path with Secure Boot on.
