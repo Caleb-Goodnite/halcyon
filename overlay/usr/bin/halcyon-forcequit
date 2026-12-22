@@ -22,7 +22,9 @@ apps = {}
 for w in screen.get_windows():
     if w.get_window_type() == Wnck.WindowType.NORMAL and w.get_pid() > 0 and w.get_pid() != os.getpid():
         a = w.get_application()
-        apps.setdefault(w.get_pid(), (a.get_name() if a else w.get_name(), w.get_mini_icon()))
+        # Halcyon's own apps give the application no name, so use the window's title for them.
+        name = (a.get_name() if a else "") or w.get_name() or w.get_class_group_name() or "Unknown"
+        apps.setdefault(w.get_pid(), (name, w.get_mini_icon()))
 
 MEMORY = "--memory" in sys.argv
 
