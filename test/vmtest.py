@@ -347,21 +347,17 @@ def install(firmware, encrypt=False):
         log = vm.sh("sudo -n cat /root/.cache/calamares/session.log | tail -n 400", 60)[1]
         with open(os.path.join(SHOTS, f"{TEST}-installer.log"), "w") as f:
             f.write(log)
-    if not encrypt:
-        rc, out = vm.sh("""set -e
-root=$(lsblk -lnpo NAME,FSTYPE /dev/vda | awk '$2=="ext4"{print $1}')
+    # Open the new system's disk: give it a serial console for the checks after the restart. (The
+    # installer leaves an encrypted disk unlocked, as /dev/mapper/luks-...)
+    rc, out = vm.sh("""set -e
+root=$(ls /dev/mapper/luks-* 2>/dev/null || lsblk -lnpo NAME,FSTYPE /dev/vda | awk '$2=="ext4"{print $1}')
 sudo mount "$root" /mnt
 sudo ln -s /lib/systemd/system/serial-getty@.service /mnt/etc/systemd/system/getty.target.wants/serial-getty@ttyS0.service
+sudo cat /mnt/etc/crypttab
 sudo umount /mnt; sync""")
-        check(rc == 0, "the new system's disk can be read", out)
-    else:
-        rc, out = vm.sh(f"""printf %s {PASSWORD} | sudo cryptsetup open --key-file - /dev/vda2 chk && sudo mount /dev/mapper/chk /mnt
-sudo cat /mnt/etc/crypttab; ls -l /mnt/boot /mnt/crypto_keyfile.bin; tail -n 3 /mnt/etc/cryptsetup-initramfs/conf-hook
-sudo unshare -m sh -c 'mount --bind /dev /mnt/dev; mount -t proc proc /mnt/proc; chroot /mnt sh -c "lsinitramfs /boot/initrd.img-*"' > /tmp/i
-grep -i crypt /tmp/i | grep -v modules; grep -q 'cryptroot/keyfiles/.*key' /tmp/i; r=$?
-sudo umount /mnt; sudo cryptsetup close chk; exit $r""", 120)
-        check(rc == 0, "the start-up image has the disk's key", "")
-        say(out)
+    check(rc == 0, "the new system's disk can be read", out)
+    if encrypt:
+        check("/crypto_keyfile.bin" in out, "the disk's key is in crypttab", out)
     vm.sh("sync")
     vm.off()
     # As the firmware's boot entry, then (UEFI) through the fallback path with Secure Boot on.
@@ -382,8 +378,6 @@ def started(vm, encrypt):
     time.sleep(25)
     vm.screen("desktop")
     check(vm.find("Test Person") is None and vm.find("File|Trash|Files|Desktop") is not None, "logs in to the desktop")
-    if encrypt:
-        return vm.off()   # no console on this one to shut down with: like pulling the plug
     check(vm.find("shut down properly") is None, "doesn't claim the last shut down went wrong")
     vm.login("testp", PASSWORD)   # the name the installer suggests
     root = f"echo {PASSWORD} | sudo -S -p '' "
@@ -401,6 +395,10 @@ def started(vm, encrypt):
     ):
         rc, out = vm.sh(command, 240)
         check(rc == 0, what, out[-2500:])
+    if encrypt:
+        rc, out = vm.sh(f"{root} lsinitramfs /boot/initrd.img-$(uname -r) | grep 'cryptroot/keyfiles/.*key'; "
+                        "stat -c '%a %U' /boot/initrd.img-* | grep -v '^600 root' && exit 1; ls -l /crypto_keyfile.bin | grep '^-rw-------'")
+        check(rc == 0, "only the administrator can read the disk's key", out)
     say(vm.sh("cat /etc/os-release /usr/share/halcyon/build-info; free -m; df -h /; systemd-analyze; cat /proc/cmdline")[1])
     if os.path.isdir("update") and TEST == "install-bios":
         update(vm, root)
