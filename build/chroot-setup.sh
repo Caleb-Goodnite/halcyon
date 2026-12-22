@@ -38,6 +38,16 @@ COMPRESS=zstd
 EOF
 update-initramfs -u -k all >/dev/null
 
+say "installer self-check"
+# 1.0 and 1.5 shipped without unsquashfs, so no install could finish. Stop the build instead.
+for c in calamares unsquashfs rsync mkfs.ext4 mkfs.fat cryptsetup grub-install update-grub efibootmgr parted; do
+    command -v "$c" >/dev/null || { echo "the installer needs $c, which isn't in the image" >&2; exit 1; }
+done
+for m in $(sed -n '/- exec:/,/- show:/s/^ *- \([a-z]*\)\(@.*\)\{0,1\}$/\1/p' /etc/calamares/settings.conf); do
+    ls -d /usr/lib/*/calamares/modules/"$m" >/dev/null 2>&1 ||
+        { echo "the installer step \"$m\" doesn't exist" >&2; exit 1; }
+done
+
 say "cleanup"
 apt-get clean
 rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /tmp/* /var/tmp/* /root/.bash_history

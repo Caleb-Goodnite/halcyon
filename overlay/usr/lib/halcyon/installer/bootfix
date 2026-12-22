@@ -2,12 +2,16 @@
 # Runs inside the installed system after Calamares installs GRUB.
 # On UEFI, reinstall with Debian's signed shim so Secure Boot laptops start without changes,
 # and keep a copy at the fallback path for firmware that forgets boot entries.
+# Exits with an error (which the installer shows) if the computer couldn't start afterwards.
 case "$(dpkg --print-architecture)" in arm64) target=arm64-efi ;; *) target=x86_64-efi ;; esac
 if [ -d /sys/firmware/efi ]; then
-    grub-install --target=$target --efi-directory=/boot/efi --bootloader-id=halcyon --uefi-secure-boot --recheck >/dev/null 2>&1
-    grub-install --target=$target --efi-directory=/boot/efi --uefi-secure-boot --removable --no-nvram >/dev/null 2>&1
+    ok=
+    # Some firmware refuses new boot entries. The fallback copy still starts there, so one is enough.
+    grub-install --target=$target --efi-directory=/boot/efi --bootloader-id=halcyon --uefi-secure-boot --recheck && ok=1
+    grub-install --target=$target --efi-directory=/boot/efi --uefi-secure-boot --removable --no-nvram && ok=1
+    [ -n "$ok" ] || { echo "The boot loader couldn't be installed." >&2; exit 1; }
     mkdir -p /boot/efi/EFI/debian
     [ -f /boot/efi/EFI/halcyon/grub.cfg ] && cp /boot/efi/EFI/halcyon/grub.cfg /boot/efi/EFI/debian/grub.cfg
 fi
-update-grub >/dev/null 2>&1
+update-grub || { echo "The start-up menu couldn't be made." >&2; exit 1; }
 exit 0

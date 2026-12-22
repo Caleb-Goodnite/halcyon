@@ -1,0 +1,81 @@
+# Builds the installer ISO and tries it in virtual machines: starts it (BIOS, and UEFI with Secure
+# Boot), opens every Halcyon app, and installs to an empty disk, then starts from that disk.
+# Runs for release/* branches and by hand. "iso_run" reuses the ISO of an earlier run, to
+# work on the tests without rebuilding. It publishes nothing: the ISO is an artifact of the run.
+name: ISO
+
+on:
+  push:
+    branches: ["release/**"]
+  workflow_dispatch:
+    inputs:
+      iso_run:
+        description: Test the ISO from this run ID instead of building one
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    if: ${{ !inputs.iso_run }}
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+      options: --privileged
+    steps:
+      - name: Tools
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends git ca-certificates mmdebstrap arch-test python3 python3-pil \
+            librsvg2-bin squashfs-tools xorriso dosfstools rsync grub-common grub2-common dpkg-dev xz-utils \
+            fonts-inter fonts-dejavu-core mount
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the version number counts commits
+      - name: Build
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          export SRC="$PWD" WORK=/srv/halcyon/work
+          mkdir -p "$WORK" out
+          bash build/build-iso.sh all
+          bash build/build-iso.sh iso "$PWD/out/halcyon-$(cat config/version)-amd64.iso"
+          cd out && sha256sum *.iso | tee SHA256SUMS && ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iso
+          path: out/
+          compression-level: 0
+          retention-days: 7
+
+  test:
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || inputs.iso_run) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [boot-bios, boot-secureboot, apps, install-bios, install-uefi, install-encrypted]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils ovmf tesseract-ocr tesseract-ocr-eng python3-pil
+          sudo chmod 666 /dev/kvm
+      - uses: actions/download-artifact@v4
+        with:
+          name: iso
+          path: iso
+          run-id: ${{ inputs.iso_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: ${{ matrix.test }}
+        run: python3 -u test/vmtest.py ${{ matrix.test }} iso/*.iso shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-${{ matrix.test }}
+          path: shots/
+          retention-days: 7
