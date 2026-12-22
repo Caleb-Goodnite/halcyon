@@ -8,4 +8,11 @@ rm -rf /etc/live
 apt-get -y purge live-boot live-boot-initramfs-tools live-config live-tools calamares squashfs-tools || true
 apt-get -y autoremove --purge || true
 rm -rf /etc/calamares
+# "Encrypt system": the installer makes a key file so the passphrase is asked for once (by the boot
+# loader), not twice. Debian only puts it in the start-up image if it's named here. The image then
+# holds a key, so only root may read it. (The installer builds the image after this.)
+if [ -f /etc/cryptsetup-initramfs/conf-hook ]; then
+    echo 'KEYFILE_PATTERN="/crypto_keyfile.bin"' >> /etc/cryptsetup-initramfs/conf-hook
+    echo 'UMASK=0077' > /etc/initramfs-tools/conf.d/halcyon-umask
+fi
 exit 0
