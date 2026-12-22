@@ -169,12 +169,15 @@ class VM:
         say("FAILED:", why)
         return 1
 
-    def mouse(self, x, y):
+    def move(self, x, y):
         w, h = self.size
         self.cmd("input-send-event", events=[
             {"type": "abs", "data": {"axis": "x", "value": int(x * 32767 / w)}},
             {"type": "abs", "data": {"axis": "y", "value": int(y * 32767 / h)}}])
         time.sleep(0.2)
+
+    def mouse(self, x, y):
+        self.move(x, y)
         for down in (True, False):
             self.cmd("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
             time.sleep(0.1)
@@ -183,7 +186,9 @@ class VM:
         x, y = self.wait(pattern, timeout)
         say("click", pattern)
         self.mouse(x, y + dy)
+        self.move(self.size[0] * 0.3, 40)   # out of the way: the pointer hides the words under it
         time.sleep(1)
+        return x, y
 
     def key(self, *names):
         self.cmd("send-key", keys=[{"type": "qcode", "data": n} for n in names])
@@ -208,20 +213,23 @@ class VM:
     def login(self, user, password, timeout=180):
         end = time.time() + timeout
         self.serial.sendall(b"\n")
+        seen = ""
         while True:
             try:
                 got = self.serial.recv(65536).decode(errors="replace")
             except socket.timeout:
                 got = ""
-            if re.search(r"[$#] $", got):
+            seen = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r", "", seen + got)[-400:]
+            if re.search(r"[$#] ?$", seen):
                 break
-            if "login: " in got[-30:]:
+            if re.search(r"login: ?$", seen):
+                seen = ""
                 self.serial.sendall(user.encode() + b"\n")
                 self.until("assword:", 20)
                 self.serial.sendall(password.encode() + b"\n")
                 time.sleep(3)
             elif time.time() > end:
-                raise SystemExit(self.fail("no login prompt on the serial console"))
+                raise SystemExit(self.fail(f"no login prompt on the serial console, only: {seen!r}"))
             if not got:
                 self.serial.sendall(b"\n")
         self.serial.sendall(b"stty -echo cols 200; PS1=; bind 'set enable-bracketed-paste off'\n")
@@ -307,7 +315,7 @@ def install(firmware, encrypt=False):
     try:
         vm.wait("Next", 60)
         vm.screen("installer")
-        vm.click("Next")
+        forward = vm.click("Next")
         vm.wait("Region", 30)
         vm.click("Next")
         vm.wait("Keyboard Model|Type here", 30)
@@ -315,7 +323,7 @@ def install(firmware, encrypt=False):
         vm.click("Erase disk", 90)
         if encrypt:
             vm.click("Encrypt system")
-            vm.click("Passphrase")
+            vm.click("(?<!Confirm )Passphrase")
             vm.type(PASSWORD + "\t" + PASSWORD)
         time.sleep(2)
         vm.screen("disk")
@@ -325,10 +333,9 @@ def install(firmware, encrypt=False):
         time.sleep(2)
         vm.screen("user")
         vm.click("Next")
-        vm.wait("Summary", 30)
-        time.sleep(2)
+        time.sleep(5)
         vm.screen("summary")
-        vm.key("alt", "i")
+        vm.mouse(*forward)   # the same button, now called Install (as is a step in the sidebar)
         time.sleep(2)
         vm.screen("confirm")
         vm.click("Install Now", 30)
