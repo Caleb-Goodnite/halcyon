@@ -36,6 +36,8 @@ pciutils
 usbutils
 rsync
 user-setup
+# hwclock: the installer sets the computer's clock with it
+util-linux-extra
 polkitd
 pkexec
 upower

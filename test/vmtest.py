@@ -375,25 +375,63 @@ def started(vm, encrypt):
     vm.screen("desktop")
     check(vm.find("Test Person") is None and vm.find("File|Trash|Files|Desktop") is not None, "logs in to the desktop")
     if encrypt:
-        return vm.off()
+        return vm.off()   # no console on this one to shut down with: like pulling the plug
+    check(vm.find("shut down properly") is None, "doesn't claim the last shut down went wrong")
     vm.login("testp", PASSWORD)   # the name the installer suggests
     root = f"echo {PASSWORD} | sudo -S -p '' "
     for what, command in (
         ("no live-USB leftovers", "! ls /etc/polkit-1/rules.d/49-halcyon-live.rules /etc/live /etc/calamares 2>/dev/null; "
                                   "! dpkg -l live-boot calamares 2>/dev/null | grep ^ii"),
-        ("packages are consistent", f"{root} dpkg --audit | grep . && exit 1; apt-get check"),
+        ("packages are consistent", f"{root} dpkg --audit | grep . && exit 1; {root} apt-get check"),
         ("no failed services", "systemctl --failed --no-legend --plain | grep . && exit 1; true"),
         ("Halcyon's update source works", f"{root} apt-get update -q 2>&1 | tee /tmp/u; grep -q caleb-goodnite /tmp/u && ! grep -E '^(E|W|Err)' /tmp/u"),
         ("checking for updates works", f"{root} /usr/lib/halcyon/updates-check"),
         ("the firewall is on", f"{root} ufw status | grep -q 'Status: active'"),
         ("the desktop is running", "pgrep -f halcyon-dock && pgrep -x xfce4-panel && pgrep -x xfwm4 && pgrep -f halcyon-agent"),
         ("recovery is in the start-up menu", "grep -q halcyon-recovery /boot/grub/grub.cfg"),
-        ("the disk is in fstab and swap works", "findmnt --verify; swapon --show"),
+        ("the disk is in fstab and swap works", f"{root} findmnt --verify && {root} swapon --show | grep -q swapfile"),
     ):
         rc, out = vm.sh(command, 240)
         check(rc == 0, what, out[-2500:])
     say(vm.sh("cat /etc/os-release /usr/share/halcyon/build-info; free -m; df -h /; systemd-analyze; cat /proc/cmdline")[1])
-    vm.off()
+    if os.path.isdir("update") and TEST == "install-bios":
+        update(vm, root)
+    vm.serial.sendall(f"{root} systemctl poweroff\n".encode())
+    try:
+        vm.proc.wait(90)
+        check(True, "shuts down")
+    except subprocess.TimeoutExpired:
+        check(False, "shuts down")
+        vm.off()
+
+
+def update(vm, root):
+    """Software Update: download a newer Halcyon, install it during a restart, log in again."""
+    server = subprocess.Popen([sys.executable, "-m", "http.server", "8000", "-d", "update"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rc, out = vm.sh(f"echo 'deb [trusted=yes] http://10.0.2.2:8000 ./' > /tmp/t.list; "
+                    f"{root} cp /tmp/t.list /etc/apt/sources.list.d/test.list; {root} /usr/lib/halcyon/updates-check; "
+                    "grep -x halcyon-desktop /var/lib/halcyon/updates-ready", 240)
+    check(rc == 0, "an update is found and downloaded", out[-1500:])
+    server.terminate()   # the install has to manage without the network
+    vm.sh(f"{root} /usr/lib/halcyon/updates-install --prepare")
+    vm.serial.sendall(f"{root} systemctl reboot\n".encode())
+    time.sleep(12)
+    vm.screen("updating")
+    time.sleep(20)
+    user = vm.wait("Test Person", 420)
+    vm.screen("after-update")
+    vm.mouse(*user)
+    time.sleep(1)
+    vm.type(PASSWORD + "\n")
+    time.sleep(20)
+    vm.screen("updated-desktop")
+    vm.login("testp", PASSWORD)
+    rc, out = vm.sh("dpkg-query -W -f '${Version} ${Status}' halcyon-desktop; pgrep -f halcyon-dock >/dev/null && "
+                    f"dpkg-query -W -f '${{Version}} ${{Status}}\n' halcyon-desktop | grep -q '9999.* ok installed' && "
+                    f"[ -z \"$({root} dpkg --audit)\" ] || {{ {root} tail -n 40 /var/log/halcyon-update.log; false; }}")
+    check(rc == 0, "the update installs during the restart", out[-3000:])
+    check(vm.find("shut down properly") is None, "no shut down warning after updating")
 
 
 if TEST.startswith("boot-"):

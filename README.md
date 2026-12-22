@@ -50,7 +50,7 @@ can't keep up.
 Needs Homebrew `lima` with a Debian 13 VM (default name `glassbuild`, override with `VM=`).
 
 ```bash
-./build.sh            # full build → out/halcyon-1.0-amd64.iso
+./build.sh            # full build → out/halcyon-<version>-amd64.iso
 ./build.sh customize  # after theme/config edits: faster rebuild
 ./build.sh clean      # delete build files in the VM and give the space back to macOS
 ```
@@ -77,6 +77,13 @@ To put it on a USB stick, write the ISO with balenaEtcher, or with `dd` on the r
 Then boot the laptop from USB. The installer can go **alongside** an existing OS (it shrinks
 a partition), **replace** one partition, use **manual** partitioning, or erase the disk.
 Disk encryption is optional.
+
+## Test
+
+`.github/workflows/iso.yml` builds the ISO for every push to a `release/*` branch and tries it in virtual
+machines (`test/vmtest.py`): it starts it on BIOS and with Secure Boot, opens every app, installs to an empty
+disk (BIOS, UEFI and encrypted), starts from that disk, logs in, and installs an update during a restart.
+Screenshots and the ISO are artifacts of the run. Publish a release only from a run where everything passed.
 
 ## Updates
 

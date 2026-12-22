@@ -42,11 +42,21 @@ jobs:
           mkdir -p "$WORK" out
           bash build/build-iso.sh all
           bash build/build-iso.sh iso "$PWD/out/halcyon-$(cat config/version)-amd64.iso"
+          # A pretend newer version, for the test that installs an update during a restart
+          mkdir update
+          bash build/make-deb.sh amd64 "1:9999+$(cat config/version)" "$PWD/update" "$WORK/assets"
+          (cd update && dpkg-scanpackages . > Packages)
           cd out && sha256sum *.iso | tee SHA256SUMS && ls -l
       - uses: actions/upload-artifact@v4
         with:
           name: iso
           path: out/
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: update
+          path: update/
           compression-level: 0
           retention-days: 7
 
@@ -78,6 +88,13 @@ jobs:
         with:
           name: iso
           path: iso
+          run-id: ${{ steps.which.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        if: matrix.test == 'install-bios'
+        with:
+          name: update
+          path: update
           run-id: ${{ steps.which.outputs.run }}
           github-token: ${{ github.token }}
       - name: ${{ matrix.test }}

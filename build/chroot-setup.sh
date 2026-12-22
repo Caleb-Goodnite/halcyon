@@ -40,7 +40,7 @@ update-initramfs -u -k all >/dev/null
 
 say "installer self-check"
 # 1.0 and 1.5 shipped without unsquashfs, so no install could finish. Stop the build instead.
-for c in calamares unsquashfs rsync mkfs.ext4 mkfs.fat cryptsetup grub-install update-grub efibootmgr parted; do
+for c in calamares unsquashfs rsync mkfs.ext4 mkfs.fat cryptsetup grub-install update-grub efibootmgr parted hwclock; do
     command -v "$c" >/dev/null || { echo "the installer needs $c, which isn't in the image" >&2; exit 1; }
 done
 for m in $(sed -n '/- exec:/,/- show:/s/^ *- \([a-z]*\)\(@.*\)\{0,1\}$/\1/p' /etc/calamares/settings.conf); do
