@@ -54,7 +54,8 @@ jobs:
           echo "VERSION=$ver" >> "$GITHUB_ENV"
           python3 assets/generate.py art "$(cat config/version)"
           # "What's new" in Settings: the latest changes, newest first
-          git log --no-merges --format=%s -n 15 > notes.txt
+          # (without changes that only touch the tests)
+          git log --no-merges --format=%s -n 40 | grep -v '^Installer tests' | head -n 15 > notes.txt || true
           for arch in amd64 arm64; do build/make-deb.sh "$arch" "$ver" debs art notes.txt; done
           ls -lh debs
 
