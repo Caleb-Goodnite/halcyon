@@ -336,9 +336,9 @@ def install(firmware, encrypt=False):
         time.sleep(5)
         vm.screen("summary")
         vm.mouse(*forward)   # the same button, now called Install (as is a step in the sidebar)
-        time.sleep(2)
+        vm.wait("Continue with Installation|not be able to undo", 30)
         vm.screen("confirm")
-        vm.click("Install Now", 30)
+        vm.key("ret")        # Install Now is already selected
         time.sleep(20)
         vm.screen("installing")
         vm.wait("All done|Restart now", 1200, bad="Installation Failed|Error")
@@ -363,8 +363,8 @@ sudo umount /mnt; sync""")
 
 def started(vm, encrypt):
     if encrypt:
-        time.sleep(12)
-        vm.screen("unlock-1")
+        vm.wait("passphrase", 90)
+        vm.screen("unlock")
         vm.type(PASSWORD + "\n")
     user = vm.wait("Test Person", 240)
     vm.screen("login")
@@ -376,7 +376,7 @@ def started(vm, encrypt):
     check(vm.find("Test Person") is None and vm.find("File|Trash|Files|Desktop") is not None, "logs in to the desktop")
     if encrypt:
         return vm.off()
-    vm.login("test", PASSWORD)
+    vm.login("testp", PASSWORD)   # the name the installer suggests
     root = f"echo {PASSWORD} | sudo -S -p '' "
     for what, command in (
         ("no live-USB leftovers", "! ls /etc/polkit-1/rules.d/49-halcyon-live.rules /etc/live /etc/calamares 2>/dev/null; "
