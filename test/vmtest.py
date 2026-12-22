@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageOps
 
@@ -111,16 +112,23 @@ class VM:
         img = img or self.screen()
         self.size = img.size
         lines = []
-        big = ImageOps.grayscale(img).resize((img.width * 2, img.height * 2), Image.LANCZOS)
-        for n, im in enumerate((big, ImageOps.invert(big))):
+        gray, red = ImageOps.grayscale(img), img.getchannel("R")   # red: white text on blue buttons
+
+        def ocr(job):
+            n, (im, scale, mode) = job
             f = f"{self.dir}/ocr{n}.png"
-            im.save(f)
-            tsv = subprocess.run(["tesseract", f, "-", "--psm", "11", "tsv"], capture_output=True, text=True).stdout
+            im.resize((im.width * scale, im.height * scale), Image.LANCZOS).save(f)
+            return scale, subprocess.run(["tesseract", f, "-", "--psm", mode, "tsv"], capture_output=True, text=True,
+                                         env=dict(os.environ, OMP_THREAD_LIMIT="1")).stdout
+        # Each way of reading the screen misses something different, so use a few at once.
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(ocr, enumerate(((gray, 2, "3"), (red, 2, "3"), (gray, 3, "11"), (red, 3, "3")))))
+        for scale, tsv in results:
             group = {}
             for row in tsv.splitlines()[1:]:
                 c = row.split("\t")
                 if len(c) == 12 and c[11].strip():
-                    group.setdefault(tuple(c[1:5]), []).append((c[11], [int(v) / 2 for v in c[6:10]]))
+                    group.setdefault(tuple(c[1:5]), []).append((c[11], [int(v) / scale for v in c[6:10]]))
             for words in group.values():
                 text, spans = "", []
                 for w, box in words:

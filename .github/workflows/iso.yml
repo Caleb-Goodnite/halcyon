@@ -1,7 +1,8 @@
 # Builds the installer ISO and tries it in virtual machines: starts it (BIOS, and UEFI with Secure
 # Boot), opens every Halcyon app, and installs to an empty disk, then starts from that disk.
-# Runs for release/* branches and by hand. "iso_run" reuses the ISO of an earlier run, to
-# work on the tests without rebuilding. It publishes nothing: the ISO is an artifact of the run.
+# Runs for release/* branches and by hand. To work on the tests without rebuilding, reuse the ISO
+# of an earlier run: "iso_run" by hand, or [iso-run ID] in the commit message.
+# It publishes nothing: the ISO is an artifact of the run.
 name: ISO
 
 on:
@@ -19,7 +20,7 @@ permissions:
 
 jobs:
   build:
-    if: ${{ !inputs.iso_run }}
+    if: ${{ !inputs.iso_run && !contains(github.event.head_commit.message, '[iso-run ') }}
     runs-on: ubuntu-latest
     container:
       image: debian:trixie
@@ -51,7 +52,7 @@ jobs:
 
   test:
     needs: build
-    if: ${{ !cancelled() && (needs.build.result == 'success' || inputs.iso_run) }}
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -65,11 +66,19 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils ovmf tesseract-ocr tesseract-ocr-eng python3-pil
           sudo chmod 666 /dev/kvm
+      - name: Which ISO
+        id: which
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+          CHOSEN: ${{ inputs.iso_run || github.run_id }}
+        run: |
+          id=$(printf '%s' "$MESSAGE" | sed -n 's/.*\[iso-run \([0-9]*\)\].*/\1/p' | head -1)
+          echo "run=${id:-$CHOSEN}" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           name: iso
           path: iso
-          run-id: ${{ inputs.iso_run || github.run_id }}
+          run-id: ${{ steps.which.outputs.run }}
           github-token: ${{ github.token }}
       - name: ${{ matrix.test }}
         run: python3 -u test/vmtest.py ${{ matrix.test }} iso/*.iso shots

@@ -8,7 +8,7 @@ echo hello > "$out/sample.txt"
 list=("halcyon-about" "halcyon-audio" "halcyon-calculator" "halcyon-connect-server" "halcyon-control-center"
       "halcyon-dms" "halcyon-forcequit" "halcyon-horizon" "halcyon-music" "halcyon-notifications"
       "halcyon-privacy" "halcyon-quickview $out/sample.txt" "halcyon-script-editor" "halcyon-store"
-      "halcyon-sysinfo" "halcyon-welcome" "/usr/lib/halcyon/recovery --window")
+      "halcyon-sysinfo" "halcyon-welcome" "sudo -nE /usr/lib/halcyon/recovery --window")
 for p in general desktop dock notifications displays battery keyboard trackpad sound network users datetime startup update; do
     list+=("halcyon-settings $p")
 done
