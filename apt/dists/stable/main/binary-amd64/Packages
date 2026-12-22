@@ -1,0 +1,31 @@
+Package: halcyon-desktop
+Architecture: amd64
+Version: 1:23+1.7
+Priority: optional
+Section: misc
+Maintainer: Halcyon OS <https://github.com/Caleb-Goodnite/halcyon-releases>
+Installed-Size: 8292
+Depends: adwaita-icon-theme, alsa-utils, amd64-microcode, apparmor, appmenu-gtk3-module, appmenu-registrar, appstream, at-spi2-core, atril, bash-completion, blueman, bluez, brightnessctl, btrfs-progs, busybox, ca-certificates, console-setup, cryptsetup, cryptsetup-initramfs, cups, cups-filters, cups-pk-helper, dbus, dbus-user-session, dconf-cli, dconf-gsettings-backend, dosfstools, e2fsprogs, earlyoom, efibootmgr, elementary-xfce-icon-theme, exfatprogs, file, firefox-esr, firmware-amd-graphics, firmware-atheros, firmware-brcm80211, firmware-intel-graphics, firmware-intel-sound, firmware-iwlwifi, firmware-linux-free, firmware-mediatek, firmware-realtek, firmware-sof-signed, flatpak, fonts-dejavu-core, fonts-inter, fonts-liberation2, fonts-noto-color-emoji, geary, gir1.2-appstream-1.0, gir1.2-gst-plugins-base-1.0, gir1.2-gstreamer-1.0, gir1.2-gtk-3.0, gir1.2-gtksource-4, gir1.2-lightdm-1, gir1.2-nm-1.0, gir1.2-polkit-1.0, gir1.2-poppler-0.18, gir1.2-webkit2-4.1, gir1.2-wnck-3.0, gnome-calendar, gnome-contacts, gnome-session-canberra, grub-efi-amd64-bin, grub-efi-amd64-signed, grub-pc-bin, grub2-common, gsettings-desktop-schemas, gstreamer1.0-gl, gstreamer1.0-gtk3, gstreamer1.0-libav, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-good, gstreamer1.0-plugins-ugly, gvfs, gvfs-backends, gvfs-fuse, i965-va-driver, initramfs-tools, intel-media-va-driver, intel-microcode, ipp-usb, iproute2, iputils-ping, iw, kbd, keyboard-configuration, keyd, less, libcanberra-gtk3-module, libgl1-mesa-dri, libglx-mesa0, libnotify-bin, light-locker, lightdm, linux-image-amd64, locales, lxpolkit, mesa-va-drivers, mousepad, nano, network-manager, network-manager-applet, ntfs-3g, openssh-client, openssl, os-prober, p11-kit-modules, parole, parted, pavucontrol, pci.ids, pciutils, picom, pipewire, pipewire-alsa, pipewire-pulse, pkexec, plymouth, plymouth-themes, polkitd, procps, psmisc, python3-dbus, python3-gi, python3-gi-cairo, python3-mutagen, python3-psutil, ristretto, rofi, rsync, shim-signed, shotwell, slick-greeter, sudo, system-config-printer, systemd-sysv, systemd-timesyncd, thermald, thunar, thunar-archive-plugin, thunar-volman, tlp, tlp-rdw, tumbler, tzdata, udev, udisks2, ufw, unattended-upgrades, unzip, upower, usbutils, user-setup, util-linux-extra, wget, wireless-regdb, wireplumber, wmctrl, wpasupplicant, x11-utils, x11-xserver-utils, xarchiver, xclip, xdg-user-dirs, xdg-user-dirs-gtk, xdg-utils, xdotool, xfce4-appmenu-plugin, xfce4-notifyd, xfce4-panel, xfce4-power-manager, xfce4-power-manager-plugins, xfce4-pulseaudio-plugin, xfce4-screenshooter, xfce4-session, xfce4-settings, xfce4-taskmanager, xfce4-terminal, xfce4-weather-plugin, xfconf, xfdesktop4, xfsprogs, xfwm4, xinit, xinput, xserver-xorg-core, xserver-xorg-input-libinput, xserver-xorg-legacy, xserver-xorg-video-all, xz-utils, zram-tools, zstd
+Filename: pool/main/stable/halcyon-desktop_23+1.7_amd64.deb
+Size: 4532948
+MD5sum: 91b1fe4f10f4832445e97b4103825b2c
+SHA1: 15d074b9ce59163553ad0349d8f2224b2fb35b9c
+SHA256: de9557a91c2f53c5e47fcf15cf845b8c286eface723b25ff2797d52ce19cc545
+SHA512: df9edbd4ee63dd8e7a68fc8ee4d2f151beef04a8a1472d4255c728c89a018c06443e5ffd60102bb218a1000e9e064599bb4ea085cad1aba651d6b3cb81307a63
+Description: Halcyon OS 1.7 desktop
+ * Installer: make the encryption key before writing crypttab
+ * Installer: an encrypted disk asks for its passphrase once
+ * Installer: encrypted disks can start, the clock is set; test updates during a restart
+ * Installer tests: confirm the install with Return, wait for the unlock prompt [iso-run 51160321347]
+ * Installer tests: keep the pointer off the words, sturdier console login [iso-run 51160321347]
+ * Force Quit: name Halcyon's own apps instead of showing a blank row
+ * Installer tests: read the screen more reliably, reuse a built ISO [iso-run 51160321347]
+ * Halcyon 1.7: installer checks, and automatic ISO build and install tests
+ * NVIDIA graphics: one-button driver install and Automatic graphics switching
+ * Full-size pointer at 2x; About shows what each graphics chip is doing
+ * Store: Flathub on by default, app icons show
+ * Stop windows jumping on focus changes; Low Power Mode no longer flashes the desktop
+ * Fix Apps page crash; calmer scrolling; desktop picture survives restarts
+ * Spaces, trackpad gestures, external displays, 4K login screen, battery options
+ * Store, Connect to Server (⌘K), startup chime at the start of boot
+

@@ -1,0 +1,28 @@
+Architectures: amd64 arm64
+Codename: stable
+Components: main
+Date: Tue, 22 Dec 2026 22:30:44 +0000
+Description: Halcyon updates (stable)
+Label: Halcyon
+Origin: Halcyon
+Suite: stable
+MD5Sum:
+ e80e37aa547cc776d5245c83c0c62675             4604 main/binary-amd64/Packages
+ 433b526658aa3f970e720fa853df4aba             2279 main/binary-amd64/Packages.gz
+ 9e6d0ed16b098526f8c7fd6deb325eea             4557 main/binary-arm64/Packages
+ 6719be7511dfe4ea015f1e92f779e50b             2264 main/binary-arm64/Packages.gz
+SHA1:
+ 08682ae569b44978a1c4b628e1e72f98288e56ac             4604 main/binary-amd64/Packages
+ fd09cc4949ba9a9b91e9f90fb521df648a0979df             2279 main/binary-amd64/Packages.gz
+ 1f4682ccbe7a6e3100db6223ec72d092cb7d160f             4557 main/binary-arm64/Packages
+ a8455048047a083b56cb16a9f61e6bfcf881d350             2264 main/binary-arm64/Packages.gz
+SHA256:
+ d697cc5a49414936af6c0ba6dcfcc4a62507b13a79ba11618a1737b22b012427             4604 main/binary-amd64/Packages
+ cbb19907f98eb72911ad03aa50018fd618e89ddda64eef1e9240674db48bc7e2             2279 main/binary-amd64/Packages.gz
+ 1a663a8395fa24d78ab871fa6c5c7ec1b2542ca9fbb4f09e8adba97a855d3cda             4557 main/binary-arm64/Packages
+ 623b1532f378bfb893904480d6fb799c6ca738177b3c762350131ff920fe91b1             2264 main/binary-arm64/Packages.gz
+SHA512:
+ aacc5b979b8709c023eec6a0be331a7e642f504d28728457a1372435b8bd8902aa0fab87ba636a8e328fbd05cc80632c0b3f4e727ef504d8d67b9034c7e4a0fd             4604 main/binary-amd64/Packages
+ 3fe1459ef130603f574287c1154b078e53e6485a4a2ecb71708ee7fa9030814a9a52101461f1bd366a18317ea1e497a552985a4967d9b111973aa767a5d3067e             2279 main/binary-amd64/Packages.gz
+ 09d6bfb07b781472587d7befd4fd211e60144faa0fd6b26c9d448625e27477bba562fee4e8896d5f261142aff66ce5fe1be1f4eebb6e09c579d57ac181c281fc             4557 main/binary-arm64/Packages
+ 12a5cfe5deb2629131c32867c4dcf720e40d64c68a81a5c38603e855f778bafb99a524064ae124ce15b0cbc12c72b9ff0cdbba8e84164e2db23a421bc565d561             2264 main/binary-arm64/Packages.gz

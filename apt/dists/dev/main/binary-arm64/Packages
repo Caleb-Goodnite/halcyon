@@ -1,0 +1,31 @@
+Package: halcyon-desktop
+Architecture: arm64
+Version: 1:25+1.7
+Priority: optional
+Section: misc
+Maintainer: Halcyon OS <https://github.com/Caleb-Goodnite/halcyon-releases>
+Installed-Size: 8292
+Depends: adwaita-icon-theme, alsa-utils, apparmor, appmenu-gtk3-module, appmenu-registrar, appstream, at-spi2-core, atril, bash-completion, blueman, bluez, brightnessctl, btrfs-progs, busybox, ca-certificates, console-setup, cryptsetup, cryptsetup-initramfs, cups, cups-filters, cups-pk-helper, dbus, dbus-user-session, dconf-cli, dconf-gsettings-backend, dosfstools, e2fsprogs, earlyoom, efibootmgr, elementary-xfce-icon-theme, exfatprogs, file, firefox-esr, firmware-amd-graphics, firmware-atheros, firmware-brcm80211, firmware-intel-graphics, firmware-intel-sound, firmware-iwlwifi, firmware-linux-free, firmware-mediatek, firmware-realtek, firmware-sof-signed, flatpak, fonts-dejavu-core, fonts-inter, fonts-liberation2, fonts-noto-color-emoji, geary, gir1.2-appstream-1.0, gir1.2-gst-plugins-base-1.0, gir1.2-gstreamer-1.0, gir1.2-gtk-3.0, gir1.2-gtksource-4, gir1.2-lightdm-1, gir1.2-nm-1.0, gir1.2-polkit-1.0, gir1.2-poppler-0.18, gir1.2-webkit2-4.1, gir1.2-wnck-3.0, gnome-calendar, gnome-contacts, gnome-session-canberra, grub-efi-arm64-bin, grub-efi-arm64-signed, grub2-common, gsettings-desktop-schemas, gstreamer1.0-gl, gstreamer1.0-gtk3, gstreamer1.0-libav, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-good, gstreamer1.0-plugins-ugly, gvfs, gvfs-backends, gvfs-fuse, i965-va-driver, initramfs-tools, intel-media-va-driver, ipp-usb, iproute2, iputils-ping, iw, kbd, keyboard-configuration, keyd, less, libcanberra-gtk3-module, libgl1-mesa-dri, libglx-mesa0, libnotify-bin, light-locker, lightdm, linux-image-arm64, locales, lxpolkit, mesa-va-drivers, mousepad, nano, network-manager, network-manager-applet, ntfs-3g, openssh-client, openssl, os-prober, p11-kit-modules, parole, parted, pavucontrol, pci.ids, pciutils, picom, pipewire, pipewire-alsa, pipewire-pulse, pkexec, plymouth, plymouth-themes, polkitd, procps, psmisc, python3-dbus, python3-gi, python3-gi-cairo, python3-mutagen, python3-psutil, ristretto, rofi, rsync, shim-signed, shotwell, slick-greeter, sudo, system-config-printer, systemd-sysv, systemd-timesyncd, thermald, thunar, thunar-archive-plugin, thunar-volman, tlp, tlp-rdw, tumbler, tzdata, udev, udisks2, ufw, unattended-upgrades, unzip, upower, usbutils, user-setup, util-linux-extra, wget, wireless-regdb, wireplumber, wmctrl, wpasupplicant, x11-utils, x11-xserver-utils, xarchiver, xclip, xdg-user-dirs, xdg-user-dirs-gtk, xdg-utils, xdotool, xfce4-appmenu-plugin, xfce4-notifyd, xfce4-panel, xfce4-power-manager, xfce4-power-manager-plugins, xfce4-pulseaudio-plugin, xfce4-screenshooter, xfce4-session, xfce4-settings, xfce4-taskmanager, xfce4-terminal, xfce4-weather-plugin, xfconf, xfdesktop4, xfsprogs, xfwm4, xinit, xinput, xserver-xorg-core, xserver-xorg-input-libinput, xserver-xorg-legacy, xserver-xorg-video-all, xz-utils, zram-tools, zstd
+Filename: pool/main/dev/halcyon-desktop_25+1.7_arm64.deb
+Size: 4533552
+MD5sum: 68cc3ebaae68234c69c1f86027bef94e
+SHA1: 90e19ed8f5c08fb8a39c41d2198aea44a0f40d63
+SHA256: b9336a115a51a81f6ff980a4b7cbece77b95f1b1a547052ff54748ac89dadb20
+SHA512: 79c7d7c1be111b22526ccee571820eac62a93926f37d1d7c4e7770d240dc0b9b5dcf187faa936fd23e50ea9aa500d02671697b241bc80c39c563362c632cb0fa
+Description: Halcyon OS 1.7 desktop
+ * Updates: leave test-only changes out of What's new [iso-run 51178170267]
+ * Installer: make the encryption key before writing crypttab
+ * Installer: an encrypted disk asks for its passphrase once
+ * Installer: encrypted disks can start, the clock is set; test updates during a restart
+ * Force Quit: name Halcyon's own apps instead of showing a blank row
+ * Halcyon 1.7: installer checks, and automatic ISO build and install tests
+ * NVIDIA graphics: one-button driver install and Automatic graphics switching
+ * Full-size pointer at 2x; About shows what each graphics chip is doing
+ * Store: Flathub on by default, app icons show
+ * Stop windows jumping on focus changes; Low Power Mode no longer flashes the desktop
+ * Fix Apps page crash; calmer scrolling; desktop picture survives restarts
+ * Spaces, trackpad gestures, external displays, 4K login screen, battery options
+ * Store, Connect to Server (⌘K), startup chime at the start of boot
+ * Laptop feedback fixes: brightness, Low Power Mode, certificates, history
+ * Login lockout, locked Recovery, sharp 4K scaling, Big Sur look
+

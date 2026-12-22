@@ -1,0 +1,32 @@
+Architectures: amd64 arm64
+Codename: dev
+Components: main
+Date: Tue, 22 Dec 2026 22:29:31 +0000
+Description: Halcyon updates (dev)
+Label: Halcyon
+Origin: Halcyon
+Suite: dev
+MD5Sum:
+ c5776ccef552f0e8bafecc0f045f3599             2391 Release
+ d515577cb3d248260de45b8be23d10a1             4529 main/binary-amd64/Packages
+ 1e88a7418cb6ca1bc03e9d712efcf936             2289 main/binary-amd64/Packages.gz
+ c029968393370554db4d16fb2830a1bf             4482 main/binary-arm64/Packages
+ fcab89d790bce8e0ba59fbeda19d8527             2269 main/binary-arm64/Packages.gz
+SHA1:
+ d744a6d2f28e4202b5f99855b6d4299c0764dda1             2391 Release
+ e85fccb74a5a05cd46d5b102c53768008cfe471c             4529 main/binary-amd64/Packages
+ a99b924a412b9042058515bf4ebbbf9c81e0ba01             2289 main/binary-amd64/Packages.gz
+ 0e656fe2367944bf50c481d62f141b63f82c88c5             4482 main/binary-arm64/Packages
+ 61d8fab2cfd5db6faa3072bf99adab737ea5a9bf             2269 main/binary-arm64/Packages.gz
+SHA256:
+ 0fced3e08606bd9644c52919d84d16f87c159f19614c63e8cf5c1627d0dab635             2391 Release
+ 68575562893bf7f05cfcee1bd54723326f3e564d3859265491319a4c2bb59db6             4529 main/binary-amd64/Packages
+ 8c0d55b3db876d79ac39c7765bad1f9463fd97e997fb5b543ef27a65667b2c73             2289 main/binary-amd64/Packages.gz
+ ec6670aa3c81810f2a15317fe5148cfe649082b9b8af3e31969712007fc48034             4482 main/binary-arm64/Packages
+ 4b87f476988e180c5cd12c2646c9ee1111707b0b9fce68d4c2768a4d41493b93             2269 main/binary-arm64/Packages.gz
+SHA512:
+ 3d5ecf5743ecbf154e1fc1a841b26e9aa027ef7dc95cfa46d6bd2c2f3fd98ac447914f654ad0570d90e1d95f7d3432769b5c1ea88206ec7deaf6f1da6abc65a9             2391 Release
+ cd2c72a289d9fe8c6ea0896eb32d30d53c6dd9ab375d46ddeb7a56b5082c71e19c5ba6ef263bc9c584464e5152fb20a79d3ea8d81ec83736d7da9e901bee28e4             4529 main/binary-amd64/Packages
+ 99353b2a077d782c2eff0c149c4d5a911364e588440f66a757557e09ea721166541d0f102aadf68e08c06506bab8af26f3e77b7ba4aa6173d86a9ba8d0c2c640             2289 main/binary-amd64/Packages.gz
+ 178c71b0e6c811ff4aaf120801a7e119ca5224bf20ac9d07211161745e8d0d4c809cbdce3f0d4fc29f46a446ae76a6d4f0bc7daed774c70cdac60498a7e6c1e3             4482 main/binary-arm64/Packages
+ 708644aa03bf4df806f01b7d399222336bc04aba1d475c23b4482776ea20da128e5fea80a556179064c35ddfc1ad5d79d75fc9f0f6485cdbd74a30df81e46354             2269 main/binary-arm64/Packages.gz
